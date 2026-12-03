@@ -73,6 +73,18 @@ def describe(miner: str, rows: list, cap: Decimal) -> str:
             f"maxDuration {sorted(set(durs))[:4] or '-'} -> {verdict}")
 
 
+def diagnose(miner: str, block, get=requests.get) -> None:
+    """Một miner: in mã HTTP + đầu body của vài biến thể truy vấn, để biết API session-offers đổi gì."""
+    variants = [("miner+minExpiry", {"miner": miner, "limit": "100", "minExpiry": str((block or 0) + 1)}),
+                ("miner", {"miner": miner, "limit": "100"}), ("không lọc", {"limit": "5"})]
+    for name, params in variants:
+        try:
+            r = get(f"{EXPLORER}/api/session-offers", params=params, headers={"User-Agent": UA}, timeout=15)
+            print(f"[probe] session-offers ({name}): HTTP {r.status_code} · {r.text[:300]!r}")
+        except Exception as e:
+            print(f"[probe] session-offers ({name}): {type(e).__name__}")
+
+
 def main() -> int:
     raw = os.environ.get("FLOP_DIRECT_MINERS", "").strip() or default_miners()
     os.environ["FLOP_DIRECT_MINERS"] = raw
@@ -83,6 +95,8 @@ def main() -> int:
     cap = Decimal(os.environ.get("FLOP_DIRECT_ESCROW_CAP", "").strip() or "1")
     block = head_block()
     print(f"[probe] explorer {EXPLORER} · block {block} · {len(miners)} miner · trần escrow {cap} FLOP")
+    if miners:
+        diagnose(miners[0]["miner"], block)
     ok = 0
     for m in miners:
         try:
