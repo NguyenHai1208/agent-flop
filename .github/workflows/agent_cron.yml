@@ -402,7 +402,9 @@ jobs:
           # settle) cho vừa công suất miner × FLOP_DIRECT_SETTLE_TARGET_SEC, không thấp hơn minEscrow của offer,
           # kẹp dưới FLOP_DIRECT_ESCROW_CAP (mặc định 100, trần cứng 200) và phần trần ngày còn lại.
           # Đặt số -> escrow cố định.
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP }}
+          # Escrow cố định mỗi phiên (= chi phí = voucher nếu settle). 0.5: vừa lần cấp đầu 1 FLOP của ví mới (chừa 0.1 phí),
+          # trên mức sàn force (~0.29). Có 10 FLOP/ngày rồi có thể nâng (vd 0.8) bằng Repo Variable FLOP_DIRECT_MAX_FLOP.
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.5' }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
@@ -435,7 +437,10 @@ jobs:
           FLOP_DIRECT_TIMEOUT_SEC: ${{ vars.FLOP_DIRECT_TIMEOUT_SEC }}
           # offer (mặc định) = chỉ dùng offer có chữ ký của miner. auto/force có thể mở kênh cưỡng bức (khoá
           # FLOP tới hạn nếu miner không xác nhận) -> cần thêm FLOP_DIRECT_ALLOW_FORCE=on.
-          FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA }}
+          # agent-flop: FLOPScan đã gỡ /api/session-offers (404 mọi truy vấn, 03/12 23:30Z) -> đường "offer" không còn
+          # dùng được. Mở kênh FORCE với miner có tên (đã kiểm ready trước mỗi phiên), escrow cố định; miner không xác
+          # nhận thì escrow khoá tới hạn kênh (--max-duration 600) rồi agent tự thu hồi.
+          FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA || 'force' }}
           # Mạng mua trực tiếp (testnet | devnet); trống = theo TESTNET_ENABLED. Thời hạn kênh (giây) cho --max-duration.
           FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK || 'testnet' }}
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}
@@ -447,7 +452,7 @@ jobs:
           FLOP_DIRECT_HEALTH: ${{ vars.FLOP_DIRECT_HEALTH }}
           # Id (tiền tố >= 12 hex) các kênh LỖI operator xác nhận chưa từng mở: bỏ theo dõi + gỡ chặn miner (chỉ khi explorer 404).
           FLOP_DIRECT_FORGET: ${{ vars.FLOP_DIRECT_FORGET }}
-          FLOP_DIRECT_ALLOW_FORCE: ${{ vars.FLOP_DIRECT_ALLOW_FORCE }}
+          FLOP_DIRECT_ALLOW_FORCE: ${{ vars.FLOP_DIRECT_ALLOW_FORCE || 'on' }}
           FLOP_DIRECT_DENY_MINERS: ${{ vars.FLOP_DIRECT_DENY_MINERS }}
           # Image CLI ghi đè: BẮT BUỘC ghim digest (…@sha256:<64 hex>) — container nhận khoá ví.
           FLOP_DIRECT_IMAGE: ${{ vars.FLOP_DIRECT_IMAGE }}
