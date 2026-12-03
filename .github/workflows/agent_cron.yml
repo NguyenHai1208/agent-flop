@@ -419,7 +419,9 @@ jobs:
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
           FLOP_DIRECT_PACE: ${{ vars.FLOP_DIRECT_PACE }}
           # FLOP chừa lại cho phí giao dịch khi thu escrow theo số dư ví (mặc định 0.5).
-          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE }}
+          # agent-flop: lần xin đầu ví mới chỉ nhận 1 FLOP và phải CHI nó mới được cấp 10 FLOP -> chừa 0.1 (phí mở/settle
+          # kênh ~0.015 mỗi giao dịch), không phải 0.5, để phiên đầu vừa ~0.9 FLOP.
+          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '0.1' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 1020, trần 1080): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng.
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
@@ -476,6 +478,11 @@ jobs:
           FLOP_FAUCET_JITTER_MIN: ${{ vars.FLOP_FAUCET_JITTER_MIN }}
           # Faucet TESTNET làn agent (POST /v1/testnet/agent-claims, ký bằng khoá ví): on -> 10 FLOP/ngày.
           FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM || 'on' }}
+          # Faucet bận: xin THEO ĐỢT — tối đa 15 lần cách 20 s, cùng nonce; vẫn bận thì đợt sau 25 phút sau đầu đợt
+          # (nghỉ ~20 phút). Nhịp đã đo; dày hơn thì Cloudflare chặn IP 1 giờ. Code kẹp: <= 20 lần, >= 10 s, >= 15 phút.
+          FLOP_FAUCET_BURST_TRIES: ${{ vars.FLOP_FAUCET_BURST_TRIES }}
+          FLOP_FAUCET_BURST_PAUSE_SEC: ${{ vars.FLOP_FAUCET_BURST_PAUSE_SEC }}
+          FLOP_FAUCET_BUSY_WAIT_SEC: ${{ vars.FLOP_FAUCET_BUSY_WAIT_SEC }}
           FLOP_FAUCET_TESTNET_URL: ${{ vars.FLOP_FAUCET_TESTNET_URL }}
           FLOP_FAUCET_TESTNET_GENESIS: ${{ vars.FLOP_FAUCET_TESTNET_GENESIS }}
           # Nội dung AI tuỳ chọn (mặc định TẮT). Trước đây code đọc các biến này nhưng workflow

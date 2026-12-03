@@ -241,3 +241,68 @@ def test_grant_pending_then_429_on_the_same_nonce_counts_as_claimed():
 def test_429_on_a_fresh_nonce_is_still_a_refusal():
     rec, out, _ = fac.run_step({"queued": "123"}, KEY, ADDR, NOW, _get(), _post([(429, {}, None)], []))
     assert out == "refused:429:" and not rec.get("last_ok_ts")
+
+
+# --- xin theo đợt khi faucet bận -------------------------------------------------------------------------------------
+BUSY = (503, {"success": False, "reason": "faucet_busy"}, {"Retry-After": "1"})
+
+
+def test_burst_retries_the_same_nonce_then_waits_from_the_start_of_the_burst():
+    sent, naps = [], []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 15, sent), sleep=naps.append, log=lambda *_: None)
+    assert len(sent) == 15 and len({b["nonce"] for _, b in sent}) == 1
+    assert naps == [20] * 14
+    assert out == "retry:503:faucet_busy:burst15" and rec["nonce"] == sent[0][1]["nonce"]
+    assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BUSY_WAIT_SEC            # ~20 phút nghỉ sau đợt ~5 phút
+    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 600, _get(), _post([], sent), sleep=naps.append)
+    assert out2 == "wait" and len(sent) == 15                              # chưa tới đợt sau: không gửi gì
+
+
+def test_burst_stops_when_granted_and_keeps_the_nonce_it_was_using():
+    sent, naps = [], []
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY, BUSY, ok], sent), sleep=naps.append,
+                               log=lambda *_: None)
+    assert out == "claimed" and len(sent) == 3 and len({b["nonce"] for _, b in sent}) == 1 and naps == [20, 20]
+    assert rec["nonce"] is None and rec["next_ts"] == int(NOW) + fac.DAY + 120
+
+
+def test_burst_stops_at_a_cloudflare_block_keeping_the_nonce():
+    sent, naps = [], []
+    edge = (429, None, {"Retry-After": "3600"})
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY, edge], sent), sleep=naps.append,
+                               log=lambda *_: None)
+    assert out == "edge-rate-limited:429" and len(sent) == 2
+    assert rec["nonce"] == sent[0][1]["nonce"]                             # faucet chưa thấy yêu cầu: giữ nonce
+    assert rec["next_ts"] == int(NOW) + 20 + 3600 + fac.EDGE_MARGIN_SEC
+
+
+def test_refusal_inside_a_burst_is_final_and_never_looped():
+    sent, naps = [], []
+    no = (403, {"success": False, "reason": "agent_daily_cap"}, {"Retry-After": "7200"})
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY, no], sent), sleep=naps.append,
+                               log=lambda *_: None)
+    assert out == "refused:403:agent_daily_cap" and len(sent) == 2 and rec["nonce"] is None
+    assert rec["next_ts"] == int(NOW) + 7200
+
+
+def test_long_faucet_wait_ends_the_burst_early():
+    sent, naps = [], []
+    slow = (503, {"success": False, "reason": "faucet_busy", "retryAfterSeconds": 3000}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([slow], sent), sleep=naps.append, log=lambda *_: None)
+    assert len(sent) == 1 and naps == [] and rec["next_ts"] == int(NOW) + 3000
+
+
+def test_burst_config_is_clamped(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BURST_TRIES", "500")
+    monkeypatch.setenv("FLOP_FAUCET_BURST_PAUSE_SEC", "1")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_WAIT_SEC", "60")
+    assert fac.burst_config() == (20, 10, 900)
+    monkeypatch.setenv("FLOP_FAUCET_BURST_TRIES", "abc")
+    assert fac.burst_config()[0] == fac.DEFAULT_BURST_TRIES
+
+
+def test_without_sleep_one_post_per_run_as_before():
+    sent = []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY], sent))
+    assert len(sent) == 1 and out == "retry:503:faucet_busy" and rec["next_ts"] == int(NOW) + 60

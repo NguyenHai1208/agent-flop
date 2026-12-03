@@ -390,6 +390,23 @@ def telegram(text: str, post=requests.post) -> bool:
         return False
 
 
+# Lý do "hỏng rõ": miner sai kỹ thuật hoặc explorer cho thấy đang trả kém. Các lý do còn lại chỉ là THIẾU số liệu
+# (explorer sập, ít kênh trong cửa sổ) — miner như vậy vẫn là ứng viên kỹ thuật: flop_direct tự kiểm ready trước mỗi
+# phiên, xếp hạng theo kết cục thật, nghỉ / ngắt miner lỗi, thu hồi escrow kênh hỏng.
+_HARD_WHY = ("chữ ký info-proof", "không phải testnet", "không phải Qwen3-8B", "chưa ready", "tỉ lệ PAID",
+             "kênh gần nhất không PAID", "miner không nhận", "có kênh PAID khác model", "tài khoản endpoint khai")
+
+
+def tech_candidates(rep: dict) -> list:
+    """Miner chưa "đạt" chỉ vì thiếu số liệu: chữ ký info-proof hợp lệ, đúng testnet, Qwen3-8B, ready, không có
+    dấu hiệu hỏng rõ trên explorer. Trả các dòng `<SS58> <endpoint> <model>` cho FLOP_DIRECT_MINERS."""
+    out = []
+    for r in rep.get("rejected") or []:
+        if r.get("miner") and not any(w.startswith(h) or h in w for w in r.get("why") or [] for h in _HARD_WHY):
+            out.append(f"{r['miner']} {r['endpoint']} {MODEL_SLUG}")
+    return out
+
+
 def summary(rep: dict) -> str:
     out = [f"### Miner scout — {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime())}",
            f"Endpoint tìm thấy: {rep['found']}, mới cần kiểm: {rep['probed']}, đạt: {len(rep['candidates'])}, "
@@ -403,6 +420,10 @@ def summary(rep: dict) -> str:
         out.append(f"- ❌ {who}{r['endpoint']} — {'; '.join(r['why'])[:200]}")
     for d in rep["dead"]:
         out.append(f"- ⚠️ `{d['miner'][:8]}…` {d['endpoint']} — {_fmt_stats(d['stats'])}")
+    tc = tech_candidates(rep)
+    if tc:
+        out += ["", f"#### Ứng viên kỹ thuật ({len(tc)}) — info-proof hợp lệ, testnet, Qwen3-8B, ready; chưa đủ số liệu kênh",
+                "```"] + tc + ["```"]
     return "\n".join(out)
 
 

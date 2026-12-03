@@ -227,3 +227,16 @@ def test_band_ignores_dust_and_old_channels():
 def test_escrow_cap_reads_the_wallet_setting(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2.0")
     assert ms.escrow_cap() == 2.0
+
+
+def test_tech_candidates_keep_data_gaps_and_drop_clear_failures():
+    rep = {"rejected": [
+        {"miner": "5Aok", "endpoint": "https://a", "why": ["explorer không đọc được"]},
+        {"miner": "5Bok", "endpoint": "https://b", "why": ["chỉ 0 phiên PAID ở escrow cỡ ví (<= 1 FLOP)/3h"]},
+        {"miner": "5Cbad", "endpoint": "https://c", "why": ["chưa ready"]},
+        {"miner": "5Dbad", "endpoint": "https://d", "why": ["model Qwen/Qwen3-14B (không phải Qwen3-8B)"]},
+        {"miner": "5Ebad", "endpoint": "https://e", "why": ["tỉ lệ PAID 6%", "chỉ 0 phiên PAID/3h"]},
+        {"miner": "5Fbad", "endpoint": "https://f", "why": ["tỉ lệ PAID ở escrow cỡ ví (<= 1 FLOP) 10%"]},
+        {"endpoint": "https://g", "why": ["info proof refused: HTTP 502"]},
+    ]}
+    assert ms.tech_candidates(rep) == [f"5Aok https://a {ms.MODEL_SLUG}", f"5Bok https://b {ms.MODEL_SLUG}"]

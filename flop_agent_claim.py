@@ -43,6 +43,17 @@ MIN_GRANT = 1.0
 # mọi lần gửi nhưng VẪN chuyển 10 FLOP lúc 19:25Z -> agent giữ nonce cũ mãi, không biết đã nhận. Đổi nonce an toàn:
 # faucet tự giới hạn 10 FLOP / ví / 24 giờ nên không thể trả hai lần.
 NONCE_MAX_AGE = 6 * 3600
+# XIN THEO ĐỢT khi faucet bận (faucet_busy / 5xx / retry_later): trong CÙNG một lượt gửi lại CÙNG nonce tối đa
+# BURST_TRIES lần, cách nhau BURST_PAUSE_SEC; cả đợt vẫn bận -> đợt sau bắt đầu BUSY_WAIT_SEC sau ĐẦU đợt này. Nhịp
+# 15 x 20 s, đợt cách đợt 25 phút (nghỉ ~20 phút) là nhịp đã đo trong tools/send_presigned_claim.py: 02/12 nghỉ ngắn
+# hơn (gửi liên tục 20 s; rồi nghỉ ~10 phút) đều bị Cloudflare 429 chặn IP 1 giờ. Faucet bận = hạn mức CHUNG đang đầy,
+# chỗ trống mở dần và ai gửi lúc đó thì được — đợt dày tăng cơ hội, nhưng KHÔNG thể nhận quá 10 FLOP / ví / 24 giờ.
+DEFAULT_BURST_TRIES = 15
+DEFAULT_BURST_PAUSE_SEC = 20
+DEFAULT_BUSY_WAIT_SEC = 1500
+# Cloudflare trước faucet chặn theo IP (429, trang HTML không phải JSON): yêu cầu CHƯA tới faucet -> giữ nonce, nghỉ.
+EDGE_LIMIT_WAIT = 900
+EDGE_MARGIN_SEC = 60
 _TRANSFERS = {"transfer", "transferkeepalive", "transferallowdeath"}
 _BATCHES = {"batch", "batchall", "forcebatch"}
 _PLANCK = 10 ** 18
@@ -54,6 +65,23 @@ def enabled() -> bool:
 
 def base_url() -> str:
     return (os.environ.get("FLOP_FAUCET_TESTNET_URL", "").strip() or DEFAULT_URL).rstrip("/")
+
+
+def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(float(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        v = default
+    return max(lo, min(hi, v))
+
+
+def burst_config() -> tuple:
+    """(số lần mỗi đợt, giây nghỉ giữa các lần, giây từ đầu đợt tới đợt sau). Kẹp để cấu hình sai không thành gõ lặp:
+    tối đa 20 lần / đợt, nghỉ >= 10 s, đợt cách đợt >= 15 phút."""
+    tries = _int_env("FLOP_FAUCET_BURST_TRIES", DEFAULT_BURST_TRIES, 1, 20)
+    pause = _int_env("FLOP_FAUCET_BURST_PAUSE_SEC", DEFAULT_BURST_PAUSE_SEC, 10, 120)
+    wait = _int_env("FLOP_FAUCET_BUSY_WAIT_SEC", DEFAULT_BUSY_WAIT_SEC, 900, 6 * 3600)
+    return tries, pause, max(wait, tries * pause + 60)
 
 
 def expected_genesis() -> str:
@@ -157,9 +185,10 @@ def _trim(rec: dict) -> dict:
     return rec
 
 
-def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None):
+def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print):
     """Một lượt. `http_get(url) -> (status, json|None)`, `http_post(url, body) -> (status, json|None, headers)`.
     `grants_fn(address)` -> giao dịch explorer gần đây của ví (None = không kiểm on-chain).
+    `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
     rec = dict(rec) if isinstance(rec, dict) else {}
     now_i = int(now)
@@ -220,7 +249,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return done(f"faucet-closed:{fau.get('status')}", retry=CLOSED_RETRY)
 
     wrapped = rec.get("variant") == "wrapped"
-    for _attempt in range(2):
+    tries, pause, busy_wait = burst_config() if sleep is not None else (1, 0, 0)
+    busy_n = slept = 0
+    sig_tries = 0
+    while sig_tries < 2:
         nonce = str(rec.get("nonce") or "") or _new_nonce(rec, now)
         rec["nonce"] = nonce
         rec["last_nonce"] = nonce
@@ -229,6 +261,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             st, body, hdr = http_post(f"{base}{path}", {"address": address, "nonce": nonce, "signature": sig})
         except Exception as e:
             return done(f"error-post:{type(e).__name__}", retry=NETWORK_RETRY)     # giữ nonce: gửi lại an toàn
+        edge = st == 429 and not isinstance(body, dict)          # trang chặn của Cloudflare, không phải JSON faucet
         body = body if isinstance(body, dict) else {}
         reason = str(body.get("reason") or "")[:60]
         wait = _wait_s(hdr, body)
@@ -248,6 +281,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec["nonce"] = None                                  # kết quả cuối -> nonce mới cho lượt sau
             if not wrapped:
                 wrapped = True                                   # thử MỘT lần bản <Bytes>
+                sig_tries += 1
                 continue
             rec["variant"] = None
             return done("sig-unsupported", retry=SIG_FAIL_PAUSE,
@@ -255,8 +289,21 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                "Agent tạm dừng xin 7 ngày; cần FLOP xác nhận faucet có nhận ví ed25519 không."))
         if reason == "grant_pending":
             rec["queued"] = nonce                                # faucet đã nhận nonce này, đang xếp hàng cấp
+        if edge:
+            # Cloudflare chặn tần suất theo IP: yêu cầu chưa tới faucet -> GIỮ nonce, dừng đợt, nghỉ tính từ lúc bị chặn.
+            return done("edge-rate-limited:429", retry=slept + max(EDGE_LIMIT_WAIT, wait or 0) + EDGE_MARGIN_SEC)
         if st >= 500 or st == 0 or reason in ("indexer_unavailable", "retry_later", "grant_pending", "faucet_busy"):
             # Chưa có kết quả cuối -> GIỮ nonce (faucet hứa gửi lại cùng nonce không trả hai lần).
+            busy_n += 1
+            if busy_n < tries and (wait is None or wait <= pause):
+                log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {pause}s, giữ nguyên nonce")
+                sleep(pause)
+                slept += pause
+                continue
+            if tries > 1:
+                # Hết đợt mà vẫn bận (hoặc faucet hẹn lâu hơn nhịp đợt): đợt sau tính từ ĐẦU đợt này.
+                return done(f"retry:{st}:{reason}:burst{busy_n}",
+                            retry=max(busy_wait, slept + wait) if wait is not None else busy_wait)
             return done(f"retry:{st}:{reason}",
                         retry=max(60, wait) if wait is not None else (300 if reason else NETWORK_RETRY))
         # 4xx khác / 429: kết quả cuối -> nonce mới lần sau; chờ đúng giờ faucet hẹn, không có thì ≥ 6 giờ.
