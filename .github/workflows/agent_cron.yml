@@ -398,7 +398,8 @@ jobs:
           # kẹp dưới FLOP_DIRECT_ESCROW_CAP (mặc định 100, trần cứng 200) và phần trần ngày còn lại.
           # Đặt số -> escrow cố định.
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP }}
-          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP }}
+          # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
+          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
           # OVERPAY_MIN_FLOP (mặc định 1) -> không mua của miner đó (escrow là chi phí, settle hợp tác trả hết).
           FLOP_DIRECT_MAX_OVERPAY: ${{ vars.FLOP_DIRECT_MAX_OVERPAY }}

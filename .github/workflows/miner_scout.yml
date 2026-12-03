@@ -51,7 +51,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP }}   # chấm miner ở đúng cỡ escrow của ví
-          FLOP_SCOUT_SELF: 5CFP215CEbCtDduwG1Nzu5rmYXKfHc47wSATUi1oRvrkQnUP
+          # Phải KHỚP mặc định trong agent_cron.yml (escrow ~1 FLOP/phiên cho ví ~10 FLOP/ngày).
+          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
+          # Địa chỉ SS58 ví của CHÍNH agent này (để không đếm kênh của mình là "agent khác trả"). Trống = không loại.
+          FLOP_SCOUT_SELF: ${{ vars.FLOP_SCOUT_SELF }}
         run: python tools/miner_scout.py
 
       - name: Keep a state file for the cache
