@@ -17,8 +17,10 @@ concurrency:
 
 jobs:
   scout:
-    # Chỉ chạy khi agent đã bật (Repo Variable AGENT_ENABLED=true).
-    if: vars.AGENT_ENABLED == 'true'
+    # Cùng công tắc với agent: chạy tay luôn chạy; theo cron chỉ khi repo public hoặc AGENT_ENABLED=true.
+    if: >-
+      vars.AGENT_ENABLED != 'false' && (github.event_name == 'workflow_dispatch' ||
+      vars.AGENT_ENABLED == 'true' || !github.event.repository.private)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

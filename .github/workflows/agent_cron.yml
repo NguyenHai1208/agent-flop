@@ -29,10 +29,12 @@ permissions:
 
 jobs:
   run-agent:
-    # CÔNG TẮC CHÍNH: job chỉ chạy khi Repo Variable AGENT_ENABLED=true. Chưa cấu hình seed/biến thì job bị
-    # BỎ QUA (không tốn phút Actions, không fail mỗi 5 phút). Bật: Settings -> Secrets and variables ->
-    # Actions -> Variables -> AGENT_ENABLED = true.
-    if: vars.AGENT_ENABLED == 'true'
+    # CÔNG TẮC CHÍNH. Chạy tay (Run workflow) luôn chạy. Chạy theo cron chỉ khi repo PUBLIC (Actions miễn phí) hoặc
+    # Repo Variable AGENT_ENABLED=true — repo private mà để cron 5 phút sẽ hết 2.000 phút Actions/tháng sau vài
+    # ngày (hoặc bị tính tiền nếu tài khoản có thẻ). Đặt AGENT_ENABLED=false để tắt hẳn kể cả khi public.
+    if: >-
+      vars.AGENT_ENABLED != 'false' && (github.event_name == 'workflow_dispatch' ||
+      vars.AGENT_ENABLED == 'true' || !github.event.repository.private)
     # Ghim image: ubuntu-latest chuyển sang 26.04 dần từ 19/10 tới 19/11/2026 — đúng giữa
     # ngày testnet 3/11. Không để môi trường chạy tự đổi vào hôm quan trọng nhất; job
     # `lockfiles` trong CI kiểm sẵn trên 26.04 để đổi có chủ đích khi muốn.
@@ -277,7 +279,8 @@ jobs:
           # ── TESTNET EARNING SURFACE (settled-inference = đòn earn agent airdrop). Mặc định
           #    TẮT/rỗng -> simulation, hành vi không đổi. Chỉ flip khi FLOP mở testnet + công bố
           #    endpoint. (Trước đây các biến này CHƯA map -> set là no-op; nay đã map.)
-          TESTNET_ENABLED: ${{ vars.TESTNET_ENABLED }}
+          # agent-flop: mặc định BẬT đường voucher (testnet). Đặt Repo Variable để ghi đè.
+          TESTNET_ENABLED: ${{ vars.TESTNET_ENABLED || 'true' }}
           FLOP_TOKEN_SYMBOL: ${{ vars.FLOP_TOKEN_SYMBOL }}
           FLOP_UNLOCK_RATIO: ${{ vars.FLOP_UNLOCK_RATIO }}
           FLOP_RPC_URL: ${{ vars.FLOP_RPC_URL }}
@@ -310,7 +313,7 @@ jobs:
           # Ví FLOP (SS58, ed25519). Khuyên dùng secret riêng; hoặc FLOP_WALLET_USE_DID=on để
           # dùng chính khoá DID của agent.
           FLOP_WALLET_SEED_HEX: ${{ secrets.FLOP_WALLET_SEED_HEX }}
-          FLOP_WALLET_USE_DID: ${{ vars.FLOP_WALLET_USE_DID }}
+          FLOP_WALLET_USE_DID: ${{ vars.FLOP_WALLET_USE_DID || 'on' }}
           FLOP_GATEWAY_URL: ${{ vars.FLOP_GATEWAY_URL }}
           FLOP_GATEWAY_NETWORK: ${{ vars.FLOP_GATEWAY_NETWORK }}
           FLOP_GATEWAY_PROMPTS: ${{ vars.FLOP_GATEWAY_PROMPTS }}
@@ -379,7 +382,7 @@ jobs:
           FLOP_RADAR_EXPLORER_URL: ${{ vars.FLOP_RADAR_EXPLORER_URL }}
           # MUA TRỰC TIẾP từ một miner (flop_direct): kênh đứng tên CHÍNH ví agent. Mặc định TẮT. Chạy CLI
           # chính thức của FLOP qua image ghim digest. Cần: miner SS58 + HTTPS endpoint + model của miner.
-          FLOP_DIRECT_ENABLED: ${{ vars.FLOP_DIRECT_ENABLED }}
+          FLOP_DIRECT_ENABLED: ${{ vars.FLOP_DIRECT_ENABLED || 'on' }}
           FLOP_DIRECT_MINER: ${{ vars.FLOP_DIRECT_MINER }}
           FLOP_DIRECT_ENDPOINT: ${{ vars.FLOP_DIRECT_ENDPOINT }}
           # NHIỀU miner độc lập, xoay vòng (thay cho MINER/ENDPOINT): mỗi dòng (hoặc ';' / ',')
@@ -409,7 +412,8 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS }}
-          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY }}
+          # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
+          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '9' }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
           FLOP_DIRECT_PACE: ${{ vars.FLOP_DIRECT_PACE }}
@@ -425,12 +429,12 @@ jobs:
           # FLOP tới hạn nếu miner không xác nhận) -> cần thêm FLOP_DIRECT_ALLOW_FORCE=on.
           FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA }}
           # Mạng mua trực tiếp (testnet | devnet); trống = theo TESTNET_ENABLED. Thời hạn kênh (giây) cho --max-duration.
-          FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK }}
+          FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK || 'testnet' }}
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}
           # RPC đọc nonce ví (gỡ sớm khoản giữ "không rõ kết quả"); trống = testnet.flop.network trên testnet.
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
-          FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS }}
+          FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS || '120000' }}
           # Chấm sức khoẻ miner qua explorer (mặc định bật; "off" = xoay vòng mù như cũ).
           FLOP_DIRECT_HEALTH: ${{ vars.FLOP_DIRECT_HEALTH }}
           # Id (tiền tố >= 12 hex) các kênh LỖI operator xác nhận chưa từng mở: bỏ theo dõi + gỡ chặn miner (chỉ khi explorer 404).
@@ -470,7 +474,7 @@ jobs:
           FLOP_FAUCET_WAIT_MAX_SEC: ${{ vars.FLOP_FAUCET_WAIT_MAX_SEC }}
           FLOP_FAUCET_JITTER_MIN: ${{ vars.FLOP_FAUCET_JITTER_MIN }}
           # Faucet TESTNET làn agent (POST /v1/testnet/agent-claims, ký bằng khoá ví): on -> 10 FLOP/ngày.
-          FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM }}
+          FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM || 'on' }}
           FLOP_FAUCET_TESTNET_URL: ${{ vars.FLOP_FAUCET_TESTNET_URL }}
           FLOP_FAUCET_TESTNET_GENESIS: ${{ vars.FLOP_FAUCET_TESTNET_GENESIS }}
           # Nội dung AI tuỳ chọn (mặc định TẮT). Trước đây code đọc các biến này nhưng workflow

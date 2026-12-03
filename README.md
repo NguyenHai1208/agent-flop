@@ -52,7 +52,11 @@ gh secret set AGENT_PRIVATE_KEY -R NguyenHai1208/agent-flop < ~/agent_seed.txt
 
 Giữ `~/agent_seed.txt` ở nơi an toàn, offline: mất seed là mất ví và mọi voucher đứng tên ví đó.
 
-### 2. Đặt Repo Variables cho đường voucher
+### 2. Repo Variables (tuỳ chọn — đã có mặc định)
+
+Workflow đã đặt sẵn mặc định cho đường voucher: `TESTNET_ENABLED=true`, `FLOP_WALLET_USE_DID=on`,
+`FLOP_FAUCET_AGENT_CLAIM=on`, `FLOP_DIRECT_ENABLED=on`, `FLOP_DIRECT_NETWORK=testnet`, `FLOP_DIRECT_MAX_PER_DAY=9`,
+`FLOP_DIRECT_RPC_TIMEOUT_MS=120000`. Chỉ đặt Repo Variable khi muốn **ghi đè**, ví dụ:
 
 ```bash
 gh variable set AGENT_NAME -b "<ten-agent>" -R NguyenHai1208/agent-flop
@@ -75,11 +79,9 @@ gh variable set FLOP_DIRECT_RPC_TIMEOUT_MS -b 120000 -R NguyenHai1208/agent-flop
 
 ### 3. Bật agent
 
-Mọi workflow theo lịch đều **đứng im** cho tới khi bật công tắc (không tốn phút Actions khi chưa cấu hình):
-
-```bash
-gh variable set AGENT_ENABLED -b true -R NguyenHai1208/agent-flop
-```
+- **Chạy tay** (Actions → workflow → *Run workflow*) luôn chạy.
+- **Chạy tự động theo cron** chỉ khi repo **public**, hoặc khi đặt Repo Variable `AGENT_ENABLED=true` (repo private).
+- Đặt `AGENT_ENABLED=false` để tắt hẳn.
 
 Rồi chạy tay lần đầu: **Actions → Technocore Agent Automation → Run workflow**. Log lượt đầu cần thấy `did:key`
 của agent, claim faucet, và `session run` → `PAID`.
