@@ -2313,11 +2313,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if kind == "err":
                     st.update(wait_until=now + 900, wait_why="offer lookup")
                     last = ("offer_lookup_error", f"không đọc được session-offers ({rows})")
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không đọc được session-offers ({rows}); "
+                        "kiểm lại sau 15 phút")
                     continue
                 info, why = pick_offer(rows, m["miner"], m["model_hash"])
                 if info is None:
                     st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="no offer")
                     last = ("no_offer", why)
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không có offer dùng được: {why}; "
+                        f"kiểm lại sau {ERROR_BACKOFF_SEC // 60} phút")
                     continue
                 if info["max_duration"]:
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)

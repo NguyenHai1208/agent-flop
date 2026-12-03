@@ -1,0 +1,28 @@
+name: offer-probe
+
+# Chạy tay: đọc session-offers của các miner trong FLOP_DIRECT_MINERS trên FLOPScan. Chỉ đọc — không seed, không mở kênh.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA)
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install --require-hashes --no-deps -r requirements.lock
+      - name: Probe offers
+        env:
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
+          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
+        run: python tools/offer_probe.py
