@@ -1,0 +1,225 @@
+"""tools/presign_faucet.py + tools/send_presigned_claim.py: ký sẵn không lưu seed; gửi đúng giờ, giữ nonce khi faucet
+bận, thử lại mỗi 20 giây có giới hạn, không gõ lặp khi bị từ chối, bỏ qua khi ví đã nhận trong 24 giờ."""
+import importlib.util
+import json
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+import flop_agent_claim as fac
+import flop_gateway
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / "tools" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ps = _load("presign_faucet")
+sp = _load("send_presigned_claim")
+
+SEED = "22" * 32
+KEY = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(SEED))
+ADDR = flop_gateway.wallet_address(KEY)
+GEN = fac.DEFAULT_GENESIS
+DAY0 = 1_795_910_400                      # 2026-11-29 00:00:00Z
+LIMITS = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims"}}}
+
+
+def _get(url):
+    return (200, {"network": "testnet", "genesisHash": GEN}) if url.endswith("/chain") else (200, LIMITS)
+
+
+def _doc(days=2):
+    return ps.build(KEY, ADDR, GEN, ps.slot_times("2026-11-29", days, ps.DEFAULT_SLOTS))
+
+
+def _post(responses, sent):
+    it = iter(responses)
+
+    def post(url, body):
+        sent.append(body)
+        st, data = next(it)
+        return st, data, {}
+    return post
+
+
+# --- ký sẵn ------------------------------------------------------------------------------------------------------
+
+def test_presign_writes_verifiable_signatures_and_no_seed(tmp_path):
+    out = tmp_path / "p.json"
+    code = ps.main(["--expect", ADDR, "--days", "3", "--out", str(out), "--start", "2026-11-29"],
+                   prompt=lambda p: SEED, get=_get, now=DAY0)
+    assert code == 0
+    raw = out.read_text(encoding="utf-8")
+    assert SEED not in raw and SEED.upper() not in raw
+    doc = json.loads(raw)
+    assert doc["address"] == ADDR and doc["genesis"] == GEN and len(doc["claims"]) == 72          # 3 ngày x 24 giờ
+    first = doc["claims"][0]
+    assert first["not_before"] == DAY0 + 5 * 60 and first["nonce"] == str(first["not_before"] * 1000)
+    gaps = {b["not_before"] - a["not_before"] for a, b in zip(doc["claims"], doc["claims"][1:])}
+    assert gaps == {3600}                                       # giờ nào cũng có chữ ký: mở máy lúc nào cũng gửi được
+    pub = KEY.public_key()
+    for c in doc["claims"]:
+        pub.verify(bytes.fromhex(c["signature"][2:]), fac.message(GEN, ADDR, c["nonce"]))
+    nonces = [int(c["nonce"]) for c in doc["claims"]]
+    assert nonces == sorted(nonces) and len(set(nonces)) == len(nonces)
+
+
+def test_presign_refuses_wrong_seed_or_wrong_chain(tmp_path):
+    out = tmp_path / "p.json"
+    assert ps.main(["--expect", "5CFP215CEbCtDduwG1Nzu5rmYXKfHc47wSATUi1oRvrkQnUP", "--out", str(out)],
+                   prompt=lambda p: SEED, get=_get, now=DAY0) == 1 and not out.exists()
+    bad = lambda url: (200, {"network": "devnet", "genesisHash": GEN})   # noqa: E731
+    assert ps.main(["--expect", ADDR, "--out", str(out)], prompt=lambda p: SEED, get=bad, now=DAY0) == 1
+    assert not out.exists()
+
+
+# --- gửi theo lịch -----------------------------------------------------------------------------------------------
+
+def test_before_next_ts_nothing_is_called():
+    calls = []
+    st = {"next_ts": DAY0 + 999999}
+    out = sp.run(_doc(), st, DAY0, get=lambda u: calls.append(u), post=None, txs_fn=lambda a: calls.append(a))
+    assert out == "wait" and calls == []
+
+
+def test_sends_latest_due_slot_and_waits_a_day():
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600                                      # 20:00Z: khung 19:45 đã tới
+    ok = (200, {"success": True, "txHash": "0xabc"})
+    out = sp.run(_doc(), st, now, get=_get, post=_post([ok], sent), txs_fn=lambda a: [])
+    assert out.startswith("claimed") and sent[0]["nonce"] == str((DAY0 + 19 * 3600 + 5 * 60) * 1000)
+    assert sent[0]["address"] == ADDR and st["next_ts"] == int(now) + fac.DAY + 120 and "pending" not in st
+
+
+def test_busy_faucet_retries_every_20s_bounded_then_keeps_the_same_nonce():
+    sent, naps, st = [], [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy"})] * sp.TRIES, sent),
+                 txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None)
+    assert out == "busy-retry-later" and len(sent) == sp.TRIES and naps == [sp.PAUSE_SEC] * (sp.TRIES - 1)
+    assert len({b["nonce"] for b in sent}) == 1 and st["pending"] == sent[0]["nonce"]
+    assert st["next_ts"] == now + sp.BUSY_WAIT
+    sent2 = []                                                  # lượt lịch sau: CÙNG nonce dù đã có khung mới hơn
+    sp.run(_doc(), st, now + 3700, get=_get, post=_post([(200, {"success": True, "txHash": "0x1"})], sent2),
+           txs_fn=lambda a: [])
+    assert sent2[0]["nonce"] == sent[0]["nonce"]
+
+
+def test_refusal_is_final_and_honours_retry_after():
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get,
+                 post=_post([(429, {"reason": "agent_cooldown", "retryAfterSeconds": 5000})], sent), txs_fn=lambda a: [])
+    assert out == "refused:429:agent_cooldown" and len(sent) == 1
+    assert st["next_ts"] == now + 5000 and sent[0]["nonce"] in st["used"] and "pending" not in st
+
+
+def test_recent_grant_on_chain_skips_the_faucet():
+    calls = []
+    grant = {"hash": "0xg", "method": "batchAll", "section": "utility", "sender": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw",
+             "success": True, "timestamp": str((DAY0 + 19 * 3600) * 1000),
+             "params": [[{"section": "balances", "method": "transferKeepAlive",
+                          "args": {"dest": {"Id": ADDR}, "value": "10,000,000,000,000,000,000"}}]]}
+    st = {}
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: calls.append(u), post=None, txs_fn=lambda a: [grant])
+    assert out == "already-granted" and calls == [] and st["next_ts"] == DAY0 + 19 * 3600 + fac.DAY + 120
+
+
+def test_closed_faucet_or_no_due_slot_waits_without_posting():
+    sent = []
+    closed = lambda u: (_get(u) if u.endswith("/chain") else (200, {"faucet": {"status": "daily_cap_reached"}}))  # noqa: E731
+    st = {}
+    assert sp.run(_doc(), st, DAY0 + 20 * 3600, get=closed, post=_post([], sent), txs_fn=lambda a: []) \
+        == "faucet-closed:daily_cap_reached" and sent == []
+    st2 = {}
+    assert sp.run(_doc(), st2, DAY0 + 60, get=_get, post=_post([], sent), txs_fn=lambda a: []) == "no-signature"
+    late = DAY0 + 10 * 86400
+    assert sp.run(_doc(), {}, late, get=_get, post=_post([], sent), txs_fn=lambda a: []) == "no-signature:file-exhausted"
+    assert sent == []
+
+
+def test_genesis_mismatch_never_posts():
+    sent = []
+    other = lambda u: (200, {"network": "testnet", "genesisHash": "0x" + "11" * 32}) if u.endswith("/chain") else (200, LIMITS)  # noqa: E731
+    assert sp.run(_doc(), {}, DAY0 + 20 * 3600, get=other, post=_post([], sent), txs_fn=lambda a: []) == "chain-mismatch"
+    assert sent == []
+
+
+def test_claim_after_waking_in_the_morning_uses_the_slot_just_passed():
+    # Máy ngủ qua đêm, mở lúc 01:22Z: khung 01:05 (17 phút trước) được gửi, không phải khung cũ của tối hôm trước.
+    sent = []
+    now = DAY0 + 86400 + 3600 + 22 * 60
+    sp.run(_doc(), {}, now, get=_get, post=_post([(200, {"success": True, "txHash": "0x1"})], sent), txs_fn=lambda a: [])
+    assert sent[0]["nonce"] == str((DAY0 + 86400 + 3600 + 5 * 60) * 1000)
+
+
+def test_dust_transfer_from_a_stranger_is_not_a_faucet_grant():
+    # Testnet 29/11 08:32Z: một ví lạ chuyển 0.001 FLOP vào ví agent -> trước đây bị coi là "đã nhận faucet", hoãn 24 giờ.
+    dust = {"hash": "0xdust", "method": "transferKeepAlive", "section": "balances",
+            "sender": "5DLeyzzMT2jVaN14Vv9xjdeEuTmCFAf9bo72hGh4pL7LHo9h", "success": True,
+            "timestamp": str((DAY0 + 19 * 3600) * 1000), "params": [{"Id": ADDR}, "1,000,000,000,000,000"]}
+    st = {}
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: (500, None), post=None, txs_fn=lambda a: [dust])
+    assert out != "already-granted" and not st.get("last_ok_ts")
+
+
+def test_grant_pending_then_429_counts_as_granted(monkeypatch):
+    # Testnet 30/11 07:04Z: faucet trả grant_pending (đang xếp hàng cấp) rồi 429 -> 10 FLOP về ví 07:05Z. Trước đây lịch
+    # coi là bị từ chối và xin lại (bị từ chối) mỗi giờ suốt 24 giờ.
+    monkeypatch.setattr(sp, "PAUSE_SEC", 0)
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [],
+                 post=_post([(503, {"reason": "grant_pending"}), (429, {})], sent))
+    assert out == "granted-queued:429" and len(sent) == 2 and sent[0]["nonce"] == sent[1]["nonce"]
+    assert st["last_ok_ts"] == now and st["next_ts"] == now + fac.DAY + 120 and "pending" not in st
+
+
+def test_plain_429_without_a_queued_grant_is_still_a_refusal(monkeypatch):
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [], post=_post([(429, {})], sent))
+    assert out == "refused:429:" and not st.get("last_ok_ts") and st["next_ts"] == now + 3600
+
+
+def test_cloudflare_html_429_keeps_the_nonce_and_waits(monkeypatch):
+    # 01/12 08:38Z: Cloudflare trước faucet trả 429 trang HTML (không JSON) -> yêu cầu chưa tới faucet, không phải từ chối.
+    monkeypatch.setattr(sp, "PAUSE_SEC", 0)
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [],
+                 post=_post([(503, {"error": "Faucet busy; retry with the same nonce"}), (429, None)], sent))
+    assert out == "edge-rate-limited:429" and len(sent) == 2
+    assert st["pending"] == sent[0]["nonce"] and sent[0]["nonce"] not in (st.get("used") or [])
+    assert st["next_ts"] == now + sp.EDGE_LIMIT_WAIT + sp.EDGE_MARGIN_SEC and not st.get("last_ok_ts")
+    sent2 = []                                                  # lượt sau: CÙNG nonce
+    sp.run(_doc(), st, st["next_ts"] + 1, get=_get, txs_fn=lambda a: [],
+           post=_post([(200, {"success": True, "txHash": "0x1"})], sent2))
+    assert sent2[0]["nonce"] == sent[0]["nonce"]
+
+
+def test_busy_error_field_is_logged(monkeypatch):
+    monkeypatch.setattr(sp, "PAUSE_SEC", 0)
+    logs, sent = [], []
+    sp.run(_doc(), {}, DAY0 + 20 * 3600, get=_get, sleep=lambda s: None, txs_fn=lambda a: [], log=logs.append,
+           post=_post([(503, {"error": "Faucet busy; retry with the same nonce"})] * sp.TRIES, sent))
+    assert "Faucet busy" in logs[0]
+
+
+def test_edge_block_wait_counts_from_the_block_not_the_run_start(monkeypatch):
+    # 02/12: lượt bắt đầu 10:44:30, bị Cloudflare chặn 10:44:55 (Retry-After 1 giờ) -> hẹn 11:44:31 vẫn còn bị chặn.
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+
+    def post(url, data):
+        sent.append(data)
+        if len(sent) <= 3:
+            return 503, {"reason": "faucet_busy"}, {}
+        return 429, None, {"Retry-After": "3600"}
+    out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [], post=post)
+    assert out == "edge-rate-limited:429" and len(sent) == 4
+    assert st["next_ts"] == now + 3 * sp.PAUSE_SEC + 3600 + sp.EDGE_MARGIN_SEC

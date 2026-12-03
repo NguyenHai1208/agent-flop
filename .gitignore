@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Coverage
+.coverage
+coverage.xml
+htmlcov/
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Secrets — never commit real env files (only .env.example is tracked)
+.env
+.env.*
+!.env.example
+
+# Agent runtime state (persisted via actions/cache, not committed)
+state.json
+state.json.tmp
+token_ledger.json
+token_ledger_testnet.json
+flop_pacer.json
+flop_faucet.json
+*.json.tmp
+
+# Chữ ký faucet ký sẵn + trạng thái gửi (tools/presign_faucet.py) — không bí mật nhưng không thuộc repo
+faucet_presigned*.json
+
+# Seed / khoá ví — KHÔNG BAO GIỜ commit (chỉ để trong GitHub Secrets hoặc file offline chmod 600)
+*seed*.txt
+*.seed
+*.key
+*.pem
+keystore*/
+.flop/
+*.faucet-claim.json

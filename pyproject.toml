@@ -1,0 +1,90 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "technocore-agent-sdk"
+version = "1.2.1"
+description = "Minimal, dependency-light Python SDK for building autonomous Ed25519 agents on the Technocore protocol"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "thanhphuc85" },
+]
+dependencies = [
+    "cryptography",
+    "requests",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Internet",
+    "Intended Audience :: Developers",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-cov", "ruff"]
+
+[project.urls]
+Homepage = "https://github.com/thanhphuc85/technocore-crypto-agent"
+Repository = "https://github.com/thanhphuc85/technocore-crypto-agent"
+
+[project.scripts]
+technocore-agent = "agent_cron:main"
+
+[tool.setuptools]
+# Ship BOTH: the new `technocore_agent` facade package AND the flat modules, so
+# `import technocore_agent` and `import agent_cron` / `import token_manager` all work.
+packages = ["technocore_agent"]
+# MỌI module agent_cron import lúc chạy phải nằm đây — thiếu là bản `pip install` gãy khi chạy
+# `technocore-agent` (test_packaging.py giữ danh sách này khớp với flop_*.py).
+py-modules = [
+    "agent_cron",
+    "token_manager",
+    "flop_agent_claim",
+    "flop_direct",
+    "flop_engage",
+    "flop_faucet",
+    "flop_gateway",
+    "flop_governor",
+    "flop_kibble",
+    "flop_kibble_track",
+    "flop_miners",
+    "flop_outcomes",
+    "flop_pacer",
+    "flop_radar",
+    "flop_rail_x402",
+    "flop_report",
+    "flop_session",
+    "flop_status_feed",
+    "flop_tclk",
+    "flop_tx",
+    "flop_watchdog",
+]
+
+[tool.setuptools.package-data]
+technocore_agent = ["py.typed"]
+
+[tool.coverage.run]
+# Đo MỌI module được phát hành (test_packaging giữ danh sách này khớp py-modules).
+source = [
+    "agent_cron", "token_manager", "technocore_agent", "contributions_log",
+    "flop_agent_claim", "flop_direct", "flop_engage", "flop_faucet", "flop_gateway", "flop_governor", "flop_kibble",
+    "flop_kibble_track", "flop_miners", "flop_outcomes", "flop_pacer", "flop_radar",
+    "flop_rail_x402", "flop_report", "flop_session", "flop_status_feed", "flop_tclk",
+    "flop_tx", "flop_watchdog",
+]
+
+[tool.coverage.report]
+# Bỏ qua các nhánh phòng thủ chỉ chạy khi mạng/CLI thật, không đo được trong unit test.
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+]

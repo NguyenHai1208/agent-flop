@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Chỉ đọc: CI chạy cả code từ PR (kể cả fork) -> không bao giờ cần quyền ghi.
+permissions:
+  contents: read
+
+jobs:
+  guard-generated-file:
+    # contributions-log.md is generated & bot-maintained on main; a PR must not edit it.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned)
+        with:
+          fetch-depth: 0
+      - name: Reject hand-edits to contributions-log.md
+        run: |
+          base="origin/${{ github.base_ref }}"
+          if git diff --name-only "$base"...HEAD | grep -qx 'contributions-log.md'; then
+            echo "::error file=contributions-log.md::This file is auto-generated and bot-maintained on main by the Contributions Log workflow. Don't commit changes to it in a PR — edit contributions_log.py instead; the bot regenerates the file after merge."
+            exit 1
+          fi
+          echo "OK: PR does not modify the generated contributions-log.md."
+
+  # Image CLI ghim theo digest (flop_direct.DEFAULT_IMAGE) mà agent chạy để mở phiên và lấy lại escrow: kéo đúng digest,
+  # in phiên bản CLI, kiểm SDK của image vẫn có những gì flop_recover.mjs dùng. Không seed, không ký, không mạng chain.
+  cli-image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned)
+      - name: Pinned CLI image runs and ships the SDK pieces the agent uses
+        run: |
+          IMAGE=$(python3 -c "import ast; t = ast.parse(open('flop_direct.py').read()); print([ast.literal_eval(n.value) for n in t.body if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'DEFAULT_IMAGE'][0])")
+          echo "image: $IMAGE"
+          case "$IMAGE" in *@sha256:*) ;; *) echo "::error::DEFAULT_IMAGE is not pinned by digest"; exit 1;; esac
+          docker pull -q "$IMAGE"
+          echo "image version: $(docker run --rm "$IMAGE" --version)"
+          echo "npm packages: $(docker run --rm -w /app --entrypoint node "$IMAGE" -p "const v = (p) => JSON.parse(require('fs').readFileSync(p, 'utf8')).version; '@flop-labs/cli ' + v('package.json') + ', @flop-labs/sdk ' + v('node_modules/@flop-labs/sdk/package.json')")"
+          # Mọi tuỳ chọn flop_direct.py truyền cho CLI phải còn (đổi tên/bỏ = mở phiên hỏng lúc chạy thật).
+          help_has() { out=$(docker run --rm "$IMAGE" "$@" --help 2>&1); for f in $FLAGS; do echo "$out" | grep -q -- "$f" || { echo "::error::'$*' lacks $f"; exit 1; }; done; }
+          FLAGS="--network --rpc-timeout --keystore --password-env --output" help_has
+          FLAGS="--secret-env --out --password-env --type" help_has keys import
+          FLAGS="--miner --model --prompt --max-flop --max-tokens --max-duration --via --endpoint" help_has session run
+          FLAGS="" help_has channel finalize
+          echo "CLI options used by the agent: OK"
+          docker run --rm -w /app --entrypoint node "$IMAGE" --input-type=module -e "
+            const sdk = await import('@flop-labs/sdk');
+            await import('@polkadot/keyring'); await import('@polkadot/util-crypto');
+            const cc = sdk.computeChannel;
+            const need = [typeof sdk.connectFlopApi, typeof cc.ComputeChannelChainClient, typeof cc.FlopChainSubmitter,
+                          typeof cc.ComputeChannelChainClient.prototype.timeout, typeof cc.ComputeChannelChainClient.prototype.expireForceOpen];
+            if (need.some(t => t !== 'function')) { console.error('missing SDK pieces', need); process.exit(1); }
+            console.log('SDK pieces for flop_recover.mjs: OK');"
+          FLOP_SCOUT_DRY=1 docker run --rm -w /app --entrypoint node -e FLOP_SCOUT_DRY "$IMAGE" --input-type=module \
+            -e "$(cat tools/miner_probe.mjs)" | grep -q '"pieces":"ok"' || { echo "::error::miner_probe.mjs cannot load SDK pieces"; exit 1; }
+          echo "SDK pieces for tools/miner_probe.mjs: OK"
+          FLOP_SCAN_DRY=1 docker run --rm -w /app --entrypoint node -e FLOP_SCAN_DRY "$IMAGE" --input-type=module \
+            -e "$(cat flop_chainscan.mjs)" | grep -q '"pieces":"ok"' || { echo "::error::flop_chainscan.mjs cannot load SDK pieces"; exit 1; }
+          echo "SDK pieces for flop_chainscan.mjs: OK"
+
+  # Workflow cầm seed (agent_cron) và workflow có quyền ghi (contributions-log) chỉ cài từ
+  # file khoá + hash. Job này bắt lệch: thêm phụ thuộc vào pyproject mà quên tạo lại khoá
+  # thì agent sẽ hỏng lúc chạy thật — báo ở PR thay vì lúc đó.
+  lockfiles:
+    # Agent chạy trên 24.04 (ghim); 26.04 kiểm sẵn để chuyển có chủ đích sau testnet.
+    strategy:
+      matrix:
+        os: [ubuntu-24.04]   # repo private: 1 OS cho đỡ tốn phút Actions
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
+        with:
+          python-version: '3.12'
+      - name: Agent runtime installs from requirements.lock alone
+        run: |
+          python -m venv /tmp/rt && /tmp/rt/bin/pip install -q --require-hashes --no-deps -r requirements.lock
+          /tmp/rt/bin/python -m pip check
+          /tmp/rt/bin/python -c "import agent_cron, token_manager, technocore_agent, flop_session, flop_governor, flop_outcomes; print('runtime imports OK')"
+      - name: Release build tooling installs from requirements-build.lock and builds without isolation
+        run: |
+          python -m venv /tmp/bld && /tmp/bld/bin/pip install -q --require-hashes --no-deps -r requirements-build.lock
+          /tmp/bld/bin/python -m pip check
+          /tmp/bld/bin/python -m build --no-isolation -o /tmp/dist . && ls /tmp/dist
+      - name: Dev lock installs and collects tests
+        run: |
+          python -m venv /tmp/dev && /tmp/dev/bin/pip install -q --require-hashes --no-deps -r requirements-dev.lock
+          /tmp/dev/bin/python -m pip check
+          /tmp/dev/bin/python -m pytest --collect-only -q | tail -1
+
+  test:
+    # Ghim 24.04: ubuntu-latest chuyển sang 26.04 (2026-11-08) không còn Python 3.9 -> job 3.9 lỗi ngay
+    # ở setup-python và kéo hủy cả ma trận. pyproject vẫn hứa >=3.9; agent_cron cũng chạy 24.04.
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python-version: ['3.12']   # repo private: chỉ bản Python agent chạy thật (3.12)
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned)
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: pip install -e .[dev]
+
+      - name: Lint (errors only)
+        run: ruff check --select=E9,F63,F7,F82 .
+
+      - name: Test
+        run: pytest -q --cov --cov-report=xml --cov-report=term-missing
+
