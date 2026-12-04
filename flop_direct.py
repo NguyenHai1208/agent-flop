@@ -1659,6 +1659,26 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     plist = [p for p in (prompts if prompts is not None else [prompt]) if p]
     g = dict(state.get(KEY) or {})
     out = {"outcome": "?", "opened": 0, "booked": 0, "booked_flop": 0.0, "settled": 0, "sessions": []}
+    # Gỡ cầu dao MỘT LẦN sau khi sửa lỗi phía agent (FLOP_DIRECT_BREAKER_RESET_AT = giờ epoch của bản sửa): chuỗi lỗi
+    # bắt đầu TRƯỚC mốc đó do lỗi đã sửa, không phải do mạng. Mỗi mốc chỉ dùng một lần.
+    try:
+        reset_at = int(_env("FLOP_DIRECT_BREAKER_RESET_AT") or 0)
+    except ValueError:
+        reset_at = 0
+    fr0 = g.get("fail_run") if isinstance(g.get("fail_run"), dict) else {}
+    if reset_at and reset_at <= now and int(g.get("breaker_reset_seen") or 0) < reset_at \
+            and int(fr0.get("since") or now) < reset_at:
+        g["breaker_reset_seen"] = reset_at
+        g.pop("fail_run", None)
+        if g.get("wait_why") == "fail breaker":
+            g.pop("wait_until", None)
+            g.pop("wait_why", None)
+        for st0 in (g.get("miners") or {}).values():
+            if isinstance(st0, dict) and int(st0.get("wait_until") or 0) > now:
+                st0.pop("wait_until", None)
+                st0.pop("wait_why", None)
+                st0.pop("fail_streak", None)
+        log("[direct] gỡ cầu dao + nghỉ của miner (FLOP_DIRECT_BREAKER_RESET_AT): chuỗi lỗi trước bản sửa")
 
     def done(outcome, **kw):
         out.update(outcome=outcome, **kw)

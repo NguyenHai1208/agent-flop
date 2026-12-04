@@ -3810,3 +3810,16 @@ def test_fit_tokens():
     assert fd.fit_tokens("x" * 400, 1024, 16.0, 3.0, 300) == fd.MIN_TOKENS
     assert fd.fit_tokens("x" * 40, 1024, 16.0, 100.0, 300) == int(100 * 300 * 0.5 / 16) - 10
     assert fd.fit_tokens("x" * 40, 8, 16.0, 3.0, 300) == 8
+
+
+def test_breaker_reset_clears_an_older_failure_run_once(monkeypatch):
+    st = {fd.KEY: {"fail_run": {"n": 4, "since": NOW - 3600, "tripped_n": 4, "trips": 1, "miners": ["a", "b"]},
+                   "wait_until": NOW + 5 * 3600, "wait_why": "fail breaker"}}
+    monkeypatch.setenv("FLOP_DIRECT_BREAKER_RESET_AT", str(NOW - 60))
+    cli = CLI()
+    assert step(st, cli)["outcome"] == "opened"
+    assert st[fd.KEY]["breaker_reset_seen"] == NOW - 60
+    st[fd.KEY].update(fail_run={"n": 4, "since": NOW + 10, "miners": ["a", "b"]}, wait_until=NOW + 7200,
+                      wait_why="fail breaker")
+    cli = CLI()
+    assert step(st, cli, now=NOW + 20)["outcome"] != "opened" and cli.sessions() == []
