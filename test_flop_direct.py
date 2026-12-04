@@ -3787,3 +3787,26 @@ def test_request_offer_reads_only_a_signed_200_answer():
     assert ok == [offer()] and calls == ["https://m.example/session/offer"]
     assert fd.request_offer("https://m", post=lambda url, **k: R(503, {"error": "no free capacity"})) == []
     assert fd.request_offer("https://m", post=lambda url, **k: R(200, {"offer": {}})) == []
+
+
+def test_fixed_escrow_fits_tokens_to_a_slow_miner(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "0.5")
+    monkeypatch.setenv("FLOP_DIRECT_MODEL", "qwen/qwen3-8b")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_TOKENS", "1024")
+    cli = CLI()
+    r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 3.0)
+    run = cli.sessions()[0]["cmd"]
+    assert r["outcome"] == "opened" and run[run.index("--max-tokens") + 1] == str(
+        fd.fit_tokens("What is 2+2?", 1024, 16.0, 3.0, fd.DEFAULT_SETTLE_TARGET_SEC))
+    assert int(run[run.index("--max-tokens") + 1]) < 64
+    cli = CLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 50000.0)
+    run = cli.sessions()[0]["cmd"]
+    assert run[run.index("--max-tokens") + 1] == "1024"
+
+
+def test_fit_tokens():
+    assert fd.fit_tokens("x" * 40, 1024, 16.0, 3.0, 300) == 18
+    assert fd.fit_tokens("x" * 400, 1024, 16.0, 3.0, 300) == fd.MIN_TOKENS
+    assert fd.fit_tokens("x" * 40, 1024, 16.0, 100.0, 300) == int(100 * 300 * 0.5 / 16) - 10
+    assert fd.fit_tokens("x" * 40, 8, 16.0, 3.0, 300) == 8

@@ -574,6 +574,17 @@ def model_size_b(slug: str):
         return None
 
 
+def fit_tokens(prompt: str, max_tokens: int, gn_per_token: float, cap_gfs: float, secs: int,
+               safety: float = 0.5) -> int:
+    """Số token trả lời cho phiên CỌC CỐ ĐỊNH: việc (token đề + token trả lời) x GFLOP/token phải xong trong
+    `safety` x cap x `secs` giây. Không thấp hơn MIN_TOKENS (miner rất chậm vẫn thử phiên ngắn nhất)."""
+    ptok = max(1, len(prompt or "") // 4)
+    if gn_per_token <= 0 or cap_gfs <= 0 or secs <= 0:
+        return int(max_tokens)
+    room = int(cap_gfs * secs * safety / gn_per_token) - ptok
+    return max(min(MIN_TOKENS, int(max_tokens)), min(int(max_tokens), room))
+
+
 def plan_session(*, prompt: str, max_tokens: int, gn_per_token: float, cap_gfs: float, price: Decimal,
                  min_escrow: Decimal, escrow_cap: Decimal, settle_target: int, margin: float,
                  max_duration=None, max_overpay: float = None, overpay_min: Decimal = None):
@@ -2515,6 +2526,24 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     last = ("no_offer", f"FLOP_DIRECT_MAX_FLOP {max_flop} < minEscrow của offer {esc} — CLI sẽ không "
                                         "khớp offer; bỏ FLOP_DIRECT_MAX_FLOP để tự lấy theo offer")
                     continue
+                if cfg["max_flop"] is not None:
+                    # Cọc cố định vẫn phải thu SỐ TOKEN cho vừa công suất miner: SDK hoàn kênh (không settle) khi việc
+                    # đã kiểm vượt cap x thời hạn kênh. 04/12: miner 3 GFLOP/s, kênh 1200 s, agent xin 1024 token
+                    # qwen3-8b (~16k GFLOP) -> hoàn sau 20 phút; agent khác xin ~20 token (311 GFLOP) thì PAID.
+                    cap = st.get("cap")
+                    if not cap and miner_cap_fn is not None:
+                        try:
+                            cap = miner_cap_fn(m["miner"])
+                        except Exception:
+                            cap = None
+                        if cap:
+                            st["cap"] = float(cap)
+                    learned = (g.get("gnpt") or {}).get(info["model_hash"])
+                    size = model_size_b(m["model"])
+                    gnpt = float(learned) if isinstance(learned, (int, float)) and learned > 0 else (
+                        2.0 * size if size else DEFAULT_GN_PER_TOKEN)
+                    secs = min(cfg["settle_target"], int(info["min_duration"] or cfg["settle_target"]))
+                    tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs)
                 out["escrow"], out["escrow_src"] = max_flop, ("offer" if cfg["max_flop"] is None else "fixed")
             elif max_flop is None:
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
