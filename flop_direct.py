@@ -2689,6 +2689,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             low = msg.lower()
             log(f"[direct] phiên với miner {m['miner'][:8]}… thất bại (mã {rc}): {msg[:200]}"
                 + (f" — kênh {ch[:12]}…" if has_ch else ""))
+            diag = err.get("diagnostics")
+            if isinstance(diag, dict):
+                # Giai đoạn lỗi + bước thu hồi (SDK getDirectSessionDiagnostics): chỉ mã/giai đoạn, không chứa bí mật.
+                log(f"[direct] chẩn đoán: {json.dumps(diag, ensure_ascii=False)[:400]}")
             unsupported = "unknown option" in low or "unknown command" in low      # lỗi cú pháp: CLI chưa làm gì
             runtime_old = "unsupported runtime spec version" in low                # SDK từ chối runtime chain mới
             below_min, min_need = min_escrow_hint(msg)                             # chain nâng escrow tối thiểu
