@@ -428,7 +428,7 @@ jobs:
           # FLOP chừa lại cho phí giao dịch khi thu escrow theo số dư ví (mặc định 0.5).
           # agent-flop: lần xin đầu ví mới chỉ nhận 1 FLOP và phải CHI nó mới được cấp 10 FLOP -> chừa 0.1 (phí mở/settle
           # kênh ~0.015 mỗi giao dịch), không phải 0.5, để phiên đầu vừa ~0.9 FLOP.
-          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '0.1' }}
+          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '0.15' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 1020, trần 1080): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng.
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
