@@ -106,7 +106,7 @@ def main() -> int:
     ms.MAX_PROBES = max(ms.MAX_PROBES, len(eps))
     proofs = ms.probe(eps)
 
-    rows, seen = [], set()
+    rows, seen, explorer_down = [], set(), False
     for ep in eps:
         pr = proofs.get(ep) or {}
         ss58 = found[ep]["accounts"].get(str(pr.get("account") or ""))
@@ -116,10 +116,11 @@ def main() -> int:
         if pub in seen or pub == self_pub:
             continue
         seen.add(pub)
-        ch = ms.explorer_channels(ss58)
+        ch = [] if explorer_down else ms.explorer_channels(ss58)
         if ch is None:
-            print(f"[rank] explorer không trả lời — dừng ở {ss58[:8]}…; chạy lại sau")
-            break
+            # Explorer lỗi: không còn số liệu kênh, nhưng vẫn quét tiếp để hỏi offer của mọi miner.
+            print(f"[rank] explorer không trả lời từ {ss58[:8]}… — phần còn lại không có số liệu kênh")
+            explorer_down, ch = True, []
         st = size_stats(ch, now, escrow, window_s, self_pub)
         slug = str(pr.get("slug") or "").lower()
         mh = "0x" + str(pr.get("model_hash") or "").lower().removeprefix("0x")
