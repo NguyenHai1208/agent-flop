@@ -1,0 +1,28 @@
+name: chain-peek
+# Chạy tay, CHỈ ĐỌC chain testnet: số dư ví agent, trạng thái kênh, phí ước tính của lệnh hoàn tiền. Không cần secret.
+on:
+  workflow_dispatch:
+    inputs:
+      channels:
+        description: 'ID kênh (0x…64 hex), ngăn dấu phẩy'
+        default: '0xcfb0443b1f698f11f6a401ec74657941c2c25cc4df328f2462fd79bb4351b1b6,0x8dc031cd7483ed49957cd91854c2d2a1f333cd6d2ed4babe055660531b08b8c8'
+      addr:
+        description: 'Ví agent'
+        default: '5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM'
+permissions:
+  contents: read
+jobs:
+  peek:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Peek
+        env:
+          PEEK_RPC: wss://testnet.flop.network
+          PEEK_ADDR: ${{ inputs.addr }}
+          PEEK_CHANNELS: ${{ inputs.channels }}
+        run: |
+          IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
+          docker run --rm -w /app --entrypoint node -e PEEK_RPC -e PEEK_ADDR -e PEEK_CHANNELS "$IMG" \
+            --input-type=module -e "$(cat tools/chain_peek.mjs)"
