@@ -5,11 +5,11 @@ Faucet chỉ cần chữ ký trên `flop-faucet-agent/v1|<genesis>|<địa chỉ
 
 - Seed nhập ẨN (getpass), chỉ nằm trong RAM; file ra KHÔNG chứa seed.
 - Địa chỉ suy ra phải đúng `--expect`; mạng và genesis đọc từ faucet `/chain` phải khớp testnet trước khi ký.
-- Mỗi ngày (UTC) ký 24 KHUNG GIỜ (mặc định hh:05 mỗi giờ): máy có thể ngủ lúc tới hạn và chỉ gửi khi bạn mở máy, nên
-  mốc 24 giờ trôi dần trong ngày — giờ nào cũng phải có sẵn chữ ký. nonce = mili giây UTC của khung đó (thập phân,
-  tăng dần), nên dù faucet có đòi nonce gần giờ gửi thì chữ ký dùng (khung vừa qua, ≤ 1 giờ) vẫn khớp.
+- Mặc định 90 ngày, mỗi ngày (UTC) 72 KHUNG GIỜ — mỗi 20 phút (hh:05, hh:25, hh:45), khớp nhịp gửi 20 phút/đợt của
+  send_presigned_claim.py: máy có thể ngủ lúc tới hạn và mốc 24 giờ trôi dần trong ngày, nên lúc nào cũng phải có sẵn
+  chữ ký. nonce = mili giây UTC của khung đó (thập phân, tăng dần), nên chữ ký dùng luôn là khung vừa qua (≤ 20 phút).
 
-Cách chạy (từ thư mục repo, mỗi tháng một lần):
+Cách chạy (từ thư mục repo, 90 ngày một lần):
   python tools/presign_faucet.py --expect <địa chỉ ví agent>
 Ra: %USERPROFILE%\\.flop-faucet\\faucet_presigned.json (đổi bằng --out). Gửi tự động: tools/send_presigned_claim.py.
 """
@@ -32,7 +32,7 @@ import flop_agent_claim as fac  # noqa: E402
 import flop_gateway  # noqa: E402
 from claim_faucet import http_get, read_seed  # noqa: E402
 
-DEFAULT_SLOTS = ",".join(f"{h:02d}:05" for h in range(24))
+DEFAULT_SLOTS = ",".join(f"{h:02d}:{m:02d}" for h in range(24) for m in (5, 25, 45))   # mỗi 20 phút
 DEFAULT_DIR = Path(os.environ.get("USERPROFILE") or Path.home()) / ".flop-faucet"
 
 
@@ -61,7 +61,7 @@ def build(key, address: str, genesis: str, times: list) -> dict:
 def main(argv=None, *, prompt=None, get=http_get, now=None):
     ap = argparse.ArgumentParser(description="Ký sẵn yêu cầu xin faucet testnet cho nhiều ngày (không lưu seed).")
     ap.add_argument("--expect", required=True, help="địa chỉ SS58 của ví agent; seed phải suy ra đúng địa chỉ này")
-    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--days", type=int, default=90)
     ap.add_argument("--slots", default=DEFAULT_SLOTS, help="giờ UTC mỗi ngày, HH:MM ngăn dấu phẩy")
     ap.add_argument("--start", default=None, help="ngày UTC bắt đầu YYYY-MM-DD (mặc định hôm nay)")
     ap.add_argument("--out", default=str(DEFAULT_DIR / "faucet_presigned.json"))

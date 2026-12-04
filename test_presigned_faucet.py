@@ -56,11 +56,11 @@ def test_presign_writes_verifiable_signatures_and_no_seed(tmp_path):
     raw = out.read_text(encoding="utf-8")
     assert SEED not in raw and SEED.upper() not in raw
     doc = json.loads(raw)
-    assert doc["address"] == ADDR and doc["genesis"] == GEN and len(doc["claims"]) == 72          # 3 ngày x 24 giờ
+    assert doc["address"] == ADDR and doc["genesis"] == GEN and len(doc["claims"]) == 216         # 3 ngày x 72 khung (20 phút)
     first = doc["claims"][0]
     assert first["not_before"] == DAY0 + 5 * 60 and first["nonce"] == str(first["not_before"] * 1000)
     gaps = {b["not_before"] - a["not_before"] for a, b in zip(doc["claims"], doc["claims"][1:])}
-    assert gaps == {3600}                                       # giờ nào cũng có chữ ký: mở máy lúc nào cũng gửi được
+    assert gaps == {1200}                                       # 20 phút nào cũng có chữ ký: mở máy lúc nào cũng gửi được
     pub = KEY.public_key()
     for c in doc["claims"]:
         pub.verify(bytes.fromhex(c["signature"][2:]), fac.message(GEN, ADDR, c["nonce"]))
@@ -91,7 +91,7 @@ def test_sends_latest_due_slot_and_waits_a_day():
     now = DAY0 + 20 * 3600                                      # 20:00Z: khung 19:45 đã tới
     ok = (200, {"success": True, "txHash": "0xabc"})
     out = sp.run(_doc(), st, now, get=_get, post=_post([ok], sent), txs_fn=lambda a: [])
-    assert out.startswith("claimed") and sent[0]["nonce"] == str((DAY0 + 19 * 3600 + 5 * 60) * 1000)
+    assert out.startswith("claimed") and sent[0]["nonce"] == str((DAY0 + 19 * 3600 + 45 * 60) * 1000)
     assert sent[0]["address"] == ADDR and st["next_ts"] == int(now) + fac.DAY + 120 and "pending" not in st
 
 

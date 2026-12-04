@@ -249,13 +249,13 @@ BUSY = (503, {"success": False, "reason": "faucet_busy"}, {"Retry-After": "1"})
 
 def test_burst_retries_the_same_nonce_then_waits_from_the_start_of_the_burst():
     sent, naps = [], []
-    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 15, sent), sleep=naps.append, log=lambda *_: None)
-    assert len(sent) == 15 and len({b["nonce"] for _, b in sent}) == 1
-    assert naps == [20] * 14
-    assert out == "retry:503:faucet_busy:burst15" and rec["nonce"] == sent[0][1]["nonce"]
-    assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BUSY_WAIT_SEC            # ~20 phút nghỉ sau đợt ~5 phút
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 20, sent), sleep=naps.append, log=lambda *_: None)
+    assert len(sent) == 20 and len({b["nonce"] for _, b in sent}) == 1
+    assert naps == [20] * 19
+    assert out == "retry:503:faucet_busy:burst20" and rec["nonce"] == sent[0][1]["nonce"]
+    assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BUSY_WAIT_SEC            # đợt sau bắt đầu 20 phút sau đầu đợt
     rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 600, _get(), _post([], sent), sleep=naps.append)
-    assert out2 == "wait" and len(sent) == 15                              # chưa tới đợt sau: không gửi gì
+    assert out2 == "wait" and len(sent) == 20                              # chưa tới đợt sau: không gửi gì
 
 
 def test_burst_stops_when_granted_and_keeps_the_nonce_it_was_using():

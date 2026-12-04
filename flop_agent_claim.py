@@ -48,9 +48,9 @@ NONCE_MAX_AGE = 6 * 3600
 # 15 x 20 s, đợt cách đợt 25 phút (nghỉ ~20 phút) là nhịp đã đo trong tools/send_presigned_claim.py: 02/12 nghỉ ngắn
 # hơn (gửi liên tục 20 s; rồi nghỉ ~10 phút) đều bị Cloudflare 429 chặn IP 1 giờ. Faucet bận = hạn mức CHUNG đang đầy,
 # chỗ trống mở dần và ai gửi lúc đó thì được — đợt dày tăng cơ hội, nhưng KHÔNG thể nhận quá 10 FLOP / ví / 24 giờ.
-DEFAULT_BURST_TRIES = 15
+DEFAULT_BURST_TRIES = 20
 DEFAULT_BURST_PAUSE_SEC = 20
-DEFAULT_BUSY_WAIT_SEC = 1500
+DEFAULT_BUSY_WAIT_SEC = 1200
 # Cloudflare trước faucet chặn theo IP (429, trang HTML không phải JSON): yêu cầu CHƯA tới faucet -> giữ nonce, nghỉ.
 EDGE_LIMIT_WAIT = 900
 EDGE_MARGIN_SEC = 60
