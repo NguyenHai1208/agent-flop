@@ -2,7 +2,7 @@ name: Technocore Agent Automation
 
 on:
   schedule:
-    - cron: '*/5 * * * *'   # mỗi 5 phút (sàn cron; repo PUBLIC -> free; repo private tốn phút Actions, xem README). Dày hơn để bắt job
+    - cron: '2-59/5 * * * *'   # mỗi 5 phút, lệch phút :00 (sàn cron; repo PUBLIC -> free; repo private tốn phút Actions, xem README). Dày hơn để bắt job
                             # kibble + LOCK tclk trước khi cuộn khỏi cửa sổ 200 tin (offers ~15'/200)
   workflow_dispatch:
     inputs:

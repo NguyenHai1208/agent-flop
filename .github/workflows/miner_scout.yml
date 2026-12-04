@@ -5,7 +5,7 @@ name: miner-scout
 # mở kênh, KHÔNG tự sửa FLOP_DIRECT_MINERS (thêm miner vẫn do người duyệt). Xem tools/miner_scout.py.
 on:
   schedule:
-    - cron: '23 */4 * * *'   # mỗi 4 giờ, phút 23 (lệch giờ chẵn — giờ chẵn GitHub hay dồn lịch)
+    - cron: '27 */4 * * *'   # mỗi 4 giờ, phút 23 (lệch giờ chẵn — giờ chẵn GitHub hay dồn lịch)
   workflow_dispatch:
 
 permissions:
