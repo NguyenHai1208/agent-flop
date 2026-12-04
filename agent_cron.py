@@ -6066,7 +6066,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
-            miner_info_fn=miner_info,
+            miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
@@ -6186,12 +6186,12 @@ def direct_network(testnet: bool) -> str:
 
 
 def direct_deadline() -> float:
-    """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống quá maxDuration của kênh (thường 600 s) + biên, nên
-    không vừa ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu KV). Mặc định 1020 s,
-    trần 1080 s: job có timeout-minutes 20 và còn các bước dựng môi trường/lưu cache ngoài Python."""
+    """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống quá maxDuration của kênh + biên (offer miner ký 04/12:
+    1200 block = 1200 s), nên không vừa ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu
+    KV). Mặc định 1650 s, trần 1720 s: job có timeout-minutes 30 và còn các bước dựng môi trường/lưu cache ngoài Python."""
     if _RUN_STARTED is None:
         return float("inf")
-    return _RUN_STARTED + max(60.0, min(1080.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1020)))
+    return _RUN_STARTED + max(60.0, min(1720.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1650)))
 
 
 def run_deadline() -> float:

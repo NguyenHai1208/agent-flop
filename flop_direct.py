@@ -664,7 +664,7 @@ def docker_network() -> str:
     return v if v in DOCKER_NETWORKS else "bridge"
 
 
-def cli_command(workdir: str, env_names, name: str = None) -> tuple:
+def cli_command(workdir: str, env_names, name: str = None, docker_args=()) -> tuple:
     """(lệnh gốc, đường dẫn keystore mà CLI thấy). Mặc định image Docker ghim digest; FLOP_DIRECT_CLI =
     lệnh cục bộ (vd `node /path/cli.js`) cho môi trường không có Docker. Biến môi trường chỉ truyền TÊN
     (`-e NAME`) — giá trị không bao giờ nằm trên dòng lệnh. FLOP_DIRECT_IMAGE không ghim digest bị bỏ, dùng image
@@ -678,6 +678,7 @@ def cli_command(workdir: str, env_names, name: str = None) -> tuple:
     cmd = ["docker", "run", "--rm", "--network", docker_network(), "-v", f"{workdir}:/work"]
     if name:
         cmd += ["--name", name]               # để giết ĐÚNG container khi hết giờ (giết `docker` không dừng nó)
+    cmd += list(docker_args)
     for n in env_names:
         cmd += ["-e", n]
     return cmd + [image], "/work/keystore.json"
@@ -1508,12 +1509,92 @@ def _close_refunded(g: dict, ms: dict, p: dict, now: int, escrow=None) -> None:
             g["day"] = {"day": today, "escrow": round(max(0.0, float(dd.get("escrow") or 0) - float(esc)), 9)}
 
 
+# Offer KÝ SẴN do miner tự cấp: POST <endpoint>/session/offer (đường SDK LongSession.requestOffer). Testnet không còn
+# indexer công khai cho /api/session-offers (FLOPScan trả 404 từ 03/12), nên `session run --via offer` không tìm được
+# offer nào và kênh force thì miner không xác nhận (offer 04/12 đòi minEscrow từ 0.5 tới hàng chục FLOP; force 0.5 FLOP
+# dưới mức đó chỉ hết hạn rồi hoàn). Agent tự xin offer, rồi phục vụ lại cho CLI qua một "indexer" tạm trên máy chạy
+# (OfferRelay) — CLI vẫn tự kiểm chữ ký miner, hạn và nonce trên chain như với indexer thật.
+OFFER_RESPONSE_MAX = 64 * 1024
+
+
+def request_offer(endpoint: str, post=None, timeout: int = 15) -> list:
+    """[dòng offer] miner vừa ký ({"offer": {...}, "minerSignature": ...}), [] khi miner không cấp (404/401/402/503…).
+    Không ký gì, không mở kênh, không tốn FLOP."""
+    if post is None:
+        import requests
+        post = requests.post
+    r = post(str(endpoint).rstrip("/") + "/session/offer", data=b"", timeout=timeout, allow_redirects=False,
+             headers={"User-Agent": "agent-flop-direct/1"})
+    if getattr(r, "status_code", 0) != 200:
+        return []
+    body = getattr(r, "content", b"") or b""
+    if len(body) > OFFER_RESPONSE_MAX:
+        return []
+    row = r.json()
+    o = row.get("offer") if isinstance(row, dict) else None
+    if not isinstance(o, dict) or not isinstance(row.get("minerSignature"), str):
+        return []
+    return [row]
+
+
+class OfferRelay:
+    """Indexer tạm (GET /api/session-offers) cho CLI, chỉ phục vụ offer miner vừa ký cho agent này. Offer là điều khoản
+    CÔNG KHAI có chữ ký miner (không bí mật). Lắng nghe trên mọi giao diện vì container CLI (mạng bridge) gọi vào qua
+    host.docker.internal; runner GitHub không nhận kết nối từ ngoài."""
+
+    def __init__(self):
+        import http.server
+        import threading
+        import urllib.parse
+        rows = self.rows = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                u = urllib.parse.urlparse(self.path)
+                if u.path.rstrip("/") != "/api/session-offers":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                q = urllib.parse.parse_qs(u.query)
+                miner = (q.get("miner") or [""])[0]
+                model = (q.get("model") or [""])[0].lower()
+                data = [r for r in rows.get(_mkey(miner), [])
+                        if not model or str((r.get("offer") or {}).get("modelHash") or "").lower() == model]
+                body = json.dumps({"data": data}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), H)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def put(self, miner: str, rows: list) -> None:
+        self.rows[_mkey(miner)] = list(rows or [])
+
+    def url(self) -> str:
+        docker = not _env("FLOP_DIRECT_CLI") and docker_network() != "host"
+        return f"http://{'host.docker.internal' if docker else '127.0.0.1'}:{self.port}"
+
+    def close(self) -> None:
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        except Exception:
+            pass
+
+
 def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, prompt: str = None,
              prompts=None, book_fn=None, deny=(), deadline=None, runner=None, alert=None, log=print,
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
-             chain_channels_fn=None, ready_fn=None, miner_info_fn=None) -> dict:
+             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -2181,6 +2262,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
 
     offer_cache = {}
+    asked = {}                       # miner -> offer miner vừa tự ký (POST /session/offer), phục vụ lại qua OfferRelay
+    relay = None
     rpc_checked = rpc_ready_fn is None
     work, password, ks = None, None, None
     last = ("idle", "")                                               # (kết quả, lý do) của lần thử cuối
@@ -2310,6 +2393,21 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     except Exception as e:
                         offer_cache[k] = ("err", type(e).__name__)
                 kind, rows = offer_cache[k]
+                if request_offer_fn is not None and m.get("endpoint") and (kind == "err" or not rows):
+                    # Không có indexer công khai (404) hoặc miner không công bố: xin miner ký một offer cho agent.
+                    if k not in asked:
+                        try:
+                            asked[k] = list(request_offer_fn(m["endpoint"]) or [])
+                        except Exception as e:
+                            asked[k] = []
+                            log(f"[direct] miner {m['miner'][:8]}… không cấp offer ({type(e).__name__})")
+                    if asked[k]:
+                        kind, rows = "ok", asked[k]
+                        o0 = asked[k][0].get("offer") or {}
+                        log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
+                            f"FLOP, maxDuration {o0.get('maxDuration')} block")
+                    elif kind != "err":
+                        rows = []
                 if kind == "err":
                     st.update(wait_until=now + 900, wait_why="offer lookup")
                     last = ("offer_lookup_error", f"không đọc được session-offers ({rows})")
@@ -2473,9 +2571,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     last = ("refused", "keystore không ra đúng địa chỉ ví agent")
                     break
             env_run = {PASSWORD_ENV: password}
-            if indexer_url:
+            dargs = ()
+            if asked.get(_mkey(m["miner"])) and cfg["via"] != "force":
+                if relay is None:
+                    relay = OfferRelay()
+                relay.put(m["miner"], asked[_mkey(m["miner"])])
+                env_run["FLOP_INDEXER_URL"] = relay.url()
+                dargs = ("--add-host", "host.docker.internal:host-gateway")
+            elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
-            base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}")
+            base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
                           "--endpoint", m["endpoint"], "--prompt", prompt_i[:4000], "--max-flop", max_flop,
@@ -2667,6 +2772,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     finally:
         if work:
             shutil.rmtree(work, ignore_errors=True)
+        if relay is not None:
+            relay.close()
         g["miners"] = ms
         g["miner_idx"] = (start + tried) % max(1, len(miners))
         state[KEY] = g                     # ngoại lệ giữa phiên: mốc `attempt` vẫn tới tay caller để lưu

@@ -41,8 +41,8 @@ jobs:
     runs-on: ubuntu-24.04
     # Run thường ~1–2 phút (dài nhất đo được ~7,4 phút, faucet có thể chờ trong run ~10 phút).
     # Mặc định GitHub là 6 GIỜ: một run treo sẽ giữ hàng đợi `concurrency` và mọi run sau
-    # phải chờ (~72 run lỡ). 20 phút là đủ rộng cho run thật, đủ ngắn để không mất nửa ngày.
-    timeout-minutes: 20
+    # phải chờ (~72 run lỡ). 30 phút: phiên theo offer miner (kênh 1200 s) phải sống tới hạn kênh khi miner lỗi.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
 
@@ -392,7 +392,7 @@ jobs:
           # agent-flop: mặc định = 19 miner miner-scout chọn 03/12 23:16Z (info-proof hợp lệ, testnet, Qwen3-8B, ready,
           # đang trả cho agent khác; chỉ thiếu số liệu phiên cỡ ~1 FLOP). Endpoint do operator tự đăng, không chính thức.
           # flop_direct tự kiểm ready trước mỗi phiên, xếp theo kết cục thật, nghỉ miner lỗi. Ghi đè: Repo Variable.
-          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5FYqbRV5WH5gj5hh2XMFMyKrcDhrnEe5ipMGtodngvRVbG78 https://kozalak-miner.mkuru0.chatgpt.site qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087' }}
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55' }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
@@ -437,10 +437,10 @@ jobs:
           FLOP_DIRECT_TIMEOUT_SEC: ${{ vars.FLOP_DIRECT_TIMEOUT_SEC }}
           # offer (mặc định) = chỉ dùng offer có chữ ký của miner. auto/force có thể mở kênh cưỡng bức (khoá
           # FLOP tới hạn nếu miner không xác nhận) -> cần thêm FLOP_DIRECT_ALLOW_FORCE=on.
-          # agent-flop: FLOPScan đã gỡ /api/session-offers (404 mọi truy vấn, 03/12 23:30Z) -> đường "offer" không còn
-          # dùng được. Mở kênh FORCE với miner có tên (đã kiểm ready trước mỗi phiên), escrow cố định; miner không xác
-          # nhận thì escrow khoá tới hạn kênh (--max-duration 600) rồi agent tự thu hồi.
-          FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA || 'force' }}
+          # agent-flop: FLOPScan đã gỡ /api/session-offers (404, 03/12) và miner không xác nhận kênh FORCE 0.5 FLOP
+          # (04/12). Đường "offer" giờ tự xin miner ký offer (POST <endpoint>/session/offer) rồi đưa cho CLI qua
+          # indexer tạm trên runner — escrow cố định FLOP_DIRECT_MAX_FLOP phải >= minEscrow của offer.
+          FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA || 'offer' }}
           # Mạng mua trực tiếp (testnet | devnet); trống = theo TESTNET_ENABLED. Thời hạn kênh (giây) cho --max-duration.
           FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK || 'testnet' }}
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}

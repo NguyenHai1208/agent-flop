@@ -1488,9 +1488,9 @@ def test_open_channels_are_never_dropped_by_age():
 def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
-    assert ac.direct_deadline() == 2020.0
+    assert ac.direct_deadline() == 2650.0
     monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 2080.0
+    assert ac.direct_deadline() == 2720.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 
@@ -3716,3 +3716,74 @@ def test_a_refunded_session_counts_but_a_failed_channel_is_not_counted_twice():
     assert g["fail_run"]["n"] == 1
     fd._close_refunded(g, ms, {"channel": CH2, "ts": NOW, "miner": M2, "max_flop": "2", "error": "ack timeout"}, NOW)
     assert g["fail_run"]["n"] == 1
+
+
+# --- offer miner tự ký (POST /session/offer) qua indexer tạm -----------------------------------------------------
+
+def _get_offers(url, miner, model=""):
+    import urllib.parse
+    import urllib.request
+    q = urllib.parse.urlencode({"miner": miner, **({"model": model} if model else {}), "limit": "100"})
+    with urllib.request.urlopen(f"{url}/api/session-offers?{q}", timeout=5) as r:
+        return json.load(r)
+
+
+def test_miner_signed_offer_is_used_when_the_indexer_has_none():
+    seen = {}
+
+    class RelayCLI(CLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd and "run" in cmd:
+                url = env["FLOP_INDEXER_URL"].replace("host.docker.internal", "127.0.0.1")
+                seen["rows"] = _get_offers(url, MINER, MH)["data"]
+                seen["other"] = _get_offers(url, OTHER if "OTHER" in globals() else ADDR)["data"]
+            return super().__call__(cmd, env, timeout)
+
+    asked = []
+    cli = RelayCLI()
+    r = step({}, cli, offers=[], request_offer_fn=lambda ep: asked.append(ep) or [offer()])
+    assert r["outcome"] == "opened" and asked and seen["rows"] == [offer()] and seen["other"] == []
+    run = cli.sessions()[0]
+    assert run["env"]["FLOP_INDEXER_URL"].startswith("http://host.docker.internal:")
+    assert run["cmd"][run["cmd"].index("--add-host") + 1] == "host.docker.internal:host-gateway"
+
+
+def test_miner_signed_offer_also_covers_an_indexer_error():
+    def boom(miner, mh):
+        raise RuntimeError("404")
+    cli = CLI()
+    r = step({}, cli, offers_fn=boom, request_offer_fn=lambda ep: [offer()])
+    assert r["outcome"] == "opened"
+
+
+def test_no_miner_offer_falls_back_to_the_old_paths():
+    def boom(miner, mh):
+        raise RuntimeError("404")
+    cli, st = CLI(), {}
+    r = step(st, cli, offers_fn=boom, request_offer_fn=lambda ep: [])
+    assert r["outcome"] == "offer_lookup_error" and cli.calls == []
+    cli = CLI()
+    r = step({}, cli, offers=[], request_offer_fn=lambda ep: [])
+    assert r["outcome"] == "no_offer" and cli.calls == []
+
+
+def test_miner_offer_above_the_fixed_escrow_is_not_bought(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "0.5")
+    cli = CLI()
+    r = step({}, cli, offers=[], request_offer_fn=lambda ep: [offer(min_escrow=12 * 10 ** 18)])
+    assert r["outcome"] == "no_offer" and cli.calls == []
+
+
+def test_request_offer_reads_only_a_signed_200_answer():
+    class R:
+        def __init__(self, code, body):
+            self.status_code, self._b = code, body
+            self.content = json.dumps(body).encode()
+
+        def json(self):
+            return self._b
+    calls = []
+    ok = fd.request_offer("https://m.example/", post=lambda url, **k: calls.append(url) or R(200, offer()))
+    assert ok == [offer()] and calls == ["https://m.example/session/offer"]
+    assert fd.request_offer("https://m", post=lambda url, **k: R(503, {"error": "no free capacity"})) == []
+    assert fd.request_offer("https://m", post=lambda url, **k: R(200, {"offer": {}})) == []
