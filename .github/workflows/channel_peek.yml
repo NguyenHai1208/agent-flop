@@ -59,6 +59,13 @@ jobs:
               for k in ("items", "channels", "data", "rows", "results"):
                   if isinstance(d.get(k), list): return d[k]
               return []
+          try:
+              with urllib.request.urlopen(urllib.request.Request(
+                      "https://testnet.flopscan.io/api/accounts/" + os.environ["AGENT"],
+                      headers={"User-Agent": "channel-peek"}), timeout=20) as r:
+                  print("ACCOUNT:", json.dumps(json.load(r))[:1500])
+          except Exception as e:
+              print("account err", e)
           for label, q in (("miner", {"miner": os.environ["MINER"], "limit": "40"}),
                            ("agent", {"agent": os.environ["AGENT"], "limit": "10"})):
               d = get(q)
