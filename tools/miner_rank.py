@@ -67,6 +67,30 @@ def size_stats(rows, now: float, escrow: float, window_s: int, self_pub: str = "
     return out
 
 
+def offer_terms(ep: str, post=None) -> dict:
+    """Offer có chữ ký miner tự cấp (POST <endpoint>/session/offer — đường SDK LongSession.requestOffer), CHỈ ĐỌC:
+    miner ký điều khoản, không mở kênh, không tốn FLOP. {"min": FLOP|None, "dur": block|None, "why": lý do khi không có}."""
+    import requests
+    post = post or requests.post
+    try:
+        r = post(ep.rstrip("/") + "/session/offer", data=b"", timeout=15, allow_redirects=False,
+                 headers={"User-Agent": "agent-flop-miner-rank/1"})
+    except Exception as e:
+        return {"min": None, "dur": None, "why": type(e).__name__}
+    if r.status_code != 200:
+        try:
+            why = str((r.json() or {}).get("error") or "")[:60]
+        except Exception:
+            why = ""
+        return {"min": None, "dur": None, "why": f"HTTP {r.status_code} {why}".strip()}
+    try:
+        o = (r.json() or {}).get("offer") or {}
+        return {"min": int(o["minEscrow"]) / PLANCK, "dur": int(o.get("maxDuration") or 0) or None,
+                "turns": o.get("maxTurns"), "why": ""}
+    except Exception:
+        return {"min": None, "dur": None, "why": "offer hỏng"}
+
+
 def main() -> int:
     now = time.time()
     escrow = _f("FLOP_RANK_ESCROW", 0.5)
@@ -116,6 +140,25 @@ def main() -> int:
           "kết cục gần nhất không hỏng")
     for g in good:
         print(f"[rank:line] {g}")
+
+    # Mức cọc miner đang đòi NGAY BÂY GIỜ (offer ký sẵn). Kênh force dưới mức này miner không xác nhận.
+    from concurrent.futures import ThreadPoolExecutor
+    cap = _f("FLOP_RANK_OFFER_MAX", 9.0)
+    with ThreadPoolExecutor(16) as ex:
+        terms = list(ex.map(lambda x: offer_terms(x[2]), rows))
+    priced = sorted(((t["min"], t, r) for t, r in zip(terms, rows) if t["min"] is not None), key=lambda x: x[0])
+    print(f"[offer] miner cấp offer: {len(priced)}/{len(rows)}; mức cọc tối thiểu (FLOP) từ thấp tới cao:")
+    for mn, t, (st, ss58, ep, slug, mh) in priced:
+        print(f"[offer] {mn:>8.4f} · {t['dur']} block · {t.get('turns')} lượt · PAID 24h {st['all_paid']}/{st['all']} · "
+              f"{slug} · {ss58} · {ep}")
+    why = {}
+    for t in terms:
+        if t["min"] is None:
+            why[t["why"]] = why.get(t["why"], 0) + 1
+    print(f"[offer] không cấp offer: {dict(sorted(why.items(), key=lambda x: -x[1]))}")
+    for mn, t, (st, ss58, ep, slug, mh) in priced:
+        if mn <= cap:
+            print(f"[offer:line] {ss58} {ep} {slug} {mh}  # minEscrow {mn:.4f}")
     return 0
 
 
