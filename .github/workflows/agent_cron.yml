@@ -392,7 +392,7 @@ jobs:
           # agent-flop: mặc định = 19 miner miner-scout chọn 03/12 23:16Z (info-proof hợp lệ, testnet, Qwen3-8B, ready,
           # đang trả cho agent khác; chỉ thiếu số liệu phiên cỡ ~1 FLOP). Endpoint do operator tự đăng, không chính thức.
           # flop_direct tự kiểm ready trước mỗi phiên, xếp theo kết cục thật, nghỉ miner lỗi. Ghi đè: Repo Variable.
-          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55;5CXoZ2p3igZqQgTnTV4WGZ6raVqqEkoD8W94AfuRpeLPjMmY https://m11.138-201-203-184.sslip.io qwen/qwen3-4b 0xf2a08aee12ffc0695999ece482a09fc85dd3d6abed479ea7445533f42cc4da21' }}
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55' }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
