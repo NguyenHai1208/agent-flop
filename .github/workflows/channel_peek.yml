@@ -10,6 +10,9 @@ on:
       agent:
         description: 'SS58 ví agent'
         default: '5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM'
+      endpoints:
+        description: 'Endpoint miner (cách nhau dấu cách) để hỏi offer có chữ ký: POST /session/offer'
+        default: 'https://kozalak-miner.mkuru0.chatgpt.site https://m03.ambitiouslabs.duckdns.org https://m02.ambitiouslabs.duckdns.org https://209-135-147-166.nip.io https://flop-miner-03.44165165.xyz https://m1.gpupark.xyz https://m3.flopminer.org https://m1.gridnode-ops.net'
 permissions:
   contents: read
 jobs:
@@ -17,10 +20,32 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Offers (POST /session/offer, chỉ đọc — miner ký offer, không mở kênh)
+        env:
+          EPS: ${{ inputs.endpoints }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          for ep in os.environ["EPS"].split():
+              try:
+                  req = urllib.request.Request(ep.rstrip("/") + "/session/offer", data=b"", method="POST",
+                                               headers={"User-Agent": "channel-peek"})
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      row = json.load(r)
+                  o = row.get("offer") or {}
+                  print(f"[offer] {ep} OK minEscrow={int(o.get('minEscrow', 0)) / 1e18:.4f} FLOP maxDuration={o.get('maxDuration')} "
+                        f"maxTurns={o.get('maxTurns')} expiry={o.get('expiry')} forward={o.get('forward')} feeProfile={str(o.get('feeProfile'))[:40]} "
+                        f"miner={str(o.get('miner'))[:10]} model={str(o.get('modelHash'))[:12]}")
+              except urllib.error.HTTPError as e:
+                  print(f"[offer] {ep} HTTP {e.code} {e.read()[:200]!r}")
+              except Exception as e:
+                  print(f"[offer] {ep} ERR {type(e).__name__}: {str(e)[:150]}")
+          PY
       - name: Peek
         env:
           MINER: ${{ inputs.miner }}
           AGENT: ${{ inputs.agent }}
+        continue-on-error: true
         run: |
           python3 - <<'PY'
           import json, os, urllib.request, urllib.parse
