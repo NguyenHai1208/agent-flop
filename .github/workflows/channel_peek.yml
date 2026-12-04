@@ -1,0 +1,54 @@
+name: channel-peek
+# Chạy tay, CHỈ ĐỌC: in các kênh gần đây của một miner (và của ví agent) từ explorer testnet, đủ mọi trường,
+# để so kênh PAID của agent khác với kênh force của mình (thời hạn, escrow, cách mở). Không cần secret.
+on:
+  workflow_dispatch:
+    inputs:
+      miner:
+        description: 'SS58 của miner'
+        default: '5FYqbRV5WH5gj5hh2XMFMyKrcDhrnEe5ipMGtodngvRVbG78'
+      agent:
+        description: 'SS58 ví agent'
+        default: '5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM'
+permissions:
+  contents: read
+jobs:
+  peek:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Peek
+        env:
+          MINER: ${{ inputs.miner }}
+          AGENT: ${{ inputs.agent }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          B = "https://testnet.flopscan.io/api/compute-channels"
+          def get(q):
+              u = B + "?" + urllib.parse.urlencode(q)
+              with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "channel-peek"}), timeout=20) as r:
+                  return json.load(r)
+          def rows(d):
+              if isinstance(d, list): return d
+              for k in ("items", "channels", "data", "rows", "results"):
+                  if isinstance(d.get(k), list): return d[k]
+              return []
+          for label, q in (("miner", {"miner": os.environ["MINER"], "limit": "40"}),
+                           ("agent", {"agent": os.environ["AGENT"], "limit": "10"})):
+              d = get(q)
+              rs = rows(d)
+              print(f"===== {label}: {len(rs)} rows; top keys {list(d)[:10] if isinstance(d, dict) else 'list'}")
+              for i, r in enumerate(rs):
+                  if i == 0 or i == len(rs) - 1:
+                      print("FULL:", json.dumps(r)[:3000])
+                  print(json.dumps({k: v for k, v in r.items() if not isinstance(v, (dict, list)) and len(str(v)) < 80}))
+              if rs:
+                  cid = rs[0].get("channelId") or rs[0].get("id")
+                  if cid:
+                      try:
+                          with urllib.request.urlopen(urllib.request.Request(f"{B}/{cid}", headers={"User-Agent": "channel-peek"}), timeout=20) as r:
+                              print("DETAIL:", json.dumps(json.load(r))[:4000])
+                      except Exception as e:
+                          print("detail err", e)
+          PY
