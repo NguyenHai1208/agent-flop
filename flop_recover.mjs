@@ -65,7 +65,9 @@ try {
       const res = action === "timeout" ? await client.timeout(id) : await client.expireForceOpen(id);
       out({ ...r, ok: true, tx: res.txHash, refunded: res.refunded.toString() });
     } catch (e) {
-      out({ ...r, ok: false, error: String(e?.message || e).slice(0, 300) });
+      // Lý do gốc (vd. "1010: Invalid Transaction: Inability to pay some fees") nằm ở e.cause của SubmissionError.
+      const cause = e?.cause ? ` | ${String(e.cause?.message || e.cause)}` : "";
+      out({ ...r, ok: false, error: (String(e?.message || e) + cause).slice(0, 400) });
     }
   }
 } finally {

@@ -2093,7 +2093,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         f"{p['channel'][:12]}… (tx {p['rec_tx'][:12]}…) — escrow về ví, chờ explorer ghi nhận")
                 elif r.get("ok") is False:
                     p["rec_tries"] = int(p.get("rec_tries") or 0) + 1
-                    log(f"[direct] lấy lại escrow kênh {p['channel'][:12]}… lỗi ({act}): {str(r.get('error'))[:160]}")
+                    log(f"[direct] lấy lại escrow kênh {p['channel'][:12]}… lỗi ({act}): {str(r.get('error'))[:400]}")
                     if p["rec_tries"] >= RECOVER_MAX_TRIES:
                         alert(f"⚠️ FLOP direct: lấy lại escrow kênh {p['channel'][:18]}… thất bại {p['rec_tries']} lần "
                               f"({str(r.get('error'))[:100]}) — FLOP còn khoá; kiểm tay.")
@@ -2149,7 +2149,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     g["pending"].append({**rec, "rec_tx": str(r["tx"])[:80], "rec_at": now, "rec_tries": 1})
                     log(f"[direct] đã gửi {act} cho kênh {cid[:12]}… (tx {str(r['tx'])[:12]}…) — chờ explorer ghi nhận")
                 elif r.get("ok") is False:
-                    log(f"[direct] lấy lại escrow kênh {cid[:12]}… lỗi ({act}): {str(r.get('error'))[:160]}")
+                    log(f"[direct] lấy lại escrow kênh {cid[:12]}… lỗi ({act}): {str(r.get('error'))[:400]}")
                 elif act in ("closed", "none", "foreign"):
                     # Đã đóng (trả hay hoàn: explorer/quét mất dấu phân xử) hoặc không phải của ví: khỏi gửi lại mỗi lần quét.
                     g["chain_closed"] = ([c for c in (g.get("chain_closed") or []) if c != _short(cid)]
