@@ -32,6 +32,15 @@ jobs:
               F=$(grep -rlE "1014011" / --include=*.js --include=*.mjs --include=*.cjs --include=*.json 2>/dev/null | grep -v "^/proc" | head -3)
               echo "files: $F"
               for f in $F; do grep -oE "10140[0-9]{2}" "$f" | sort -u | tr "\n" " "; echo; done' || echo "docker run lỗi"
+            for sub in "keys import" "session run"; do
+              H=$(docker run --rm "$IMG" $sub --help 2>&1)
+              miss=""
+              for fl in --secret-env --keystore --password-env --miner --model --endpoint --prompt --max-tokens --max-flop --max-duration --via --rpc-timeout --type --out; do
+                case "$sub" in "keys import") case $fl in --secret-env|--keystore|--password-env|--type|--out) ;; *) continue;; esac;; esac
+                echo "$H" | grep -q -- "$fl" || miss="$miss $fl"
+              done
+              echo "[$sub] thiếu:${miss:- (không)}"
+            done
           done
       - name: Peek
         env:
