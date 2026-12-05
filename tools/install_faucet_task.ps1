@@ -11,7 +11,12 @@ $ErrorActionPreference = "Stop"
 $TaskName = "FLOP testnet faucet claim"
 $Repo = Split-Path -Parent $PSScriptRoot
 $Script = Join-Path $Repo "tools\send_presigned_claim.py"
-$Python = (Get-Command python -ErrorAction Stop).Source
+# Ưu tiên Python cài bởi tools/setup_windows.ps1; bỏ "python.exe" giả của Microsoft Store (WindowsApps).
+$Python = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+if (-not (Test-Path $Python)) {
+    $Python = (Get-Command python -ErrorAction SilentlyContinue).Source
+    if (-not $Python -or $Python -like "*WindowsApps*") { throw "Chưa có Python — chạy tools\setup_windows.ps1 trước." }
+}
 $LogDir = Join-Path $env:LOCALAPPDATA "flop-faucet"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Log = Join-Path $LogDir "claim.log"
