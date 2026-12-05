@@ -2770,6 +2770,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if isinstance(diag, dict):
                 # Giai đoạn lỗi + bước thu hồi (SDK getDirectSessionDiagnostics): chỉ mã/giai đoạn, không chứa bí mật.
                 log(f"[direct] chẩn đoán: {json.dumps(diag, ensure_ascii=False)[:400]}")
+            else:
+                # Không có diagnostics (05/12 v0.1.603: "offer open outcome unknown" mà nonce ví không đổi): in các
+                # trường khác của JSON lỗi + đuôi stderr không phải JSON để biết CLI dừng ở bước nào.
+                extra = {k: v for k, v in err.items() if k not in ("message", "ok", "channel")}
+                if extra:
+                    log(f"[direct] lỗi CLI (chi tiết): {json.dumps(extra, ensure_ascii=False, default=str)[:500]}")
+                tail = [ln for ln in (se or "").splitlines() if ln.strip() and not ln.lstrip().startswith("{")]
+                if tail:
+                    log(f"[direct] stderr CLI: {' | '.join(tail[-6:])[:500]}")
             unsupported = "unknown option" in low or "unknown command" in low      # lỗi cú pháp: CLI chưa làm gì
             runtime_old = "unsupported runtime spec version" in low                # SDK từ chối runtime chain mới
             below_min, min_need = min_escrow_hint(msg)                             # chain nâng escrow tối thiểu
