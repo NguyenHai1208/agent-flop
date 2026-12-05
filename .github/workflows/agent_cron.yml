@@ -392,7 +392,9 @@ jobs:
           # agent-flop: mặc định = 19 miner miner-scout chọn 03/12 23:16Z (info-proof hợp lệ, testnet, Qwen3-8B, ready,
           # đang trả cho agent khác; chỉ thiếu số liệu phiên cỡ ~1 FLOP). Endpoint do operator tự đăng, không chính thức.
           # flop_direct tự kiểm ready trước mỗi phiên, xếp theo kết cục thật, nghỉ miner lỗi. Ghi đè: Repo Variable.
-          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55' }}
+          # 05/12: ví mới 1 FLOP -> chỉ miner cọc tối thiểu <= 0.8. m5.138-201-203-184 (0.8, Qwen3-1.7B, PAID 24h 27/100, kênh 0.803
+          # settled gần đây) trước; jsoncrypto (0.5, 2 settled cỡ 0.5) dự phòng khi nó ready lại.
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5DA5TttecqBwGuC5Pg3A8q4t75WUpBWG3YA8SxcZnPG2phGQ https://m5.138-201-203-184.sslip.io qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087; 5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55' }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
@@ -404,7 +406,8 @@ jobs:
           # Đặt số -> escrow cố định.
           # Escrow cố định mỗi phiên (= chi phí = voucher nếu settle). 0.5: vừa lần cấp đầu 1 FLOP của ví mới (chừa 0.1 phí),
           # trên mức sàn force (~0.29). Có 10 FLOP/ngày rồi có thể nâng (vd 0.8) bằng Repo Variable FLOP_DIRECT_MAX_FLOP.
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.5' }}
+          # 05/12: 0.8 = cọc tối thiểu của m5 (chấp nhận chi gần hết 1 FLOP đầu để có phiên PAID; còn ~0.15 cho phí hoàn).
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.8' }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
@@ -451,7 +454,8 @@ jobs:
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
           FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS || '120000' }}
           # Chấm sức khoẻ miner qua explorer (mặc định bật; "off" = xoay vòng mù như cũ).
-          FLOP_DIRECT_HEALTH: ${{ vars.FLOP_DIRECT_HEALTH }}
+          # 05/12: tắt xếp hạng sức khoẻ (chỉ 2 miner rẻ, đều có nhiều kênh hỏng -> sẽ bị xếp "chỉ thăm dò 3 giờ/lần"); thử ngay.
+          FLOP_DIRECT_HEALTH: ${{ vars.FLOP_DIRECT_HEALTH || 'off' }}
           # Id (tiền tố >= 12 hex) các kênh LỖI operator xác nhận chưa từng mở: bỏ theo dõi + gỡ chặn miner (chỉ khi explorer 404).
           FLOP_DIRECT_FORGET: ${{ vars.FLOP_DIRECT_FORGET }}
           FLOP_DIRECT_ALLOW_FORCE: ${{ vars.FLOP_DIRECT_ALLOW_FORCE || 'on' }}
