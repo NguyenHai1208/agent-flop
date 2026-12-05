@@ -1,4 +1,4 @@
-# Cài MỘT LẦN trên Windows: Python 3.12 (nếu chưa có) -> code agent-flop -> thư viện -> ký sẵn 90 ngày xin faucet
+﻿# Cài MỘT LẦN trên Windows: Python 3.12 (nếu chưa có) -> code agent-flop -> thư viện -> ký sẵn 90 ngày xin faucet
 # -> đặt lịch tự gửi. Không cần Git, không cần quyền admin. Seed chỉ gõ (ẩn) vào bước ký sẵn, không lưu ra file.
 #
 # Chạy trong PowerShell:
