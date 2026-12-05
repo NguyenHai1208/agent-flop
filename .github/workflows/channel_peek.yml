@@ -9,7 +9,7 @@ on:
         default: '5FYqbRV5WH5gj5hh2XMFMyKrcDhrnEe5ipMGtodngvRVbG78'
       agent:
         description: 'SS58 ví agent'
-        default: '5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM'
+        default: '5CqUcRvXrcS9dbLex5hRngQPWFdGqCS6eBJJB9RsaXDqcc44'
       endpoints:
         description: 'Endpoint miner (cách nhau dấu cách) để hỏi offer có chữ ký: POST /session/offer'
         default: 'https://kozalak-miner.mkuru0.chatgpt.site https://m03.ambitiouslabs.duckdns.org https://m02.ambitiouslabs.duckdns.org https://209-135-147-166.nip.io https://flop-miner-03.44165165.xyz https://m1.gpupark.xyz https://m3.flopminer.org https://m1.gridnode-ops.net'

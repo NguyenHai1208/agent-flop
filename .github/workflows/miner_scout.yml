@@ -55,7 +55,7 @@ jobs:
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
           # Địa chỉ SS58 ví của CHÍNH agent này (để không đếm kênh của mình là "agent khác trả"). Trống = không loại.
           # Ví agent-flop (dẫn xuất từ did:key:z6MkvaLt8XTW…WMkKG; địa chỉ công khai, không phải bí mật).
-          FLOP_SCOUT_SELF: ${{ vars.FLOP_SCOUT_SELF || '5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM' }}
+          FLOP_SCOUT_SELF: ${{ vars.FLOP_SCOUT_SELF || '5CqUcRvXrcS9dbLex5hRngQPWFdGqCS6eBJJB9RsaXDqcc44' }}
         run: python tools/miner_scout.py
 
       - name: Keep a state file for the cache
