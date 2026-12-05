@@ -233,3 +233,43 @@ def test_log_option_appends_output_to_a_file(tmp_path, monkeypatch):
     assert sp.main(["--file", str(tmp_path / "missing.json"), "--log", str(log)]) == 1
     _sys.stdout.flush()
     assert "chưa có chữ ký ký sẵn" in log.read_text(encoding="utf-8")
+
+
+# --- ví mới ------------------------------------------------------------------------------------------------------
+
+def test_sender_drops_old_wallet_schedule_when_file_is_for_a_new_wallet(tmp_path, monkeypatch):
+    f = tmp_path / "faucet_presigned.json"
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    sf = tmp_path / "faucet_presigned_state.json"
+    sf.write_text(json.dumps({"address": "5OldWallet", "next_ts": 9_999_999_999, "used": ["1"]}), encoding="utf-8")
+    seen = {}
+    monkeypatch.setattr(sp, "run", lambda doc, state, now: seen.update(state) or "ok")
+    assert sp.main(["--file", str(f)]) == 0
+    assert seen == {"address": ADDR}
+    assert json.loads(sf.read_text(encoding="utf-8"))["address"] == ADDR
+
+
+def test_new_wallet_seed_goes_to_clipboard_only_and_presigns_for_it(tmp_path, monkeypatch, capsys):
+    nw = _load("new_wallet")
+    monkeypatch.setattr(nw.pf, "DEFAULT_DIR", tmp_path)
+    old = tmp_path / "faucet_presigned.json"
+    old.write_text(json.dumps({"address": "5HUnkR5zOLD", "claims": [{}]}), encoding="utf-8")
+    board = []
+    assert nw.main(prompt=lambda _p: board[0], confirm=lambda _p: "", clip=lambda t: board.append(t) or True,
+                   get=_get, now=DAY0 + 600) == 0
+    seed = board[0]
+    assert len(seed) == 64 and board[-1] == ""                       # clipboard xoá ở cuối
+    out = capsys.readouterr().out
+    assert seed not in out
+    addr = flop_gateway.wallet_address(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed)))
+    doc = json.loads(old.read_text(encoding="utf-8"))
+    assert doc["address"] == addr and len(doc["claims"]) > 6000 and seed not in old.read_text(encoding="utf-8")
+    assert (tmp_path / "faucet_presigned.5HUnkR5z.old.json").exists()
+    assert (tmp_path / "wallet_address.txt").read_text(encoding="utf-8").strip() == addr
+
+
+def test_new_wallet_stops_when_the_pasted_seed_does_not_match(tmp_path, monkeypatch):
+    nw = _load("new_wallet")
+    monkeypatch.setattr(nw.pf, "DEFAULT_DIR", tmp_path)
+    assert nw.main(prompt=lambda _p: "11" * 32, confirm=lambda _p: "", clip=lambda t: True, get=_get) == 1
+    assert not (tmp_path / "faucet_presigned.json").exists()

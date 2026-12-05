@@ -3823,3 +3823,23 @@ def test_breaker_reset_clears_an_older_failure_run_once(monkeypatch):
                       wait_why="fail breaker")
     cli = CLI()
     assert step(st, cli, now=NOW + 20)["outcome"] != "opened" and cli.sessions() == []
+
+
+def test_rebind_wallet_legacy_state_is_kept_and_tagged():
+    g = {"pending": [{"channel": "0xaa"}], "fail_run": {"since": 1}}
+    out = fd.rebind_wallet(g, "5New", log=lambda *_: None)
+    assert out["wallet"] == "5New" and out["pending"] and out["fail_run"]
+
+
+def test_rebind_wallet_new_wallet_drops_old_wallets_channels_and_waits():
+    old = fg.wallet_address(KEY)
+    new = fg.wallet_address(Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32))
+    g = {"wallet": old, "rev": 9, "image": "img", "pending": [{"channel": "0xcf"}], "attempt": {"x": 1},
+         "orphan_since": 5, "fail_run": {"since": 1}, "wait_until": 9e9, "wait_why": "fail breaker", "day": {"d": 1},
+         "miners": {"m": {"cap": 3.0, "health": "ok", "wait_until": 9e9, "fail_streak": 4, "own_fail": 2,
+                          "unknown_escrow": 0.5}}}
+    logs = []
+    out = fd.rebind_wallet(g, new, log=logs.append)
+    assert out == {"wallet": new, "rev": 9, "image": "img", "miners": {"m": {"cap": 3.0, "health": "ok"}}}
+    assert "ĐỔI VÍ" in logs[0] and "1 kênh chờ" in logs[0]
+    assert "wallet" in fd.durable_view(out)

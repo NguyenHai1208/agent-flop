@@ -191,6 +191,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
     rec = dict(rec) if isinstance(rec, dict) else {}
+    if rec.get("wallet") != address:
+        # Bản ghi của ví KHÁC (đổi secret ví) hoặc bản cũ chưa ghi ví: hẹn giờ / nonce / lịch sử thuộc ví kia -> làm lại
+        # từ đầu cho ví này (ví cũ chưa ghi địa chỉ: chỉ tốn một lần xin, faucet trả lại đúng hẹn của nó).
+        if rec.get("wallet"):
+            log(f"[claim] đổi ví -> {address[:8]}…{address[-4:]}: bỏ hẹn giờ/nonce của ví cũ")
+        rec = {"wallet": address}
     now_i = int(now)
     if now_i < int(rec.get("next_ts") or 0):
         return rec, "wait", None

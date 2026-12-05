@@ -912,13 +912,39 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run")
+                "fail_run", "wallet")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
+
+
+# Trường của miner gắn với VÍ (kênh/nonce/lỗi của chính ví) — đổi ví thì bỏ; còn lại (cap, health, rate, probe_at...) là
+# hiểu biết về miner, giữ.
+_WALLET_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
+                 "unknown_day", "fail_streak", "own_ok", "own_fail", "own_hist", "sessions", "last_used")
+# Trường cấp trên KHÔNG gắn với ví — giữ khi đổi ví.
+_WALLET_KEEP = ("rev", "image", "breaker_reset_seen", "gnpt", "prompt_idx", "miner_idx")
+
+
+def rebind_wallet(g: dict, addr: str, log=print) -> dict:
+    """Gắn trạng thái với địa chỉ ví. Trạng thái cũ chưa ghi ví -> coi là của ví hiện tại (chỉ ghi lại địa chỉ).
+    Ví ĐỔI (secret FLOP_WALLET_SEED_HEX mới) -> bỏ mọi kênh chờ / khoản giữ / cầu dao / nghỉ / trần ngày của ví cũ: ví mới
+    không có kênh nào để đối soát hay cứu, giữ lại chỉ làm agent kẹt theo ví đã bỏ."""
+    g = dict(g or {})
+    old = str(g.get("wallet") or "")
+    if old and not fg.same_account(old, addr):
+        ng = {k: g[k] for k in _WALLET_KEEP if k in g}
+        ng["miners"] = {k: {f: x for f, x in v.items() if f not in _WALLET_MINER}
+                        for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
+        dropped = len([p for p in g.get("pending") or [] if isinstance(p, dict) and p.get("channel")])
+        log(f"[direct] ĐỔI VÍ {old[:8]}…{old[-4:]} -> {addr[:8]}…{addr[-4:]}: bỏ trạng thái ví cũ "
+            f"({dropped} kênh chờ, cầu dao, nghỉ, trần ngày)")
+        g = ng
+    g["wallet"] = addr
+    return g
 
 
 def durable_view(g: dict, level: int = 0) -> dict:
@@ -1696,6 +1722,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if wkey is None:
         return done("unconfigured", reason="chưa có khoá ví (FLOP_WALLET_SEED_HEX hoặc FLOP_WALLET_USE_DID=on)")
     addr = fg.wallet_address(wkey)
+    g = rebind_wallet(g, addr, log)
     ms = {k: dict(v) for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
     # Miner bị nghỉ vì SDK của CHÍNH MÌNH không nhận runtime chain (trước khi có nhánh cli_outdated, 30/11 07:17Z): không
     # phải lỗi miner -> gỡ nghỉ, chuỗi lỗi và mốc "lỗi gần nhất".

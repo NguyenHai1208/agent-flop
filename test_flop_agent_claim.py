@@ -306,3 +306,19 @@ def test_without_sleep_one_post_per_run_as_before():
     sent = []
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY], sent))
     assert len(sent) == 1 and out == "retry:503:faucet_busy" and rec["next_ts"] == int(NOW) + 60
+
+
+def test_new_wallet_drops_the_old_wallets_schedule_and_nonce():
+    rec = {"wallet": "5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM", "next_ts": int(NOW) + 80000,
+           "nonce": "123", "claims": [{"tx": "0xold"}]}
+    sent = []
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([(200, {"txHash": "0xnew", "amount": "1"}, None)], sent),
+                               log=lambda *_: None)
+    assert sent and sent[0][1]["address"] == ADDR and sent[0][1]["nonce"] != "123"
+    assert rec["wallet"] == ADDR and all(c.get("tx") != "0xold" for c in rec["claims"])
+
+
+def test_same_wallet_keeps_its_schedule():
+    rec = {"wallet": ADDR, "next_ts": int(NOW) + 600}
+    rec2, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([], []))
+    assert out == "wait" and rec2["next_ts"] == int(NOW) + 600
