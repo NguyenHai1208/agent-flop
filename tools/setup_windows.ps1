@@ -8,7 +8,7 @@
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"            # tải nhanh hơn nhiều trên Windows PowerShell 5
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$Wallet = "5CqUcRvXrcS9dbLex5hRngQPWFdGqCS6eBJJB9RsaXDqcc44"
+$Wallet = "5E6xFB3QebBvra2fjrgiDoPwhUfcYCCddpjq26Y7W2v4qS2z"
 $Installed = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
 $EmbedDir = Join-Path $env:LOCALAPPDATA "flop-python"
 $Py = Join-Path $EmbedDir "python.exe"

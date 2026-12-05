@@ -8,7 +8,7 @@ on:
         default: '0xcfb0443b1f698f11f6a401ec74657941c2c25cc4df328f2462fd79bb4351b1b6,0x8dc031cd7483ed49957cd91854c2d2a1f333cd6d2ed4babe055660531b08b8c8'
       addr:
         description: 'Ví agent'
-        default: '5CqUcRvXrcS9dbLex5hRngQPWFdGqCS6eBJJB9RsaXDqcc44'
+        default: '5E6xFB3QebBvra2fjrgiDoPwhUfcYCCddpjq26Y7W2v4qS2z'
 permissions:
   contents: read
 jobs:

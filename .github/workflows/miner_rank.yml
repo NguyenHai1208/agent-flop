@@ -36,5 +36,5 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           FLOP_RANK_ESCROW: ${{ github.event.inputs.escrow }}
           FLOP_RANK_EXCLUDE: ${{ github.event.inputs.exclude }}
-          FLOP_SCOUT_SELF: ${{ vars.FLOP_SCOUT_SELF || '5CqUcRvXrcS9dbLex5hRngQPWFdGqCS6eBJJB9RsaXDqcc44' }}
+          FLOP_SCOUT_SELF: ${{ vars.FLOP_SCOUT_SELF || '5E6xFB3QebBvra2fjrgiDoPwhUfcYCCddpjq26Y7W2v4qS2z' }}
         run: python tools/miner_rank.py
