@@ -223,3 +223,13 @@ def test_edge_block_wait_counts_from_the_block_not_the_run_start(monkeypatch):
     out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [], post=post)
     assert out == "edge-rate-limited:429" and len(sent) == 4
     assert st["next_ts"] == now + 3 * sp.PAUSE_SEC + 3600 + sp.EDGE_MARGIN_SEC
+
+
+def test_log_option_appends_output_to_a_file(tmp_path, monkeypatch):
+    import sys as _sys
+    log = tmp_path / "logs" / "claim.log"
+    monkeypatch.setattr(_sys, "stdout", _sys.stdout)
+    monkeypatch.setattr(_sys, "stderr", _sys.stderr)
+    assert sp.main(["--file", str(tmp_path / "missing.json"), "--log", str(log)]) == 1
+    _sys.stdout.flush()
+    assert "chưa có chữ ký ký sẵn" in log.read_text(encoding="utf-8")

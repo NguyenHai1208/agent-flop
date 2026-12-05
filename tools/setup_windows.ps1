@@ -52,6 +52,10 @@ if ($LASTEXITCODE -ne 0) { throw "pip install lỗi (mã $LASTEXITCODE)." }
 Write-Host "Xong."
 
 Step 4 "Ký sẵn 90 ngày xin faucet"
+$Signed = Join-Path $env:USERPROFILE ".flop-faucet\faucet_presigned.json"
+if ((Test-Path $Signed) -and ((Get-Item $Signed).Length -gt 100000)) {
+    Write-Host "Đã có file chữ ký ký sẵn ($Signed) — bỏ qua, KHÔNG cần nhập seed lại. Muốn ký lại thì xoá file đó rồi chạy lại."
+} else {
 Write-Host "Dán seed AGENT_PRIVATE_KEY khi được hỏi (chuột phải để dán, chữ KHÔNG hiện ra là bình thường), rồi Enter." -ForegroundColor Yellow
 Push-Location $Dir
 $env:PYTHONIOENCODING = "utf-8"
@@ -59,6 +63,7 @@ $env:PYTHONIOENCODING = "utf-8"
 $code = $LASTEXITCODE
 Pop-Location
 if ($code -ne 0) { throw "Ký sẵn không xong (mã $code) — xem dòng báo lỗi ở trên." }
+}
 
 Step 5 "Đặt lịch tự xin faucet (mỗi 5 phút kiểm tra; gửi theo đợt 20 phút / 20 lượt)"
 & (Join-Path $Dir "tools\install_faucet_task.ps1")

@@ -26,9 +26,11 @@ if (-not (Test-Path (Join-Path $env:USERPROFILE ".flop-faucet\faucet_presigned.j
     Write-Warning "Chưa có file chữ ký ký sẵn. Chạy trước: python tools\presign_faucet.py --expect <địa chỉ ví agent>"
 }
 
-# cmd /c để ghi nhật ký (stdout + stderr) nối vào claim.log; PYTHONIOENCODING để tiếng Việt không vỡ.
-$Arg = "/c set PYTHONIOENCODING=utf-8 && `"$Python`" `"$Script`" >> `"$Log`" 2>&1"
-$Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $Arg -WorkingDirectory $Repo
+# pythonw.exe chạy KHÔNG mở cửa sổ (trước đây cmd.exe hiện cửa sổ đen mỗi 5 phút); script tự ghi nhật ký (--log).
+$PythonW = Join-Path (Split-Path -Parent $Python) "pythonw.exe"
+if (-not (Test-Path $PythonW)) { $PythonW = $Python }
+$Arg = "`"$Script`" --log `"$Log`""
+$Action = New-ScheduledTaskAction -Execute $PythonW -Argument $Arg -WorkingDirectory $Repo
 $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
 $Settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

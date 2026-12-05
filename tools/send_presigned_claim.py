@@ -188,7 +188,13 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Gửi một yêu cầu faucet đã ký sẵn khi tới giờ.")
     ap.add_argument("--file", default=str(DEFAULT_FILE))
+    ap.add_argument("--log", default=None, help="nối nhật ký (stdout + stderr) vào file này — dùng với pythonw.exe "
+                                                "để lịch chạy ẩn, không mở cửa sổ")
     args = ap.parse_args(argv)
+    if args.log:
+        Path(args.log).parent.mkdir(parents=True, exist_ok=True)
+        fh = open(args.log, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = fh
     f = Path(args.file)
     doc = _load(f, None)
     if not isinstance(doc, dict) or not doc.get("claims"):
