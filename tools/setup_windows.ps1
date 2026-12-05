@@ -9,25 +9,34 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"            # tải nhanh hơn nhiều trên Windows PowerShell 5
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Wallet = "5HUnkR5zmDQt82nPNRcmxeUxdQPJMCRfjTLUQywfy7gqvBQM"
-$Py = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+$Installed = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+$EmbedDir = Join-Path $env:LOCALAPPDATA "flop-python"
+$Py = Join-Path $EmbedDir "python.exe"
 $Dir = Join-Path $env:USERPROFILE "agent-flop-main"
 
 function Step($n, $t) { Write-Host ""; Write-Host "== Bước $n/5: $t ==" -ForegroundColor Cyan }
+function Works($exe) { if (-not (Test-Path $exe)) { return $false }; try { & $exe --version *> $null; return $LASTEXITCODE -eq 0 } catch { return $false } }
 
-Step 1 "Python 3.12"
-if (Test-Path $Py) {
+Step 1 "Python 3.12 (bản giải nén, KHÔNG dùng trình cài MSI — tránh lỗi 2503)"
+if (Works $Installed) {
+    $Py = $Installed
+    Write-Host "Đã có Python cài sẵn: $Py"
+} elseif (Works $Py) {
     Write-Host "Đã có: $Py"
 } else {
-    $Setup = Join-Path $env:TEMP "python-3.12.10-amd64.exe"
-    Write-Host "Đang tải bộ cài Python (~25 MB)..."
-    Invoke-WebRequest "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe" -OutFile $Setup
-    Write-Host "Đang cài (1-2 phút, không hiện cửa sổ)..."
-    $p = Start-Process $Setup -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_launcher=0 Include_test=0" -Wait -PassThru
-    if (-not (Test-Path $Py)) {
-        Write-Host "Cài im lặng không xong (mã $($p.ExitCode)). Mở cửa sổ cài: tick 'Add python.exe to PATH' rồi bấm Install Now." -ForegroundColor Yellow
-        Start-Process $Setup -ArgumentList "InstallAllUsers=0 PrependPath=1 Include_launcher=0" -Wait
-    }
-    if (-not (Test-Path $Py)) { throw "Không thấy Python ở $Py sau khi cài. Chụp màn hình gửi lại." }
+    $Zip = Join-Path $env:TEMP "python-3.12.10-embed-amd64.zip"
+    Write-Host "Đang tải Python (~11 MB)..."
+    Invoke-WebRequest "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip" -OutFile $Zip
+    if (Test-Path $EmbedDir) { Remove-Item $EmbedDir -Recurse -Force }
+    Expand-Archive $Zip -DestinationPath $EmbedDir -Force
+    # Bản giải nén mặc định tắt site-packages: bật "import site" để pip cài thư viện được.
+    $Pth = Join-Path $EmbedDir "python312._pth"
+    (Get-Content $Pth) -replace '^#\s*import site', 'import site' | Set-Content $Pth -Encoding ASCII
+    Write-Host "Đang cài pip..."
+    $GetPip = Join-Path $env:TEMP "get-pip.py"
+    Invoke-WebRequest "https://bootstrap.pypa.io/get-pip.py" -OutFile $GetPip
+    & $Py $GetPip --no-warn-script-location --disable-pip-version-check
+    if ($LASTEXITCODE -ne 0) { throw "Cài pip lỗi (mã $LASTEXITCODE)." }
 }
 & $Py --version
 
@@ -38,7 +47,7 @@ Expand-Archive $Zip -DestinationPath $env:USERPROFILE -Force
 Write-Host "Code ở: $Dir"
 
 Step 3 "Thư viện Python (requests, cryptography)"
-& $Py -m pip install --user --disable-pip-version-check --quiet requests cryptography
+& $Py -m pip install --disable-pip-version-check --no-warn-script-location --quiet requests cryptography
 if ($LASTEXITCODE -ne 0) { throw "pip install lỗi (mã $LASTEXITCODE)." }
 Write-Host "Xong."
 
