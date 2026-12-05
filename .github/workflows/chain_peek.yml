@@ -9,6 +9,9 @@ on:
       addr:
         description: 'Ví agent'
         default: '5E6xFB3QebBvra2fjrgiDoPwhUfcYCCddpjq26Y7W2v4qS2z'
+      images:
+        description: 'Image CLI cần kiểm (ngăn dấu cách): in phiên bản + runtime spec mà SDK chấp nhận'
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -17,6 +20,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: CLI images — runtime spec được hỗ trợ
+        if: ${{ inputs.images != '' }}
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          for IMG in $IMAGES; do
+            echo "===== $IMG"
+            docker run --rm --entrypoint sh "$IMG" -c '
+              (flop --version || node /app/dist/cli.js --version) 2>/dev/null | head -3
+              F=$(grep -rlE "1014011" / --include=*.js --include=*.mjs --include=*.cjs --include=*.json 2>/dev/null | grep -v "^/proc" | head -3)
+              echo "files: $F"
+              for f in $F; do grep -oE "10140[0-9]{2}" "$f" | sort -u | tr "\n" " "; echo; done' || echo "docker run lỗi"
+          done
       - name: Peek
         env:
           PEEK_RPC: wss://testnet.flop.network
