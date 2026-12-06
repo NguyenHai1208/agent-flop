@@ -2,6 +2,8 @@
 bận, thử lại mỗi 20 giây có giới hạn, không gõ lặp khi bị từ chối, bỏ qua khi ví đã nhận trong 24 giờ."""
 import importlib.util
 import json
+
+import pytest
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -273,3 +275,58 @@ def test_new_wallet_stops_when_the_pasted_seed_does_not_match(tmp_path, monkeypa
     monkeypatch.setattr(nw.pf, "DEFAULT_DIR", tmp_path)
     assert nw.main(prompt=lambda _p: "11" * 32, confirm=lambda _p: "", clip=lambda t: True, get=_get) == 1
     assert not (tmp_path / "faucet_presigned.json").exists()
+
+
+# --- ghim IP -----------------------------------------------------------------------------------------------------
+
+def test_set_ip_auto_and_manual_and_off(tmp_path):
+    f = tmp_path / "allowed_ip.txt"
+    assert sp.set_ip(f, "auto", get=lambda u: "203.0.113.7\n") == 0
+    assert sp.allowed_ips(f) == {"203.0.113.7"}
+    assert sp.set_ip(f, "198.51.100.1") == 0 and sp.allowed_ips(f) == {"198.51.100.1"}
+    assert sp.set_ip(f, "not-an-ip") == 1 and sp.allowed_ips(f) == {"198.51.100.1"}
+    assert sp.set_ip(f, "off") == 0 and not f.exists()
+    assert sp.set_ip(f, "auto", get=lambda u: "garbage") == 1 and not f.exists()
+
+
+def _setup(tmp_path, ip):
+    f = tmp_path / "faucet_presigned.json"
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    if ip:
+        (tmp_path / "allowed_ip.txt").write_text(ip + "\n", encoding="utf-8")
+    return f
+
+
+def test_wrong_ip_sends_nothing_and_keeps_schedule(tmp_path, monkeypatch):
+    f = _setup(tmp_path, "203.0.113.7")
+    monkeypatch.setattr(sp, "public_ips", lambda get=None: {"198.51.100.9"})
+    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    assert sp.main(["--file", str(f)]) == 0
+    st = json.loads((tmp_path / "faucet_presigned_state.json").read_text(encoding="utf-8"))
+    assert st["last_outcome"] == "wrong-ip" and "pending" not in st and "next_ts" not in st
+
+
+def test_unknown_ip_also_sends_nothing(tmp_path, monkeypatch):
+    f = _setup(tmp_path, "203.0.113.7")
+    monkeypatch.setattr(sp, "public_ips", lambda get=None: set())
+    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    assert sp.main(["--file", str(f)]) == 0
+
+
+def test_matching_ip_or_no_pin_sends(tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(sp, "run", lambda doc, state, now: called.append(1) or "ok")
+    f = _setup(tmp_path, "203.0.113.7")
+    monkeypatch.setattr(sp, "public_ips", lambda get=None: {"203.0.113.7", "2001:db8::1"})
+    assert sp.main(["--file", str(f)]) == 0
+    (tmp_path / "allowed_ip.txt").unlink()
+    monkeypatch.setattr(sp, "public_ips", lambda get=None: pytest.fail("không ghim thì không hỏi IP"))
+    assert sp.main(["--file", str(f)]) == 0 and called == [1, 1]
+
+
+def test_not_due_yet_does_not_look_up_ip(tmp_path, monkeypatch):
+    f = _setup(tmp_path, "203.0.113.7")
+    (tmp_path / "faucet_presigned_state.json").write_text(
+        json.dumps({"address": ADDR, "next_ts": 9_999_999_999}), encoding="utf-8")
+    monkeypatch.setattr(sp, "public_ips", lambda get=None: pytest.fail("chưa tới giờ thì không hỏi IP"))
+    assert sp.main(["--file", str(f)]) == 0

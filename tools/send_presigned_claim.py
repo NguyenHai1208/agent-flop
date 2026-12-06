@@ -10,6 +10,11 @@ Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự
    nonce; vẫn bận thì đợt sau bắt đầu 20 phút sau ĐẦU đợt này. Kết quả cuối: cấp -> hẹn 24 giờ; từ chối -> bỏ nonce đó, hẹn đúng giờ faucet báo (không báo: 1-6 giờ).
    Không bao giờ gõ lặp khi bị từ chối (hướng dẫn chính thức: "Never retry a refusal in a loop").
 
+CHỈ GỬI TỪ IP ĐÃ GHIM: có file allowed_ip.txt cạnh file chữ ký (mỗi dòng một IP) thì trước khi gửi, script hỏi IP công
+khai hiện tại của máy (IPv4 + IPv6); không trùng IP nào trong file / không hỏi được -> KHÔNG gửi lượt này (không dùng
+nonce, không đổi hẹn), thử lại lượt sau. Ghim IP hiện tại:  python tools/send_presigned_claim.py --set-ip auto
+(hoặc --set-ip 1.2.3.4). Bỏ ghim: --set-ip off.
+
 Cách chạy:  python tools/send_presigned_claim.py   (mặc định đọc %USERPROFILE%\\.flop-faucet\\faucet_presigned.json)
 Trạng thái lưu cạnh file chữ ký (faucet_presigned_state.json). Đặt lịch: tools/install_faucet_task.ps1.
 """
@@ -185,12 +190,80 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
     return "busy-retry-later"
 
 
+IP_SERVICES = ("https://api.ipify.org", "https://api64.ipify.org", "https://ipv4.icanhazip.com")
+
+
+def public_ips(get=None) -> set:
+    """IP công khai hiện tại của máy (hỏi vài dịch vụ, IPv4 và IPv6 nếu có). Rỗng = không hỏi được."""
+    import ipaddress
+    out = set()
+    for url in IP_SERVICES:
+        try:
+            if get is not None:
+                txt = get(url)
+            else:
+                r = requests.get(url, timeout=10, headers={"User-Agent": UA})
+                txt = r.text if r.status_code == 200 else ""
+            ip = str(ipaddress.ip_address((txt or "").strip()))
+            out.add(ip)
+        except Exception:
+            continue
+    return out
+
+
+def allowed_ips(path: Path) -> set:
+    import ipaddress
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    out = set()
+    for ln in lines:
+        ln = ln.split("#", 1)[0].strip()
+        try:
+            out.add(str(ipaddress.ip_address(ln)))
+        except ValueError:
+            continue
+    return out
+
+
+def set_ip(path: Path, value: str, get=None) -> int:
+    import ipaddress
+    v = value.strip().lower()
+    if v == "off":
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        print("Đã bỏ ghim IP — script gửi từ mọi IP.")
+        return 0
+    if v == "auto":
+        ips = public_ips(get)
+        if not ips:
+            print("Không hỏi được IP công khai của máy (mạng?). Chưa ghim gì.")
+            return 1
+    else:
+        try:
+            ips = {str(ipaddress.ip_address(v))}
+        except ValueError:
+            print(f"{value!r} không phải địa chỉ IP.")
+            return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(sorted(ips)) + "\n", encoding="utf-8")
+    print(f"Đã ghim IP: {', '.join(sorted(ips))} (file {path}). Chỉ gửi faucet khi máy ra mạng bằng IP này.")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Gửi một yêu cầu faucet đã ký sẵn khi tới giờ.")
     ap.add_argument("--file", default=str(DEFAULT_FILE))
     ap.add_argument("--log", default=None, help="nối nhật ký (stdout + stderr) vào file này — dùng với pythonw.exe "
                                                 "để lịch chạy ẩn, không mở cửa sổ")
+    ap.add_argument("--set-ip", default=None, help="ghim IP được phép gửi: auto (IP hiện tại), một địa chỉ IP, hoặc off")
     args = ap.parse_args(argv)
+    ipf = Path(args.file).with_name("allowed_ip.txt")
+    if args.set_ip is not None:
+        return set_ip(ipf, args.set_ip)
     if args.log:
         Path(args.log).parent.mkdir(parents=True, exist_ok=True)
         fh = open(args.log, "a", encoding="utf-8", buffering=1)
@@ -205,6 +278,15 @@ def main(argv=None):
     state = state if isinstance(state, dict) else {}
     if state.get("address") != doc.get("address"):
         state = {"address": doc.get("address")}      # file chữ ký của ví KHÁC (đã tạo ví mới): hẹn giờ cũ không còn đúng
+    allow = allowed_ips(ipf)
+    if allow and time.time() >= int(state.get("next_ts") or 0):
+        cur = public_ips()
+        if not cur & allow:
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} sai IP: máy đang ra mạng bằng "
+                  f"{', '.join(sorted(cur)) or '(không hỏi được)'} — chỉ gửi từ {', '.join(sorted(allow))}. Không gửi lượt này.")
+            state["last_outcome"], state["at"] = "wrong-ip", int(time.time())
+            _save(sf, state)
+            return 0
     out = run(doc, state, time.time())
     state["used"] = list(state.get("used") or [])[-400:]
     state["last_outcome"], state["at"] = out, int(time.time())
