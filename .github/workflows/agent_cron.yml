@@ -395,7 +395,8 @@ jobs:
           # 05/12: ví mới 1 FLOP -> chỉ miner cọc tối thiểu <= 0.8. m5.138-201-203-184 (0.8, Qwen3-1.7B, PAID 24h 27/100, kênh 0.803
           # settled gần đây) trước; jsoncrypto (0.5, 2 settled cỡ 0.5) dự phòng khi nó ready lại. 06/12: thêm m50.flopmesh.com
           # (minEscrow 4.5, Qwen3-14B) theo yêu cầu — chỉ được dùng khi FLOP_DIRECT_MAX_FLOP / ESCROW_CAP >= 4.5.
-          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5DA5TttecqBwGuC5Pg3A8q4t75WUpBWG3YA8SxcZnPG2phGQ https://m5.138-201-203-184.sslip.io qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087; 5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55; 5HEW99y1m95amEterVyTEDrjNYcBoujek8zAy4j42aHjAuPr https://m50.flopmesh.com qwen/qwen3-14b 0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce' }}
+          # 06/12 quét lại: flopminer1.bitctrl.io (minEscrow 0.5, Qwen3-4B, PAID 3/5 ở cỡ ~0.5, kênh gần nhất PAID) lên đầu.
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5GLLCH4yuUCs8tyMTNF18MLB98mVPwccjvNzTQ5ABzVYimaC https://flopminer1.bitctrl.io:43002 qwen/qwen3-4b 0xf2a08aee12ffc0695999ece482a09fc85dd3d6abed479ea7445533f42cc4da21; 5DA5TttecqBwGuC5Pg3A8q4t75WUpBWG3YA8SxcZnPG2phGQ https://m5.138-201-203-184.sslip.io qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087; 5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55; 5HEW99y1m95amEterVyTEDrjNYcBoujek8zAy4j42aHjAuPr https://m50.flopmesh.com qwen/qwen3-14b 0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce' }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
@@ -407,8 +408,9 @@ jobs:
           # Đặt số -> escrow cố định.
           # Escrow cố định mỗi phiên (= chi phí = voucher nếu settle). 0.5: vừa lần cấp đầu 1 FLOP của ví mới (chừa 0.1 phí),
           # trên mức sàn force (~0.29). Có 10 FLOP/ngày rồi có thể nâng (vd 0.8) bằng Repo Variable FLOP_DIRECT_MAX_FLOP.
-          # 05/12: 0.8 = cọc tối thiểu của m5 (chấp nhận chi gần hết 1 FLOP đầu để có phiên PAID; còn ~0.15 cho phí hoàn).
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.8' }}
+          # 06/12: 0.5 = cọc tối thiểu của bitctrl (escrow là chi phí: settle hợp tác trả cả escrow, nên không cọc dư).
+          # m5 (0.8) bị bỏ qua không tốn phí khi cọc < minEscrow của nó.
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.5' }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
