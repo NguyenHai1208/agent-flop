@@ -341,7 +341,7 @@ def test_proxy_url_forms_and_mask():
     assert sp.check_proxy_url("http://203.0.113.10:8080") == ""
     assert sp.check_proxy_url("http://user:p%40ss@203.0.113.10:8080") == ""
     assert "cổng" in sp.check_proxy_url("http://203.0.113.10")
-    assert "http://" in sp.check_proxy_url("socks5://203.0.113.10:1080")
+    assert "http://" in sp.check_proxy_url("ftp://203.0.113.10:1080")
     assert "mật khẩu" in sp.check_proxy_url("http://user@203.0.113.10:8080")
     assert sp.mask_proxy("http://user:secret@1.2.3.4:80") == "http://user:***@1.2.3.4:80"
     assert sp.mask_proxy("http://1.2.3.4:80") == "http://1.2.3.4:80"
@@ -435,3 +435,8 @@ def test_proxy_file_written_by_powershell_with_bom(tmp_path, monkeypatch):
     assert url == "http://u:p@198.51.100.5:39527" and sp.check_proxy_url(url) == ""
     (tmp_path / "allowed_ip.txt").write_bytes("﻿198.51.100.5\r\n".encode("utf-8"))
     assert sp.allowed_ips(tmp_path / "allowed_ip.txt") == {"198.51.100.5"}
+
+
+def test_socks5_proxy_form_is_accepted():
+    assert sp.check_proxy_url("socks5h://u:p@198.51.100.5:39527") == ""
+    assert sp.check_proxy_url("socks5://198.51.100.5:1080") == ""

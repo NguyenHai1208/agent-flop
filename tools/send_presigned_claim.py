@@ -23,6 +23,7 @@ Trạng thái lưu cạnh file chữ ký (faucet_presigned_state.json). Đặt l
 # Mọi request của script (faucet, explorer, kiểm IP) đi qua proxy HTTP cố định này. Để trống "" = không dùng proxy.
 #   PROXY_URL = "http://203.0.113.10:8080"
 #   PROXY_URL = "http://user:pass@203.0.113.10:8080"      (mật khẩu có ký tự đặc biệt: mã hoá %, vd @ -> %40)
+#   PROXY_URL = "socks5h://user:pass@203.0.113.10:1080"   (proxy SOCKS5; cần: python -m pip install pysocks)
 # Lưu ý: tải lại code (pin_faucet_ip.ps1, new_wallet_windows.ps1) sẽ ghi đè file này -> có thể đặt proxy trong file
 # %USERPROFILE%\.flop-faucet\proxy_url.txt (một dòng) hoặc biến môi trường FAUCET_PROXY_URL; PROXY_URL ở đây thắng.
 PROXY_URL = ""
@@ -306,8 +307,13 @@ def check_proxy_url(url: str) -> str:
         port = u.port
     except ValueError as e:
         return f"sai dạng ({e})"
-    if u.scheme not in ("http", "https"):
-        return "phải bắt đầu bằng http:// (hoặc https://)"
+    if u.scheme not in ("http", "https", "socks5", "socks5h"):
+        return "phải bắt đầu bằng http:// (hoặc https://, socks5://, socks5h://)"
+    if u.scheme.startswith("socks"):
+        try:
+            import socks  # noqa: F401  (PySocks: requests cần nó cho proxy SOCKS)
+        except ImportError:
+            return "proxy SOCKS cần thư viện PySocks — chạy: python -m pip install pysocks"
     if not u.hostname:
         return "thiếu địa chỉ IP/host"
     if not port:

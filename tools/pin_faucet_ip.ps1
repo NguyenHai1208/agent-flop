@@ -20,5 +20,6 @@ $Zip = Join-Path $env:TEMP "agent-flop.zip"
 Invoke-WebRequest "https://github.com/NguyenHai1208/agent-flop/archive/refs/heads/main.zip" -OutFile $Zip
 Expand-Archive $Zip -DestinationPath $env:USERPROFILE -Force
 $env:PYTHONIOENCODING = "utf-8"
+& $Py -m pip install --disable-pip-version-check --no-warn-script-location --quiet pysocks   # cho proxy socks5://
 & $Py (Join-Path $Dir "tools\send_presigned_claim.py") --set-ip $Ip
 if ($LASTEXITCODE -ne 0) { throw "Ghim IP chưa xong (mã $LASTEXITCODE)." }
