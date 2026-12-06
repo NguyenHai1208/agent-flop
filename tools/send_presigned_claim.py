@@ -18,6 +18,17 @@ nonce, không đổi hẹn), thử lại lượt sau. Ghim IP hiện tại:  pyt
 Cách chạy:  python tools/send_presigned_claim.py   (mặc định đọc %USERPROFILE%\\.flop-faucet\\faucet_presigned.json)
 Trạng thái lưu cạnh file chữ ký (faucet_presigned_state.json). Đặt lịch: tools/install_faucet_task.ps1.
 """
+
+# ======================= ĐIỀN PROXY Ở ĐÂY =======================
+# Mọi request của script (faucet, explorer, kiểm IP) đi qua proxy HTTP cố định này. Để trống "" = không dùng proxy.
+#   PROXY_URL = "http://203.0.113.10:8080"
+#   PROXY_URL = "http://user:pass@203.0.113.10:8080"      (mật khẩu có ký tự đặc biệt: mã hoá %, vd @ -> %40)
+# Lưu ý: tải lại code (pin_faucet_ip.ps1, new_wallet_windows.ps1) sẽ ghi đè file này -> có thể đặt proxy trong file
+# %USERPROFILE%\.flop-faucet\proxy_url.txt (một dòng) hoặc biến môi trường FAUCET_PROXY_URL; PROXY_URL ở đây thắng.
+PROXY_URL = ""
+PROXY_TIMEOUT = 15          # giây, cho MỌI request khi dùng proxy (kết nối + đọc)
+# ================================================================
+
 import argparse
 import json
 import os
@@ -254,6 +265,103 @@ def set_ip(path: Path, value: str, get=None) -> int:
     return 0
 
 
+IPIFY = "https://api.ipify.org?format=json"     # API của ipify.org (trả JSON {"ip": "..."})
+
+
+def resolve_proxy(base_dir: Path) -> str:
+    """PROXY_URL đầu file > biến môi trường FAUCET_PROXY_URL > file proxy_url.txt cạnh file chữ ký. "" = không proxy."""
+    if PROXY_URL.strip():
+        return PROXY_URL.strip()
+    env = os.environ.get("FAUCET_PROXY_URL", "").strip()
+    if env:
+        return env
+    try:
+        for ln in (base_dir / "proxy_url.txt").read_text(encoding="utf-8").splitlines():
+            ln = ln.split("#", 1)[0].strip()
+            if ln:
+                return ln
+    except OSError:
+        pass
+    return ""
+
+
+def mask_proxy(url: str) -> str:
+    """Bản in ra nhật ký: giấu mật khẩu."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+        if u.password is not None:
+            return url.replace(f":{u.password}@", ":***@", 1)
+    except ValueError:
+        pass
+    return url
+
+
+def check_proxy_url(url: str) -> str:
+    """'' nếu dạng hợp lệ (http[s]://[user:pass@]host:port), không thì lý do."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+        port = u.port
+    except ValueError as e:
+        return f"sai dạng ({e})"
+    if u.scheme not in ("http", "https"):
+        return "phải bắt đầu bằng http:// (hoặc https://)"
+    if not u.hostname:
+        return "thiếu địa chỉ IP/host"
+    if not port:
+        return "thiếu cổng (…:port)"
+    if (u.username is None) != (u.password is None):
+        return "có tên đăng nhập thì phải có mật khẩu (user:pass@)"
+    return ""
+
+
+def install_proxy(url: str, timeout: float = PROXY_TIMEOUT) -> None:
+    """Ép MỌI request của thư viện requests (kể cả trong claim_faucet) đi qua `url`, với timeout <= `timeout` giây.
+    Bỏ qua biến môi trường proxy/NO_PROXY của hệ thống để không request nào đi thẳng."""
+    proxies = {"http": url, "https": url}
+    orig = requests.sessions.Session.request
+    if getattr(orig, "_faucet_proxy", False):
+        orig = orig._orig
+
+    def request(self, method, url, **kw):       # requests.api gọi session.request(method=..., url=..., ...)
+        self.trust_env = False
+        kw["proxies"] = proxies
+        t = kw.get("timeout")
+        kw["timeout"] = timeout if t is None else min(float(t), timeout)
+        return orig(self, method, url, **kw)
+    request._faucet_proxy = True
+    request._orig = orig
+    requests.sessions.Session.request = request
+
+
+def proxy_ip(timeout: float = PROXY_TIMEOUT):
+    """(ip, None) qua proxy đã cài, hoặc (None, lý do dễ hiểu) khi proxy chết / sai đăng nhập / quá giờ."""
+    try:
+        r = requests.get(IPIFY, timeout=timeout, headers={"User-Agent": UA})
+    except requests.exceptions.ProxyError as e:
+        txt = str(e)
+        if "407" in txt:
+            return None, "proxy từ chối đăng nhập (407) — sai user/pass"
+        return None, f"không kết nối được proxy (proxy chết / sai IP:port): {txt[:120]}"
+    except requests.exceptions.ConnectTimeout:
+        return None, f"proxy không phản hồi trong {timeout:g} giây"
+    except requests.exceptions.ReadTimeout:
+        return None, f"proxy (hoặc ipify phía sau nó) không trả lời trong {timeout:g} giây"
+    except requests.exceptions.SSLError as e:
+        return None, f"lỗi TLS qua proxy: {str(e)[:120]}"
+    except requests.RequestException as e:
+        return None, f"lỗi mạng qua proxy ({type(e).__name__}): {str(e)[:120]}"
+    if r.status_code == 407:
+        return None, "proxy từ chối đăng nhập (407) — sai user/pass"
+    if r.status_code != 200:
+        return None, f"ipify trả HTTP {r.status_code} qua proxy"
+    try:
+        return str(r.json()["ip"]), None
+    except (ValueError, KeyError, TypeError):
+        return None, "ipify trả nội dung lạ qua proxy"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Gửi một yêu cầu faucet đã ký sẵn khi tới giờ.")
     ap.add_argument("--file", default=str(DEFAULT_FILE))
@@ -262,6 +370,21 @@ def main(argv=None):
     ap.add_argument("--set-ip", default=None, help="ghim IP được phép gửi: auto (IP hiện tại), một địa chỉ IP, hoặc off")
     args = ap.parse_args(argv)
     ipf = Path(args.file).with_name("allowed_ip.txt")
+    ts = time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())
+    proxy = resolve_proxy(Path(args.file).parent)
+    if proxy:
+        bad = check_proxy_url(proxy)
+        if bad:
+            print(f"{ts} PROXY_URL {mask_proxy(proxy)!r} {bad} — dừng, không gửi gì.")
+            return 2
+        install_proxy(proxy)
+        ip, err = proxy_ip()
+        if err:
+            print(f"{ts} proxy {mask_proxy(proxy)}: {err} — dừng, không gửi gì (chữ ký và hẹn giờ giữ nguyên).")
+            return 2
+        print(f"{ts} đi qua proxy {mask_proxy(proxy)} — IP đang dùng: {ip}")
+    else:
+        print(f"{ts} không dùng proxy (PROXY_URL trống) — request đi thẳng từ máy này.")
     if args.set_ip is not None:
         return set_ip(ipf, args.set_ip)
     if args.log:

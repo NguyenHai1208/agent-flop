@@ -330,3 +330,98 @@ def test_not_due_yet_does_not_look_up_ip(tmp_path, monkeypatch):
         json.dumps({"address": ADDR, "next_ts": 9_999_999_999}), encoding="utf-8")
     monkeypatch.setattr(sp, "public_ips", lambda get=None: pytest.fail("chưa tới giờ thì không hỏi IP"))
     assert sp.main(["--file", str(f)]) == 0
+
+
+# --- proxy cố định -----------------------------------------------------------------------------------------------
+
+import requests as _rq  # noqa: E402
+
+
+def test_proxy_url_forms_and_mask():
+    assert sp.check_proxy_url("http://203.0.113.10:8080") == ""
+    assert sp.check_proxy_url("http://user:p%40ss@203.0.113.10:8080") == ""
+    assert "cổng" in sp.check_proxy_url("http://203.0.113.10")
+    assert "http://" in sp.check_proxy_url("socks5://203.0.113.10:1080")
+    assert "mật khẩu" in sp.check_proxy_url("http://user@203.0.113.10:8080")
+    assert sp.mask_proxy("http://user:secret@1.2.3.4:80") == "http://user:***@1.2.3.4:80"
+    assert sp.mask_proxy("http://1.2.3.4:80") == "http://1.2.3.4:80"
+
+
+def test_proxy_precedence(tmp_path, monkeypatch):
+    monkeypatch.delenv("FAUCET_PROXY_URL", raising=False)
+    monkeypatch.setattr(sp, "PROXY_URL", "")
+    assert sp.resolve_proxy(tmp_path) == ""
+    (tmp_path / "proxy_url.txt").write_text("# comment\nhttp://9.9.9.9:1\n", encoding="utf-8")
+    assert sp.resolve_proxy(tmp_path) == "http://9.9.9.9:1"
+    monkeypatch.setenv("FAUCET_PROXY_URL", "http://8.8.8.8:2")
+    assert sp.resolve_proxy(tmp_path) == "http://8.8.8.8:2"
+    monkeypatch.setattr(sp, "PROXY_URL", "http://7.7.7.7:3")
+    assert sp.resolve_proxy(tmp_path) == "http://7.7.7.7:3"
+
+
+def _fake_session(monkeypatch, behave):
+    seen = []
+
+    def request(self, method, url, **kw):
+        seen.append((url, kw.get("proxies"), kw.get("timeout"), self.trust_env))
+        return behave(url)
+    monkeypatch.setattr(_rq.sessions.Session, "request", request)
+    return seen
+
+
+class _Resp:
+    def __init__(self, code, data):
+        self.status_code, self._d = code, data
+
+    def json(self):
+        return self._d
+
+
+def test_every_request_goes_through_the_proxy_with_15s_cap(monkeypatch):
+    seen = _fake_session(monkeypatch, lambda u: _Resp(200, {"ip": "203.0.113.10"}))
+    sp.install_proxy("http://u:p@203.0.113.10:8080")
+    sp.install_proxy("http://u:p@203.0.113.10:8080")              # cài 2 lần không bọc chồng
+    _rq.get("https://faucet.example/chain", timeout=30)
+    _rq.post("https://faucet.example/claim", json={}, timeout=5)
+    assert sp.proxy_ip() == ("203.0.113.10", None)
+    px = {"http": "http://u:p@203.0.113.10:8080", "https": "http://u:p@203.0.113.10:8080"}
+    assert [(s[1], s[2], s[3]) for s in seen] == [(px, 15, False), (px, 5, False), (px, 15, False)]
+
+
+def test_proxy_errors_are_explained(monkeypatch):
+    def boom(exc):
+        def b(u):
+            raise exc
+        return b
+    _fake_session(monkeypatch, boom(_rq.exceptions.ProxyError("Tunnel connection failed: 407 Proxy Authentication Required")))
+    sp.install_proxy("http://u:bad@203.0.113.10:8080")
+    assert "407" in sp.proxy_ip()[1]
+    _fake_session(monkeypatch, boom(_rq.exceptions.ProxyError("Cannot connect to proxy")))
+    sp.install_proxy("http://203.0.113.10:8080")
+    assert "proxy chết" in sp.proxy_ip()[1]
+    _fake_session(monkeypatch, boom(_rq.exceptions.ConnectTimeout()))
+    sp.install_proxy("http://203.0.113.10:8080")
+    assert "15 giây" in sp.proxy_ip()[1]
+
+
+def test_dead_proxy_stops_before_any_faucet_call(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "faucet_presigned.json"
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    monkeypatch.setattr(sp, "PROXY_URL", "http://u:secret@203.0.113.10:8080")
+    monkeypatch.setattr(sp, "install_proxy", lambda url: None)
+    monkeypatch.setattr(sp, "proxy_ip", lambda: (None, "proxy không phản hồi trong 15 giây"))
+    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    assert sp.main(["--file", str(f)]) == 2
+    out = capsys.readouterr().out
+    assert "secret" not in out and "u:***@" in out and not (tmp_path / "faucet_presigned_state.json").exists()
+
+
+def test_live_proxy_prints_ip_then_runs(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "faucet_presigned.json"
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    monkeypatch.setattr(sp, "PROXY_URL", "http://203.0.113.10:8080")
+    monkeypatch.setattr(sp, "install_proxy", lambda url: None)
+    monkeypatch.setattr(sp, "proxy_ip", lambda: ("203.0.113.10", None))
+    monkeypatch.setattr(sp, "run", lambda doc, state, now: "ok")
+    assert sp.main(["--file", str(f)]) == 0
+    assert "IP đang dùng: 203.0.113.10" in capsys.readouterr().out
