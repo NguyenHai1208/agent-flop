@@ -225,7 +225,7 @@ def public_ips(get=None) -> set:
 def allowed_ips(path: Path) -> set:
     import ipaddress
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
         return set()
     out = set()
@@ -272,11 +272,12 @@ def resolve_proxy(base_dir: Path) -> str:
     """PROXY_URL đầu file > biến môi trường FAUCET_PROXY_URL > file proxy_url.txt cạnh file chữ ký. "" = không proxy."""
     if PROXY_URL.strip():
         return PROXY_URL.strip()
-    env = os.environ.get("FAUCET_PROXY_URL", "").strip()
+    env = os.environ.get("FAUCET_PROXY_URL", "").strip().lstrip("\ufeff")
     if env:
         return env
     try:
-        for ln in (base_dir / "proxy_url.txt").read_text(encoding="utf-8").splitlines():
+        # utf-8-sig: PowerShell 5 `Set-Content -Encoding UTF8` ghi BOM ở đầu file.
+        for ln in (base_dir / "proxy_url.txt").read_text(encoding="utf-8-sig").splitlines():
             ln = ln.split("#", 1)[0].strip()
             if ln:
                 return ln

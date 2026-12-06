@@ -425,3 +425,13 @@ def test_live_proxy_prints_ip_then_runs(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sp, "run", lambda doc, state, now: "ok")
     assert sp.main(["--file", str(f)]) == 0
     assert "IP đang dùng: 203.0.113.10" in capsys.readouterr().out
+
+
+def test_proxy_file_written_by_powershell_with_bom(tmp_path, monkeypatch):
+    monkeypatch.delenv("FAUCET_PROXY_URL", raising=False)
+    monkeypatch.setattr(sp, "PROXY_URL", "")
+    (tmp_path / "proxy_url.txt").write_bytes("﻿http://u:p@198.51.100.5:39527\r\n".encode("utf-8"))
+    url = sp.resolve_proxy(tmp_path)
+    assert url == "http://u:p@198.51.100.5:39527" and sp.check_proxy_url(url) == ""
+    (tmp_path / "allowed_ip.txt").write_bytes("﻿198.51.100.5\r\n".encode("utf-8"))
+    assert sp.allowed_ips(tmp_path / "allowed_ip.txt") == {"198.51.100.5"}
