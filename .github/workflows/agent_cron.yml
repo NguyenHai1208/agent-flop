@@ -393,8 +393,9 @@ jobs:
           # đang trả cho agent khác; chỉ thiếu số liệu phiên cỡ ~1 FLOP). Endpoint do operator tự đăng, không chính thức.
           # flop_direct tự kiểm ready trước mỗi phiên, xếp theo kết cục thật, nghỉ miner lỗi. Ghi đè: Repo Variable.
           # 05/12: ví mới 1 FLOP -> chỉ miner cọc tối thiểu <= 0.8. m5.138-201-203-184 (0.8, Qwen3-1.7B, PAID 24h 27/100, kênh 0.803
-          # settled gần đây) trước; jsoncrypto (0.5, 2 settled cỡ 0.5) dự phòng khi nó ready lại.
-          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5DA5TttecqBwGuC5Pg3A8q4t75WUpBWG3YA8SxcZnPG2phGQ https://m5.138-201-203-184.sslip.io qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087; 5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55' }}
+          # settled gần đây) trước; jsoncrypto (0.5, 2 settled cỡ 0.5) dự phòng khi nó ready lại. 06/12: thêm m50.flopmesh.com
+          # (minEscrow 4.5, Qwen3-14B) theo yêu cầu — chỉ được dùng khi FLOP_DIRECT_MAX_FLOP / ESCROW_CAP >= 4.5.
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS || '5DA5TttecqBwGuC5Pg3A8q4t75WUpBWG3YA8SxcZnPG2phGQ https://m5.138-201-203-184.sslip.io qwen/qwen3-1.7b 0x263622e42364eb7f21c7442027822c67cb37bb424232eff0803a0e9394e7d087; 5E79f1B4RKvm7LNScd1VZzzK4kFNNjdf2wcT2yxj7dBKBHwN https://flop-tn.jsoncrypto.com qwen/qwen3-8b 0x2dc476dabd39fb86d216e04f3c50313a22fa9e5bfa65f8e236557c30ddfaba55; 5HEW99y1m95amEterVyTEDrjNYcBoujek8zAy4j42aHjAuPr https://m50.flopmesh.com qwen/qwen3-14b 0x4f8fcb1427199f8eaeaab751b6df123366a5792d021a695223c2c78e9e2634ce' }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
