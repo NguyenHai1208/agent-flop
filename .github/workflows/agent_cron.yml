@@ -410,9 +410,12 @@ jobs:
           # trên mức sàn force (~0.29). Có 10 FLOP/ngày rồi có thể nâng (vd 0.8) bằng Repo Variable FLOP_DIRECT_MAX_FLOP.
           # 06/12: 0.5 = cọc tối thiểu của bitctrl (escrow là chi phí: settle hợp tác trả cả escrow, nên không cọc dư).
           # m5 (0.8) bị bỏ qua không tốn phí khi cọc < minEscrow của nó.
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '0.5' }}
+          # 08/12: "1 phiên 10 FLOP trừ phí": MAX_FLOP là TRẦN 10, ESCROW_ALL=on dồn số dư -> escrow = min(10, số dư -
+          # FEE_RESERVE, phần trần ngày còn) và >= minEscrow của offer. ESCROW_ALL=off -> escrow cố định = MAX_FLOP như cũ.
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '10' }}
+          FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'on' }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
-          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
+          FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '10' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
           # OVERPAY_MIN_FLOP (mặc định 1) -> không mua của miner đó (escrow là chi phí, settle hợp tác trả hết).
           FLOP_DIRECT_MAX_OVERPAY: ${{ vars.FLOP_DIRECT_MAX_OVERPAY }}
@@ -427,10 +430,11 @@ jobs:
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
-          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '9' }}
+          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '10.5' }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
-          FLOP_DIRECT_PACE: ${{ vars.FLOP_DIRECT_PACE }}
+          # 08/12: tắt mặc định — một phiên lớn/ngày, rải đều sẽ cắt nhỏ phiên.
+          FLOP_DIRECT_PACE: ${{ vars.FLOP_DIRECT_PACE || 'off' }}
           # FLOP chừa lại cho phí giao dịch khi thu escrow theo số dư ví (mặc định 0.5).
           # agent-flop: lần xin đầu ví mới chỉ nhận 1 FLOP và phải CHI nó mới được cấp 10 FLOP -> chừa 0.1 (phí mở/settle
           # kênh ~0.015 mỗi giao dịch), không phải 0.5, để phiên đầu vừa ~0.9 FLOP.

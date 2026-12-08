@@ -34,7 +34,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 import flop_gateway as fg
 
@@ -477,6 +477,9 @@ def config() -> tuple:
            "max_pending": max(1, int(_num("FLOP_DIRECT_MAX_PENDING", DEFAULT_MAX_PENDING))),
            "per_day": _num("FLOP_DIRECT_MAX_PER_DAY", DEFAULT_MAX_PER_DAY),
            "pace": _env("FLOP_DIRECT_PACE").lower() not in ("off", "0", "false", "no"),
+           # Dồn số dư: escrow = min(FLOP_DIRECT_MAX_FLOP, số dư - FLOP_DIRECT_FEE_RESERVE, phần trần ngày còn lại),
+           # không dưới minEscrow của offer. MAX_FLOP thành TRẦN thay vì số cố định.
+           "escrow_all": _env("FLOP_DIRECT_ESCROW_ALL").lower() in ("on", "1", "true", "yes"),
            "pace_window": max(1.0, min(24.0, _num("FLOP_DIRECT_PACE_WINDOW_H", DEFAULT_PACE_WINDOW_H))),
            "pace_jitter": max(0.0, min(50.0, _num("FLOP_DIRECT_PACE_JITTER_PCT", DEFAULT_PACE_JITTER_PCT))) / 100,
            "timeout": max(60, int(_num("FLOP_DIRECT_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)))}
@@ -497,6 +500,20 @@ def _flop_str(d: Decimal) -> str:
     """Decimal -> chuỗi thập phân CLI nhận (không số mũ, tối đa 18 chữ số lẻ)."""
     s = format(d.quantize(Decimal(1).scaleb(-18)), "f")
     return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+ESCROW_ALL_STEP = Decimal("0.001")
+
+
+def size_escrow_all(cap: Decimal, avail, day_left, combined_left, min_escrow) -> str:
+    """Escrow "dồn số dư": phần nhỏ nhất của trần phiên, số dư khả dụng (đã chừa phí), phần trần ngày còn lại và
+    trần chi chung còn lại, làm tròn XUỐNG 0.001. Nhỏ hơn minEscrow (hoặc <= 0) -> trả lại trần: các chốt số dư/trần
+    phía sau sẽ chặn phiên với lý do đúng, không mở phiên lệch offer."""
+    room = [cap] + [Decimal(str(x)) for x in (avail, day_left, combined_left) if x is not None]
+    size = min(room).quantize(ESCROW_ALL_STEP, rounding=ROUND_DOWN)
+    if size <= 0 or (min_escrow is not None and size < min_escrow):
+        return _flop_str(cap)
+    return _flop_str(size)
 
 
 def choose_escrow(rows, miner: str, model_hash, cap: Decimal):
@@ -2438,6 +2455,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
+            esc = None                                     # minEscrow của offer (khi đọc được)
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
             sess_timeout = cfg["timeout"] + rpc_s
             prompt_i = plist[int(g.get("prompt_idx") or 0) % len(plist)]
@@ -2596,6 +2614,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             elif max_flop is None:
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
                 break
+            if cfg.get("escrow_all") and cfg["max_flop"] is not None:
+                max_flop = size_escrow_all(Decimal(max_flop), avail(), (Decimal(str(limit)) - Decimal(str(ds["escrow"])))
+                                           if cfg["per_day"] > 0 else None, combined_left(),
+                                           Decimal(esc) if esc is not None else None)
+                out["escrow"] = max_flop
+                log(f"[direct] dồn số dư: escrow phiên này {max_flop} FLOP (trần {cfg['max_flop']}, "
+                    f"chừa {_flop_str(cfg['fee_reserve'])} phí mở/hoàn kênh)")
             per_session = float(max_flop)
             if cfg["per_day"] > 0 and float(ds["escrow"]) + per_session > limit + 1e-9:
                 last = (cap_kind, cap_reason())

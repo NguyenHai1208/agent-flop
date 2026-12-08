@@ -3843,3 +3843,54 @@ def test_rebind_wallet_new_wallet_drops_old_wallets_channels_and_waits():
     assert out == {"wallet": new, "rev": 9, "image": "img", "miners": {"m": {"cap": 3.0, "health": "ok"}}}
     assert "ĐỔI VÍ" in logs[0] and "1 kênh chờ" in logs[0]
     assert "wallet" in fd.durable_view(out)
+
+
+def test_size_escrow_all_takes_the_smallest_room_rounded_down():
+    D = Decimal
+    assert fd.size_escrow_all(D(10), D("10.3409"), D("10.5"), None, D("0.5")) == "10"
+    assert fd.size_escrow_all(D(10), D("5.04999"), None, None, D("0.5")) == "5.049"
+    assert fd.size_escrow_all(D(10), D("9"), D("3"), D("2.5"), None) == "2.5"
+    assert fd.size_escrow_all(D(10), D("0.338"), None, None, D("0.5")) == "10"   # dưới minEscrow -> giữ trần
+    assert fd.size_escrow_all(D(10), D("-0.1"), None, None, None) == "10"         # số dư âm -> giữ trần
+    assert fd.size_escrow_all(D(10), None, None, None, D("0.5")) == "10"          # không đọc được số dư
+
+
+def _escrow_all(monkeypatch, per_day="10.5"):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "10")
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_ALL", "on")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "0.15")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_DAY", per_day)
+
+
+def test_escrow_all_puts_the_whole_balance_minus_fees_into_one_session(monkeypatch):
+    _escrow_all(monkeypatch)
+    for bal, want in (("10.49", "10"), ("5.2", "5.05")):
+        cli = CLI()
+        r = step({}, cli, balance_fn=lambda a, b=bal: Decimal(b), offers=[offer(min_escrow=5 * 10 ** 17)])
+        run = cli.sessions()[0]["cmd"]
+        assert r["outcome"] == "opened" and run[run.index("--max-flop") + 1] == want
+
+
+def test_escrow_all_below_min_escrow_is_low_balance(monkeypatch):
+    _escrow_all(monkeypatch)
+    cli = CLI()
+    r = step({}, cli, balance_fn=lambda a: Decimal("0.49"), offers=[offer(min_escrow=5 * 10 ** 17)])
+    assert r["outcome"] == "low_balance" and cli.calls == []
+
+
+def test_escrow_all_respects_the_daily_cap(monkeypatch):
+    _escrow_all(monkeypatch, per_day="3")
+    cli = CLI()
+    r = step({}, cli, balance_fn=lambda a: Decimal("10.49"), offers=[offer(min_escrow=5 * 10 ** 17)])
+    run = cli.sessions()[0]["cmd"]
+    assert r["outcome"] == "opened" and run[run.index("--max-flop") + 1] == "3"
+
+
+def test_escrow_all_off_keeps_the_fixed_escrow(monkeypatch):
+    _escrow_all(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_ALL", "off")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "0.5")
+    cli = CLI()
+    step({}, cli, balance_fn=lambda a: Decimal("10.49"), offers=[offer(min_escrow=5 * 10 ** 17)])
+    run = cli.sessions()[0]["cmd"]
+    assert run[run.index("--max-flop") + 1] == "0.5"
