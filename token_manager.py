@@ -853,6 +853,20 @@ def _parse_ts(s) -> int:
         return None
 
 
+def direct_spent_since(since: int, token: str = None, path: str = None) -> Decimal:
+    """Tổng chi TRỰC TIẾP (kênh compute đứng tên ví, explorer finalized PAID) ghi sổ SAU mốc `since` (epoch giây).
+    Faucet testnet (11/12) cấp lại ngay khi đã chi >= minimumRefillSpendFlop sau lần cấp trước."""
+    token = (token or default_token())
+    total = Decimal(0)
+    for e in load_ledger(path).get("entries") or []:
+        if not isinstance(e, dict) or e.get("kind") != "spend" or e.get("via") != "direct" or e.get("token") != token:
+            continue
+        t = _parse_ts(e.get("ts"))
+        if t is not None and t > int(since):
+            total += _parse_amount(e.get("amount")) or Decimal(0)
+    return total
+
+
 def max_spends_per_hour():
     """Trần số lần CHI mỗi giờ trượt (envelope chống sybil, độc lập với pacer). Đếm từ
     entries của sổ cái nên đúng cả khi pacer tắt. Rỗng/không hợp lệ/không dương -> None."""

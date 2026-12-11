@@ -61,6 +61,14 @@ STATUS_PATH = "/v1/testnet/agent-claims/status"
 ASYNC_POLLS = 4                    # số lần hỏi trạng thái ngay trong lượt (khi faucet hẹn ngắn)
 ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
 ASYNC_MAX_AGE = 6 * 3600           # biên nhận treo quá lâu -> bỏ, gửi lại cùng nonce (faucet trả cùng giao dịch)
+# LUẬT CẤP LẠI (faucet testnet 11/12): cấp lại = 2 x chi kênh compute đã settle (>= 10 FLOP), trần ví 1000 FLOP / 24 giờ,
+# KHÔNG còn chờ 24 giờ: đã chi >= minimumRefillSpendFlop (0.425) kể từ lần cấp trước là xin lại được ngay. Sau một lần
+# cấp chỉ chờ REFILL_POLL_SEC rồi xin lại khi sổ báo đã chi đủ; agent_spend_missing (explorer chưa finalized) -> thử
+# lại sau SPEND_MISSING_RETRY thay vì 6 giờ.
+DEFAULT_MIN_REFILL_SPEND = 0.425
+REFILL_POLL_SEC = 120
+SPEND_MISSING_RETRY = 600
+_CLAIMED = ("claimed", "claimed-async", "claimed-onchain", "claimed-queued")
 _TRANSFERS = {"transfer", "transferkeepalive", "transferallowdeath"}
 _BATCHES = {"batch", "batchall", "forcebatch"}
 _PLANCK = 10 ** 18
@@ -211,10 +219,11 @@ def _trim(rec: dict) -> dict:
 
 
 def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print,
-             http_status=None):
+             http_status=None, spent_since=None):
     """Một lượt. `http_get(url) -> (status, json|None)`, `http_post(url, body) -> (status, json|None, headers)`.
     `http_status(url, receipt) -> (status, json|None, headers)`: GET trạng thái claim bất đồng bộ với biên nhận ở header
-    Authorization (None = không xin bất đồng bộ).
+    Authorization (None = không xin bất đồng bộ). `spent_since`: FLOP đã chi (finalized) kể từ lần cấp gần nhất
+    (`last_ok_ts`), None = không biết -> theo lịch hẹn.
     `grants_fn(address)` -> giao dịch explorer gần đây của ví (None = không kiểm on-chain).
     `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
@@ -226,7 +235,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             log(f"[claim] đổi ví -> {address[:8]}…{address[-4:]}: bỏ hẹn giờ/nonce của ví cũ")
         rec = {"wallet": address}
     now_i = int(now)
-    if now_i < int(rec.get("next_ts") or 0):
+    min_spend = _num(rec.get("min_refill")) or DEFAULT_MIN_REFILL_SPEND
+    spent_ok = spent_since is not None and float(spent_since) + 1e-12 >= min_spend
+    after_grant = str(rec.get("last_outcome") or "") in _CLAIMED
+    if after_grant and spent_since is not None and not spent_ok and not rec.get("receipt"):
+        return rec, "wait", None                       # chưa chi đủ phần cấp trước: faucet sẽ từ chối, khỏi gửi
+    if now_i < int(rec.get("next_ts") or 0) and not (after_grant and spent_ok):
         return rec, "wait", None
     base = base_url()
 
@@ -260,9 +274,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 rec["last_ok_ts"] = g["ts"]
                 rec.setdefault("claims", []).append({"ts": g["ts"], "amount": g["amount"], "tx": g["tx"],
                                                      "tier": "onchain"})
-                return done("claimed-onchain", retry=max(60, g["ts"] + DAY + 120 - now_i),
+                return done("claimed-onchain", retry=REFILL_POLL_SEC,
                             alert=(f"✅ Faucet testnet: phản hồi lỗi nhưng {g['amount']:g} FLOP đã vào ví "
-                                   f"{address[:8]}…{address[-4:]} (tx {g['tx'][:18]}…) — ghi nhận, xin lại sau 24 giờ."))
+                                   f"{address[:8]}…{address[-4:]} (tx {g['tx'][:18]}…) — ghi nhận; xin lại khi đã chi đủ."))
         if born is not None and now_i - born > NONCE_MAX_AGE:
             rec["nonce"] = None                        # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
             rec.pop("receipt", None)
@@ -275,7 +289,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         good = amt is not None and amt <= MAX_AMOUNT
         rec.setdefault("claims", []).append({"ts": now_i, "amount": amt if good else None, "tx": tx, "tier": tier})
         return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
-                                f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=DAY + 120)
+                                f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
 
     def poll():
         """Hỏi trạng thái claim bất đồng bộ. Trả kết quả cuối của lượt (tuple của done), ("pending", giây chờ) hoặc
@@ -344,6 +358,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     if ls != 200 or fau.get("status") != "open" or not isinstance(path, str) or not path.startswith("/"):
         return done(f"faucet-closed:{fau.get('status')}", retry=CLOSED_RETRY)
 
+    mr = _num(agent.get("minimumRefillSpendFlop"))
+    if mr is not None and 0 < mr < 1000:
+        rec["min_refill"] = mr
     use_async = chain.get("asyncClaims") is True and http_status is not None
     wrapped = rec.get("variant") == "wrapped"
     tries, pause, busy_wait = burst_config() if sleep is not None else (1, 0, 0)
@@ -385,8 +402,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                                  else None, "tx": tx, "tier": str(body.get("tier") or "")[:20]})
             shown = f"{amt:g}" if amt is not None and amt <= MAX_AMOUNT else "?"
             return done("claimed", alert=(f"✅ Faucet testnet: nhận {shown} FLOP vào ví {address[:8]}…{address[-4:]} "
-                                          f"(tx {tx[:18]}…). Chưa có gateway testnet nên FLOP nằm chờ trong ví."),
-                        retry=DAY + 120)
+                                          f"(tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
         if st == 401 and reason == "claim_signature_invalid":
             rec["nonce"] = None                                  # kết quả cuối -> nonce mới cho lượt sau
             if not wrapped:
@@ -434,11 +450,14 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec.pop("queued", None)
             rec["last_ok_ts"] = now_i
             rec.setdefault("claims", []).append({"ts": now_i, "amount": None, "tx": "", "tier": "queued"})
-            return done("claimed-queued", retry=DAY + 120,
+            return done("claimed-queued", retry=REFILL_POLL_SEC,
                         alert=f"✅ Faucet testnet: yêu cầu của ví {address[:8]}…{address[-4:]} đã vào hàng cấp "
-                              "(grant_pending) — coi là đã nhận, xin lại sau 24 giờ.")
+                              "(grant_pending) — coi là đã nhận, xin lại khi đã chi đủ.")
         if wait is None and reason == "agent_daily_cap":
             wait = _eligible_wait(body, now_i)
+        if reason == "agent_spend_missing":
+            # Chưa thấy chi finalized của phần cấp trước (explorer trễ vài phút): thử lại sớm, không chờ 6 giờ.
+            wait = min(wait, SPEND_MISSING_RETRY) if wait is not None else SPEND_MISSING_RETRY
         first = rec.get("refused_reason") != reason
         rec["refused_reason"] = reason
         msg = str(body.get("error") or "")[:160]

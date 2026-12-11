@@ -39,7 +39,7 @@ def test_off_by_default(monkeypatch):
     assert fac.enabled() is False
 
 
-def test_claim_signs_exact_official_message_and_schedules_next_day():
+def test_claim_signs_exact_official_message_and_waits_for_spend_before_reclaiming():
     sent = []
     ok = (200, {"success": True, "amount": 10, "tier": "anon_agent", "txHash": "0xabc", "status": "included"}, None)
     rec, out, alert = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([ok], sent))
@@ -49,12 +49,16 @@ def test_claim_signs_exact_official_message_and_schedules_next_day():
     assert set(body) == {"address", "nonce", "signature"} and body["address"] == ADDR
     assert body["nonce"] == str(int(NOW * 1000))
     _verify(body["signature"], f"flop-faucet-agent/v1|{GEN}|{ADDR}|{body['nonce']}".encode())
-    assert rec["nonce"] is None and rec["next_ts"] >= NOW + 86400 and rec["claims"][-1]["tx"] == "0xabc"
+    assert rec["nonce"] is None and rec["next_ts"] == int(NOW) + fac.REFILL_POLL_SEC and rec["claims"][-1]["tx"] == "0xabc"
     assert rec["at"] == int(NOW)
-    # Lượt kế tiếp trong ngày: không gọi mạng.
+    # Chưa chi đủ phần vừa cấp (luật 11/12): không gọi mạng.
     calls = []
-    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 3600, _get(calls=calls), _post([], []))
+    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 3600, _get(calls=calls), _post([], []), spent_since=0.3)
     assert out2 == "wait" and calls == []
+    # Đã chi đủ: xin lại ngay.
+    sent2 = []
+    rec3, out3, _ = fac.run_step(rec, KEY, ADDR, NOW + 3600, _get(), _post([ok], sent2), spent_since=8.5)
+    assert out3 == "claimed" and len(sent2) == 1
 
 
 def test_wrong_network_or_genesis_never_signs():
@@ -176,7 +180,7 @@ def _retry502():
     return (502, None, None)
 
 
-def test_502_but_paid_on_chain_is_recorded_and_waits_a_day():
+def test_502_but_paid_on_chain_is_recorded_and_waits_for_spend():
     sent = []
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_retry502()], sent))
     assert out.startswith("retry:502") and rec["nonce"]
@@ -186,9 +190,9 @@ def test_502_but_paid_on_chain_is_recorded_and_waits_a_day():
                                      grants_fn=lambda a: [_batch(paid_at)])
     assert out2 == "claimed-onchain" and "10 FLOP" in alert and calls == []
     assert rec2["nonce"] is None and rec2["last_ok_ts"] == int(paid_at)
-    assert rec2["next_ts"] == int(paid_at) + fac.DAY + 120 and rec2["claims"][-1]["tx"] == "0xfeed"
+    assert rec2["next_ts"] == int(NOW + 1000) + fac.REFILL_POLL_SEC and rec2["claims"][-1]["tx"] == "0xfeed"
     rec3, out3, _ = fac.run_step(rec2, KEY, ADDR, NOW + 2000, _get(), _post([], []),
-                                 grants_fn=lambda a: [_batch(paid_at)])
+                                 grants_fn=lambda a: [_batch(paid_at)], spent_since=0.0)
     assert out3 == "wait"
 
 
@@ -235,7 +239,7 @@ def test_grant_pending_then_429_on_the_same_nonce_counts_as_claimed():
     nonce = rec["nonce"]
     rec2, out2, alert = fac.run_step(rec, KEY, ADDR, NOW + 600, _get(), _post([(429, {}, None)], sent))
     assert out2 == "claimed-queued" and sent[1][1]["nonce"] == nonce and rec2["last_ok_ts"] == int(NOW + 600)
-    assert rec2["next_ts"] == int(NOW + 600) + fac.DAY + 120 and "grant_pending" in alert
+    assert rec2["next_ts"] == int(NOW + 600) + fac.REFILL_POLL_SEC and "grant_pending" in alert
 
 
 def test_429_on_a_fresh_nonce_is_still_a_refusal():
@@ -264,7 +268,7 @@ def test_burst_stops_when_granted_and_keeps_the_nonce_it_was_using():
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY, BUSY, ok], sent), sleep=naps.append,
                                log=lambda *_: None)
     assert out == "claimed" and len(sent) == 3 and len({b["nonce"] for _, b in sent}) == 1 and naps == [20, 20]
-    assert rec["nonce"] is None and rec["next_ts"] == int(NOW) + fac.DAY + 120
+    assert rec["nonce"] is None and rec["next_ts"] == int(NOW) + fac.REFILL_POLL_SEC
 
 
 def test_burst_stops_at_a_cloudflare_block_keeping_the_nonce():
@@ -349,7 +353,7 @@ def test_async_claim_sends_async_flag_and_polls_with_the_receipt_header():
     assert sent[0][1]["async"] is True
     assert out == "claimed-async" and naps == [5, 7] and alert and "10" in alert
     assert all(u.endswith(fac.STATUS_PATH) and r == "rcpt-secret" and "rcpt" not in u for u, r in seen)
-    assert rec["nonce"] is None and "receipt" not in rec and rec["next_ts"] == int(NOW) + fac.DAY + 120
+    assert rec["nonce"] is None and "receipt" not in rec and rec["next_ts"] == int(NOW) + fac.REFILL_POLL_SEC
 
 
 def test_async_long_wait_is_polled_next_run_without_reposting():
@@ -437,3 +441,31 @@ def test_receipt_stays_out_of_the_public_kv_record(monkeypatch, tmp_path):
     assert got["in"]["receipt"] == "rcpt-1"                         # biên nhận cục bộ được nạp lại cho run_step
     assert "receipt" not in st[fac.KEY] and st[ac.CLAIM_RECEIPT_KEY]["receipt"] == "rcpt-2"
     assert ac.CLAIM_RECEIPT_KEY not in ac.DURABLE_STATE_KEYS        # không mirror lên KV công khai
+
+
+def test_old_24h_schedule_is_skipped_once_the_grant_was_spent():
+    rec = {"wallet": ADDR, "last_outcome": "claimed", "last_ok_ts": int(NOW) - 3600, "next_ts": int(NOW) + 80000}
+    ok = (200, {"success": True, "amount": 17, "txHash": "0x9"}, None)
+    sent = []
+    rec2, out, alert = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([ok], sent), spent_since=8.5)
+    assert out == "claimed" and "17 FLOP" in alert
+    rec3, out3, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([], []), spent_since=None)
+    assert out3 == "wait"                                       # không biết đã chi: giữ lịch cũ
+
+
+def test_spend_missing_retries_in_minutes_and_min_refill_comes_from_limits():
+    lim = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims",
+                                                  "minimumRefillSpendFlop": "0.5"}}}
+    refused = (429, {"reason": "agent_spend_missing", "error": "spend first"}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(limits=lim), _post([refused], []))
+    assert out == "refused:429:agent_spend_missing" and rec["next_ts"] == int(NOW) + fac.SPEND_MISSING_RETRY
+    assert rec["min_refill"] == 0.5
+
+
+def test_ledger_sums_direct_spends_after_a_timestamp(tmp_path, monkeypatch):
+    import token_manager as tm
+    monkeypatch.setenv("TESTNET_ENABLED", "true")
+    p = str(tmp_path / "l.json")
+    tm.record_direct_spend("8.5", "inference-session direct m", "0x" + "a" * 64, escrow="10", path=p, log=lambda *a: None)
+    assert tm.direct_spent_since(0, path=p) == tm.Decimal("8.5")
+    assert tm.direct_spent_since(4102444800, path=p) == 0

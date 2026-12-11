@@ -3824,9 +3824,18 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
         sec = state.get(CLAIM_RECEIPT_KEY)
         if isinstance(sec, dict):
             rec_in.update({k: sec[k] for k in _RECEIPT_FIELDS if sec.get(k)})
+        spent = None
+        if rec_in.get("last_ok_ts"):
+            try:
+                import token_manager as _tm
+                if _tm.ledger_mode() == "testnet":
+                    spent = float(_tm.direct_spent_since(int(rec_in["last_ok_ts"])))
+            except Exception:
+                spent = None                       # không đọc được sổ -> theo lịch hẹn, faucet tự kiểm chi
         rec, outcome, alert = fac.run_step(rec_in, wk, addr, time.time() if now is None else now,
                                            _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
-                                           sleep=time.sleep if now is None else None, http_status=_claim_http_status)
+                                           sleep=time.sleep if now is None else None, http_status=_claim_http_status,
+                                           spent_since=spent)
         if outcome == "wait":
             return outcome
         print(f"[claim] faucet testnet: {outcome}")
