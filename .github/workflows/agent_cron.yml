@@ -437,7 +437,8 @@ jobs:
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '2048' }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
-          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '10.5' }}
+          # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
+          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '1000' }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
           # 08/12: tắt mặc định — một phiên lớn/ngày, rải đều sẽ cắt nhỏ phiên.
