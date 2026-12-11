@@ -437,7 +437,10 @@ def test_proxy_file_written_by_powershell_with_bom(tmp_path, monkeypatch):
     assert sp.allowed_ips(tmp_path / "allowed_ip.txt") == {"198.51.100.5"}
 
 
-def test_socks5_proxy_form_is_accepted():
+def test_socks5_proxy_form_is_accepted(monkeypatch):
+    import sys
+    import types
+    monkeypatch.setitem(sys.modules, "socks", types.ModuleType("socks"))   # CI không cài PySocks
     assert sp.check_proxy_url("socks5h://u:p@198.51.100.5:39527") == ""
     assert sp.check_proxy_url("socks5://198.51.100.5:1080") == ""
 
