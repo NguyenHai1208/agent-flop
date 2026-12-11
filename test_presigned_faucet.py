@@ -100,7 +100,7 @@ def test_sends_latest_due_slot_and_waits_a_day():
 def test_busy_faucet_retries_every_20s_bounded_then_keeps_the_same_nonce():
     sent, naps, st = [], [], {}
     now = DAY0 + 20 * 3600
-    out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy"})] * sp.TRIES, sent),
+    out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy", "queue": "busy"})] * sp.TRIES, sent),
                  txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None)
     assert out == "busy-retry-later" and len(sent) == sp.TRIES and naps == [sp.PAUSE_SEC] * (sp.TRIES - 1)
     assert len({b["nonce"] for b in sent}) == 1 and st["pending"] == sent[0]["nonce"]
@@ -220,7 +220,7 @@ def test_edge_block_wait_counts_from_the_block_not_the_run_start(monkeypatch):
     def post(url, data):
         sent.append(data)
         if len(sent) <= 3:
-            return 503, {"reason": "faucet_busy"}, {}
+            return 503, {"reason": "faucet_busy", "queue": "busy"}, {}
         return 429, None, {"Retry-After": "3600"}
     out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [], post=post)
     assert out == "edge-rate-limited:429" and len(sent) == 4
@@ -440,3 +440,49 @@ def test_proxy_file_written_by_powershell_with_bom(tmp_path, monkeypatch):
 def test_socks5_proxy_form_is_accepted():
     assert sp.check_proxy_url("socks5h://u:p@198.51.100.5:39527") == ""
     assert sp.check_proxy_url("socks5://198.51.100.5:1080") == ""
+
+
+def _post3(responses, sent):
+    it = iter(responses)
+
+    def post(url, body):
+        sent.append(body)
+        return next(it)
+    return post
+
+
+def test_async_claim_with_presigned_signature_polls_the_receipt():
+    sent, seen, st = [], [], {}
+    now = DAY0 + 20 * 3600
+    chain = {"network": "testnet", "genesisHash": GEN, "asyncClaims": True}
+
+    def get(url):
+        return (200, chain) if url.endswith("/chain") else (200, LIMITS)
+
+    def status(url, receipt):
+        seen.append((url, receipt))
+        return 200, {"status": "finalized", "txHash": "0xbeef"}, {}
+
+    out = sp.run(_doc(), st, now, get=get, post=_post3([(202, {"status": "pending", "receipt": "rc"},
+                                                         {"Retry-After": "3"})], sent),
+                 txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None, status=status)
+    assert sent[0]["async"] is True and out.startswith("claimed-async")
+    assert seen[0][0].endswith(fac.STATUS_PATH) and seen[0][1] == "rc" and "receipt" not in st
+    assert st["next_ts"] == int(now) + 3 + fac.DAY + 120                # tính từ lúc nhận kết quả (sau 3 giây chờ)
+
+
+def test_faucet_queue_busy_moves_to_a_higher_presigned_nonce_never_a_lower_one():
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    inner = (503, {"reason": "faucet_busy", "retryAfterSeconds": 100})
+    out = sp.run(_doc(), st, now, get=_get, post=_post([inner], sent), txs_fn=lambda a: [], sleep=lambda s: None,
+                 log=lambda m: None)
+    assert out == "retry-new-nonce:503:faucet_busy" and sent[0]["nonce"] in st["used"] and "pending" not in st
+    sent2 = []
+    out2 = sp.run(_doc(), st, now + 200, get=_get, post=_post([], sent2), txs_fn=lambda a: [], sleep=lambda s: None,
+                  log=lambda m: None)
+    assert sent2 == [] and out2.startswith("no-signature")             # khung cũ hơn không được gửi
+    sent3 = []
+    sp.run(_doc(), st, now + 1300, get=_get, post=_post([(200, {"success": True, "txHash": "0x2"})], sent3),
+           txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None)
+    assert int(sent3[0]["nonce"]) > int(sent[0]["nonce"])

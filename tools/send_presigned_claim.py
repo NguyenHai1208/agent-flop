@@ -100,6 +100,70 @@ def _save(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
+def http_status(url: str, receipt: str):
+    """GET trạng thái claim bất đồng bộ; biên nhận chỉ đi trong header Authorization (không vào URL, không in ra)."""
+    r = requests.get(url, headers={"User-Agent": UA, "Authorization": f"Bearer {receipt}"}, timeout=20)
+    try:
+        data = r.json() if r.content else None
+    except ValueError:
+        data = None
+    return r.status_code, data, dict(r.headers)
+
+
+def _poll(state: dict, base: str, now: float, status) -> tuple:
+    """Hỏi trạng thái biên nhận đang chờ. ("done", kết quả) | ("pending", giây chờ) | ("lost", None)."""
+    try:
+        st, body, hdr = status(f"{base}{fac.STATUS_PATH}", state["receipt"])
+    except Exception as e:
+        state["next_ts"] = now + TRANSIENT_WAIT
+        return "done", f"error-status:{type(e).__name__}"
+    body = body if isinstance(body, dict) else {}
+    s = str(body.get("status") or "").lower()
+    wait = fac._wait_s(hdr, body)
+    nonce = state.get("pending")
+    if st == 200 and s in ("included", "finalized"):
+        if nonce:
+            state.setdefault("used", []).append(nonce)
+        for k in ("pending", "receipt", "receipt_at"):
+            state.pop(k, None)
+        state["last_ok_ts"] = int(now)
+        state["next_ts"] = int(now) + fac.DAY + 120
+        state["last_tx"] = str(body.get("txHash") or "")[:80]
+        return "done", f"claimed-async:{state['last_tx'][:18]}"
+    if st == 502 or s == "transfer_failed":
+        if nonce:
+            state.setdefault("used", []).append(nonce)     # kết quả cuối, chưa trả: lần sau dùng chữ ký nonce cao hơn
+        for k in ("pending", "receipt", "receipt_at"):
+            state.pop(k, None)
+        state["next_ts"] = now + 60
+        return "done", "async-transfer-failed"
+    if st in (200, 202) and s in ("", "pending", "queued", "submitted", "reserved", "processing"):
+        return "pending", (wait if wait is not None else 60)
+    if st in (401, 403, 404, 410):
+        state.pop("receipt", None)
+        return "lost", None
+    state["next_ts"] = now + (max(60, wait) if wait is not None else 300)
+    return "done", f"async-status:{st}:{s or '-'}"
+
+
+def _wait_receipt(state: dict, base: str, now: float, status, sleep, first_wait, slept: int):
+    """Chờ + hỏi trạng thái trong lượt khi faucet hẹn ngắn; không thì hẹn lượt sau. None = faucet quên biên nhận."""
+    w = first_wait
+    for _ in range(fac.ASYNC_POLLS):
+        if w > fac.ASYNC_POLL_MAX_SEC:
+            break
+        sleep(max(1, w))
+        slept += max(1, w)
+        kind, val = _poll(state, base, now + slept, status)
+        if kind == "lost":
+            return None
+        if kind == "done":
+            return val
+        w = val
+    state["next_ts"] = now + slept + max(15, w)
+    return "async-pending"
+
+
 def pick(doc: dict, state: dict, now: float):
     """Chữ ký sẽ gửi: nonce đang dở nếu có; không thì khung đã tới giờ (không quá STALE_SLOT_SEC) mới nhất chưa dùng."""
     claims = [c for c in doc.get("claims") or [] if isinstance(c, dict)]
@@ -109,12 +173,15 @@ def pick(doc: dict, state: dict, now: float):
             if c.get("nonce") == pend:
                 return c
     used = set(state.get("used") or [])
-    due = [c for c in claims if c.get("nonce") not in used and now - STALE_SLOT_SEC <= int(c.get("not_before") or 0) <= now]
+    # Faucet đòi nonce CAO HƠN nonce đã có kết quả cuối: không bao giờ quay lại khung cũ hơn nonce đã dùng.
+    hi = max((int(n) for n in used if str(n).isdigit()), default=-1)
+    due = [c for c in claims if c.get("nonce") not in used and int(c.get("nonce") or 0) > hi
+           and now - STALE_SLOT_SEC <= int(c.get("not_before") or 0) <= now]
     return max(due, key=lambda c: int(c["not_before"])) if due else None
 
 
 def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs_fn=wallet_txs, sleep=time.sleep,
-        log=print) -> str:
+        log=print, status=http_status) -> str:
     """Một lượt; sửa `state` tại chỗ; trả kết quả ngắn."""
     addr, gen = doc.get("address") or "", str(doc.get("genesis") or "").lower()
     if now < int(state.get("next_ts") or 0):
@@ -127,8 +194,20 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             state["next_ts"] = last + fac.DAY + 120
             state["last_ok_ts"] = max(int(state.get("last_ok_ts") or 0), last)
             state.pop("pending", None)
+            state.pop("receipt", None)
             return "already-granted"
     base = fac.base_url()
+    if state.get("receipt") and state.get("pending"):
+        if now - int(state.get("receipt_at") or now) > fac.ASYNC_MAX_AGE:
+            state.pop("receipt", None)
+        else:
+            kind, val = _poll(state, base, now, status)
+            if kind == "pending":
+                val = _wait_receipt(state, base, now, status, sleep, val, 0)
+                if val is not None:
+                    return val
+            elif kind == "done":
+                return val
     try:
         cs, chain = get(f"{base}/chain")
         ls, lim = get(f"{base}/limits")
@@ -148,15 +227,21 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         return f"faucet-closed:{fau.get('status')}"
     c = pick(doc, state, now)
     if c is None:
-        left = sum(1 for x in doc.get("claims") or [] if int(x.get("not_before") or 0) > now)
-        state["next_ts"] = now + CLOSED_WAIT
+        later = [int(x.get("not_before") or 0) for x in doc.get("claims") or [] if int(x.get("not_before") or 0) > now]
+        left = len(later)
+        # Chờ tới khung ký sẵn kế tiếp (thường <= 20 phút), không quá CLOSED_WAIT.
+        state["next_ts"] = min(now + CLOSED_WAIT, min(later)) if later else now + CLOSED_WAIT
         return "no-signature" if left else "no-signature:file-exhausted"
+    use_async = chain.get("asyncClaims") is True
     state["pending"] = c["nonce"]
     queued = False
     slept = 0                                           # giây đã ngủ trong lượt (giờ thật = now + slept)
     for i in range(TRIES):
         try:
-            st, body, hdr = post(f"{base}{path}", {"address": addr, "nonce": c["nonce"], "signature": c["signature"]})
+            req = {"address": addr, "nonce": c["nonce"], "signature": c["signature"]}
+            if use_async:
+                req["async"] = True                     # làn bất đồng bộ (không nằm trong chữ ký: ký sẵn vẫn dùng được)
+            st, body, hdr = post(f"{base}{path}", req)
         except Exception as e:
             st, body, hdr = 0, {"reason": type(e).__name__}, {}
         edge = not isinstance(body, dict)               # không phải JSON của faucet (trang lỗi của Cloudflare)
@@ -164,6 +249,13 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         reason = str(body.get("reason") or "")[:60]
         detail = reason or str(body.get("error") or "")[:60]   # faucet 01/12 trả {"error": "Faucet busy; ..."}
         wait = fac._wait_s(hdr, body)
+        if st == 202 and use_async and body.get("receipt"):
+            state["receipt"] = str(body["receipt"])[:1024]
+            state["receipt_at"] = int(now + slept)
+            out = _wait_receipt(state, base, now, status, sleep, wait if wait is not None else 30, slept)
+            if out is not None:
+                return out
+            continue                                    # faucet quên biên nhận ngay: gửi lại cùng nonce
         if st == 200 and body.get("success") is True:
             state.setdefault("used", []).append(c["nonce"])
             state.pop("pending", None)
@@ -178,7 +270,24 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             state["next_ts"] = now + slept + max(EDGE_LIMIT_WAIT, wait or 0) + EDGE_MARGIN_SEC
             state["last_refusal"] = "429:edge-rate-limit"
             return "edge-rate-limited:429"
-        if st >= 500 or st == 0 or reason in ("retry_later", "indexer_unavailable", "grant_pending", "faucet_busy"):
+        if reason == "transfer_failed" or (reason == "faucet_busy" and body.get("queue") != "busy"):
+            # Kết quả cuối với nonce này (faucet_busy do hàng đợi CỦA faucet: grant bị rút, nonce ghi là hỏng) -> dùng
+            # chữ ký nonce CAO HƠN. Chỉ queue="busy" (đầy ở edge/proxy) mới gửi lại cùng nonce.
+            state.setdefault("used", []).append(c["nonce"])
+            state.pop("pending", None)
+            nxt = pick(doc, state, now + slept)
+            if nxt is not None and int(nxt["nonce"]) > int(c["nonce"]) and i < TRIES - 1 and (wait or 0) <= PAUSE_SEC:
+                log(f"[{i + 1}/{TRIES}] faucet {reason} — nonce cũ hỏng, chờ {PAUSE_SEC}s rồi dùng chữ ký nonce mới")
+                sleep(PAUSE_SEC)
+                slept += PAUSE_SEC
+                c = nxt
+                state["pending"] = c["nonce"]
+                continue
+            state["next_ts"] = now + slept + max(60, wait or 0)
+            state["last_refusal"] = f"{st}:{reason}"
+            return f"retry-new-nonce:{st}:{reason}"
+        if st >= 500 or st == 0 or reason in ("retry_later", "indexer_unavailable", "grant_pending", "faucet_busy",
+                                              "daily_cap"):
             log(f"[{i + 1}/{TRIES}] faucet bận ({st} {detail}) — chờ {PAUSE_SEC}s, giữ nguyên nonce")
             if i < TRIES - 1:
                 sleep(PAUSE_SEC)
