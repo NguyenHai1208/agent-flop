@@ -1,0 +1,31 @@
+name: faucet-peek
+# Chạy tay, CHỈ ĐỌC: in /chain, /limits của faucet testnet và phần faucet trong llms.txt chính thức (không ký, không xin).
+on:
+  workflow_dispatch:
+    inputs:
+      extra:
+        description: 'Đường dẫn GET thêm trên faucet (ngăn dấu cách), vd /agent/claims'
+        default: ''
+permissions:
+  contents: read
+jobs:
+  peek:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Faucet + docs
+        env:
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          for p in /chain /limits $EXTRA; do
+            echo "===== GET https://faucet.flop.network$p"
+            curl -sS -m 20 -D - "https://faucet.flop.network$p" | head -c 6000; echo
+          done
+          for u in https://flop.network/llms.txt https://flop.network/llms-full.txt; do
+            echo "===== $u (faucet/claim sections)"
+            curl -sSL -m 20 "$u" -o doc.txt || continue
+            wc -c doc.txt
+            grep -n -i -E "faucet|claim|async" doc.txt | head -80
+            echo "----- context"
+            awk 'tolower($0) ~ /faucet/ {s=NR} s && NR<=s+60' doc.txt | head -250
+          done
