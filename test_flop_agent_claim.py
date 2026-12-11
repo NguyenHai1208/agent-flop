@@ -244,7 +244,7 @@ def test_429_on_a_fresh_nonce_is_still_a_refusal():
 
 
 # --- xin theo đợt khi faucet bận -------------------------------------------------------------------------------------
-BUSY = (503, {"success": False, "reason": "faucet_busy"}, {"Retry-After": "1"})
+BUSY = (503, {"success": False, "reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "1"})   # đầy ở edge: giữ nonce
 
 
 def test_burst_retries_the_same_nonce_then_waits_from_the_start_of_the_burst():
@@ -322,3 +322,118 @@ def test_same_wallet_keeps_its_schedule():
     rec = {"wallet": ADDR, "next_ts": int(NOW) + 600}
     rec2, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([], []))
     assert out == "wait" and rec2["next_ts"] == int(NOW) + 600
+
+
+# --- Xin bất đồng bộ (asyncClaims) và các luật faucet_busy / daily_cap / transfer_failed (llms.txt 10/12) ---
+ACHAIN = {**CHAIN, "asyncClaims": True}
+
+
+def _status(responses, seen):
+    it = iter(responses)
+
+    def s(url, receipt):
+        seen.append((url, receipt))
+        st, data, hdr = next(it)
+        return st, data, hdr or {}
+    return s
+
+
+def test_async_claim_sends_async_flag_and_polls_with_the_receipt_header():
+    sent, seen, naps = [], [], []
+    pending = (202, {"status": "pending", "receipt": "rcpt-secret"}, {"Retry-After": "5"})
+    rec, out, alert = fac.run_step({}, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([pending], sent), sleep=naps.append,
+                                   log=lambda *_: None,
+                                   http_status=_status([(202, {"status": "pending"}, {"Retry-After": "7"}),
+                                                        (200, {"status": "included", "txHash": "0xfeed",
+                                                               "amount": 10}, None)], seen))
+    assert sent[0][1]["async"] is True
+    assert out == "claimed-async" and naps == [5, 7] and alert and "10" in alert
+    assert all(u.endswith(fac.STATUS_PATH) and r == "rcpt-secret" and "rcpt" not in u for u, r in seen)
+    assert rec["nonce"] is None and "receipt" not in rec and rec["next_ts"] == int(NOW) + fac.DAY + 120
+
+
+def test_async_long_wait_is_polled_next_run_without_reposting():
+    sent, seen = [], []
+    pending = (202, {"status": "pending", "receipt": "r1"}, {"Retry-After": "600"})
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([pending], sent), sleep=lambda s: None,
+                               log=lambda *_: None, http_status=_status([], seen))
+    assert out == "async-pending" and rec["receipt"] == "r1" and rec["next_ts"] == int(NOW) + 600 and seen == []
+    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 601, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
+                                 log=lambda *_: None,
+                                 http_status=_status([(200, {"status": "finalized", "txHash": "0x1"}, None)], seen))
+    assert out2 == "claimed-async" and len(sent) == 1 and len(seen) == 1
+
+
+def test_async_transfer_failed_signs_a_higher_nonce_next_time():
+    sent, seen = [], []
+    rec = {"wallet": ADDR, "nonce": "1795600000000", "last_nonce": "1795600000000", "receipt": "r",
+           "receipt_at": int(NOW)}
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), log=lambda *_: None,
+                               http_status=_status([(502, {"status": "transfer_failed"}, None)], seen))
+    assert out == "async-transfer-failed" and rec["nonce"] is None and "receipt" not in rec and sent == []
+
+
+def test_async_unknown_receipt_reposts_the_same_nonce():
+    sent, seen = [], []
+    rec = {"wallet": ADDR, "nonce": "1795600000000", "last_nonce": "1795600000000", "receipt": "gone",
+           "receipt_at": int(NOW)}
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([ok], sent), log=lambda *_: None,
+                               http_status=_status([(404, {"error": "unknown receipt"}, None)], seen))
+    assert out == "claimed" and sent[0][1]["nonce"] == "1795600000000"
+
+
+def test_no_async_flag_when_chain_does_not_advertise_it():
+    sent = []
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    fac.run_step({}, KEY, ADDR, NOW, _get(), _post([ok], sent), log=lambda *_: None,
+                 http_status=_status([], []))
+    assert "async" not in sent[0][1]
+
+
+def test_faucet_queue_busy_signs_a_higher_nonce_but_edge_busy_keeps_it():
+    sent = []
+    inner = (503, {"success": False, "reason": "faucet_busy", "retryAfterSeconds": 600}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([inner], sent), sleep=lambda s: None,
+                               log=lambda *_: None)
+    assert out.startswith("retry:503:faucet_busy") and rec["nonce"] is None
+    rec2, _, _ = fac.run_step(rec, KEY, ADDR, NOW + 1300, _get(), _post([inner], sent), sleep=lambda s: None,
+                              log=lambda *_: None)
+    assert int(sent[1][1]["nonce"]) > int(sent[0][1]["nonce"])
+    edge = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 600}, None)
+    rec3, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([edge], []), sleep=lambda s: None, log=lambda *_: None)
+    assert rec3["nonce"]
+
+
+def test_daily_cap_keeps_the_nonce_and_agent_daily_cap_waits_for_next_eligible():
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([(429, {"reason": "daily_cap",
+                                                                         "retryAfterSeconds": 900}, None)], []),
+                               log=lambda *_: None)
+    assert rec["nonce"] and rec["next_ts"] == int(NOW) + 900
+    nxt = int(NOW) + 5000
+    rec2, out2, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([(429, {"reason": "agent_daily_cap",
+                                                                           "details": {"nextEligibleAt": nxt * 1000}},
+                                                                     None)], []), log=lambda *_: None)
+    assert out2 == "refused:429:agent_daily_cap" and rec2["next_ts"] == nxt
+
+
+def test_receipt_stays_out_of_the_public_kv_record(monkeypatch, tmp_path):
+    import agent_cron as ac
+    import flop_gateway
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "on")
+    monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(flop_gateway, "wallet_key", lambda pk: KEY)
+    monkeypatch.setattr(flop_gateway, "wallet_address", lambda wk: ADDR)
+    monkeypatch.setattr(ac, "_telegram_send", lambda *a, **k: None)
+    got = {}
+
+    def fake_step(rec, *a, **kw):
+        got["in"] = dict(rec)
+        return {**rec, "wallet": ADDR, "receipt": "rcpt-2", "receipt_at": 5, "at": 1}, "async-pending", None
+
+    monkeypatch.setattr(fac, "run_step", fake_step)
+    st = {fac.KEY: {"wallet": ADDR}, ac.CLAIM_RECEIPT_KEY: {"receipt": "rcpt-1", "receipt_at": 4}}
+    assert ac.testnet_claim_step(st, KEY, now=NOW) == "async-pending"
+    assert got["in"]["receipt"] == "rcpt-1"                         # biên nhận cục bộ được nạp lại cho run_step
+    assert "receipt" not in st[fac.KEY] and st[ac.CLAIM_RECEIPT_KEY]["receipt"] == "rcpt-2"
+    assert ac.CLAIM_RECEIPT_KEY not in ac.DURABLE_STATE_KEYS        # không mirror lên KV công khai

@@ -58,7 +58,7 @@ def test_busy_faucet_is_retried_with_the_same_nonce_then_claims(capsys):
     sent, naps = [], []
     ok = (200, {"success": True, "amount": 10, "txHash": "0xabc", "status": "included"})
     code = cf.main(["--expect", _addr()], prompt=lambda p: "0x" + SEED.upper() + " ", get=_get,
-                   post=_post_seq([(503, {"reason": "faucet_busy"}), (503, {"reason": "faucet_busy"}), ok], sent),
+                   post=_post_seq([(503, {"reason": "faucet_busy", "queue": "busy"}), (503, {"reason": "faucet_busy", "queue": "busy"}), ok], sent),
                    sleep=naps.append)
     assert code == 0 and len(sent) == 3 and len({b["nonce"] for b in sent}) == 1
     assert naps == [cf.PAUSE_SEC, cf.PAUSE_SEC] and "0xabc" in capsys.readouterr().out

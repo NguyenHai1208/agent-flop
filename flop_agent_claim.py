@@ -54,6 +54,13 @@ DEFAULT_BUSY_WAIT_SEC = 1200
 # Cloudflare trước faucet chặn theo IP (429, trang HTML không phải JSON): yêu cầu CHƯA tới faucet -> giữ nonce, nghỉ.
 EDGE_LIMIT_WAIT = 900
 EDGE_MARGIN_SEC = 60
+# XIN BẤT ĐỒNG BỘ (llms.txt "Get Testnet FLOP", 10/12): /chain báo asyncClaims=true -> POST thêm "async": true, faucet
+# trả 202 {status: pending, receipt, Retry-After}; chờ Retry-After rồi GET STATUS_PATH với "Authorization: Bearer
+# <receipt>" tới 200 (included / finalized) hoặc 502 (transfer_failed). Biên nhận KHÔNG vào URL, log hay KV công khai.
+STATUS_PATH = "/v1/testnet/agent-claims/status"
+ASYNC_POLLS = 4                    # số lần hỏi trạng thái ngay trong lượt (khi faucet hẹn ngắn)
+ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
+ASYNC_MAX_AGE = 6 * 3600           # biên nhận treo quá lâu -> bỏ, gửi lại cùng nonce (faucet trả cùng giao dịch)
 _TRANSFERS = {"transfer", "transferkeepalive", "transferallowdeath"}
 _BATCHES = {"batch", "batchall", "forcebatch"}
 _PLANCK = 10 ** 18
@@ -180,13 +187,34 @@ def incoming_grants(txs, address: str) -> list:
     return out
 
 
+def _eligible_wait(body, now_i: int):
+    """Giây tới `details.nextEligibleAt` (agent_daily_cap): ISO-8601 hoặc epoch giây/mili giây; không có -> None."""
+    d = (body or {}).get("details") if isinstance(body, dict) else None
+    v = d.get("nextEligibleAt") if isinstance(d, dict) else None
+    if v in (None, ""):
+        return None
+    t = _num(v)
+    if t is None:
+        try:
+            from datetime import datetime
+            t = datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return None
+    elif t > 1e11:
+        t /= 1000
+    return int(max(0, min(t - now_i, WAIT_MAX)))
+
+
 def _trim(rec: dict) -> dict:
     rec["claims"] = list(rec.get("claims") or [])[-10:]
     return rec
 
 
-def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print):
+def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print,
+             http_status=None):
     """Một lượt. `http_get(url) -> (status, json|None)`, `http_post(url, body) -> (status, json|None, headers)`.
+    `http_status(url, receipt) -> (status, json|None, headers)`: GET trạng thái claim bất đồng bộ với biên nhận ở header
+    Authorization (None = không xin bất đồng bộ).
     `grants_fn(address)` -> giao dịch explorer gần đây của ví (None = không kiểm on-chain).
     `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
@@ -228,6 +256,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             if hit:
                 g = hit[0]
                 rec["nonce"] = None
+                rec.pop("receipt", None)
                 rec["last_ok_ts"] = g["ts"]
                 rec.setdefault("claims", []).append({"ts": g["ts"], "amount": g["amount"], "tx": g["tx"],
                                                      "tier": "onchain"})
@@ -236,6 +265,67 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                    f"{address[:8]}…{address[-4:]} (tx {g['tx'][:18]}…) — ghi nhận, xin lại sau 24 giờ."))
         if born is not None and now_i - born > NONCE_MAX_AGE:
             rec["nonce"] = None                        # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
+            rec.pop("receipt", None)
+
+    def ok(amt, tx, tier, how):
+        rec["nonce"] = None
+        rec.pop("receipt", None)
+        rec.pop("receipt_at", None)
+        rec["last_ok_ts"] = now_i
+        good = amt is not None and amt <= MAX_AMOUNT
+        rec.setdefault("claims", []).append({"ts": now_i, "amount": amt if good else None, "tx": tx, "tier": tier})
+        return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
+                                f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=DAY + 120)
+
+    def poll():
+        """Hỏi trạng thái claim bất đồng bộ. Trả kết quả cuối của lượt (tuple của done), ("pending", giây chờ) hoặc
+        ("lost", None) khi faucet không còn biết biên nhận (gửi lại cùng nonce)."""
+        try:
+            st, body, hdr = http_status(f"{base}{STATUS_PATH}", rec["receipt"])
+        except Exception as e:
+            return done(f"error-status:{type(e).__name__}", retry=NETWORK_RETRY)
+        body = body if isinstance(body, dict) else {}
+        state_ = str(body.get("status") or "").lower()
+        wait = _wait_s(hdr, body)
+        if st == 200 and state_ in ("included", "finalized"):
+            return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
+        if st == 502 or state_ == "transfer_failed":
+            rec["nonce"] = None                                    # kết quả cuối, chưa trả: nonce mới cao hơn
+            rec.pop("receipt", None)
+            return done("async-transfer-failed", retry=60)
+        if st in (200, 202) and state_ in ("", "pending", "queued", "submitted", "reserved", "processing"):
+            return ("pending", wait if wait is not None else 60)
+        if st in (401, 403, 404, 410):
+            rec.pop("receipt", None)
+            return ("lost", None)
+        return done(f"async-status:{st}:{state_ or '-'}", retry=max(60, wait) if wait is not None else 300)
+
+    def wait_receipt(first_wait):
+        """Chờ + hỏi trạng thái trong lượt khi faucet hẹn ngắn; không thì hẹn lượt sau."""
+        w = first_wait
+        for _ in range(ASYNC_POLLS if sleep is not None else 0):
+            if w > ASYNC_POLL_MAX_SEC:
+                break
+            sleep(max(1, w))
+            r = poll()
+            if r[0] == "lost":
+                return None
+            if r[0] != "pending":
+                return r
+            w = r[1]
+        return done("async-pending", retry=max(15, w))
+
+    if rec.get("receipt") and http_status is not None:
+        if now_i - int(rec.get("receipt_at") or now_i) > ASYNC_MAX_AGE:
+            rec.pop("receipt", None)
+        else:
+            r = poll()
+            if r[0] == "pending":
+                r = wait_receipt(r[1])
+                if r is not None:
+                    return r
+            elif r[0] != "lost":
+                return r
 
     try:
         cs, chain = http_get(f"{base}/chain")
@@ -254,6 +344,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     if ls != 200 or fau.get("status") != "open" or not isinstance(path, str) or not path.startswith("/"):
         return done(f"faucet-closed:{fau.get('status')}", retry=CLOSED_RETRY)
 
+    use_async = chain.get("asyncClaims") is True and http_status is not None
     wrapped = rec.get("variant") == "wrapped"
     tries, pause, busy_wait = burst_config() if sleep is not None else (1, 0, 0)
     busy_n = slept = 0
@@ -264,13 +355,26 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         rec["last_nonce"] = nonce
         sig = sign(wallet_priv, message(gen, address, nonce), wrapped)
         try:
-            st, body, hdr = http_post(f"{base}{path}", {"address": address, "nonce": nonce, "signature": sig})
+            req = {"address": address, "nonce": nonce, "signature": sig}
+            if use_async:
+                req["async"] = True
+            st, body, hdr = http_post(f"{base}{path}", req)
         except Exception as e:
             return done(f"error-post:{type(e).__name__}", retry=NETWORK_RETRY)     # giữ nonce: gửi lại an toàn
         edge = st == 429 and not isinstance(body, dict)          # trang chặn của Cloudflare, không phải JSON faucet
         body = body if isinstance(body, dict) else {}
         reason = str(body.get("reason") or "")[:60]
         wait = _wait_s(hdr, body)
+        if st == 202 and use_async and body.get("receipt"):
+            # Faucet đã giữ chỗ trong sổ: chờ Retry-After rồi hỏi trạng thái (biên nhận chỉ nằm trong state cục bộ).
+            rec["receipt"] = str(body["receipt"])[:1024]
+            rec["receipt_at"] = now_i
+            rec["variant"] = "wrapped" if wrapped else "raw"
+            r = wait_receipt(wait if wait is not None else 30)
+            if r is not None:
+                return r
+            sig_tries += 1                                       # faucet quên biên nhận ngay: gửi lại cùng nonce MỘT lần
+            continue
         if st == 200 and body.get("success") is True:
             amt = _num(body.get("amount"))
             tx = str(body.get("txHash") or "")[:80]
@@ -295,14 +399,24 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                "Agent tạm dừng xin 7 ngày; cần FLOP xác nhận faucet có nhận ví ed25519 không."))
         if reason == "grant_pending":
             rec["queued"] = nonce                                # faucet đã nhận nonce này, đang xếp hàng cấp
+        if reason == "transfer_failed":
+            rec["nonce"] = None                                  # kết quả cuối, chưa trả: ký nonce cao hơn
+            return done("refused:transfer_failed", retry=max(60, wait or 0))
+        if reason == "faucet_busy" and body.get("queue") != "busy":
+            # Hàng đợi CỦA faucet đầy: grant chưa ký bị rút và nonce bị ghi là hỏng -> lần sau ký nonce CAO HƠN. Chỉ
+            # queue="busy" (đầy ở edge/proxy, chưa tới faucet) mới gửi lại cùng nonce. Trước đây luôn giữ nonce ->
+            # gửi lại nonce đã hỏng tới khi nó quá NONCE_MAX_AGE (6 giờ).
+            rec["nonce"] = None
         if edge:
             # Cloudflare chặn tần suất theo IP: yêu cầu chưa tới faucet -> GIỮ nonce, dừng đợt, nghỉ tính từ lúc bị chặn.
             return done("edge-rate-limited:429", retry=slept + max(EDGE_LIMIT_WAIT, wait or 0) + EDGE_MARGIN_SEC)
-        if st >= 500 or st == 0 or reason in ("indexer_unavailable", "retry_later", "grant_pending", "faucet_busy"):
+        if st >= 500 or st == 0 or reason in ("indexer_unavailable", "retry_later", "grant_pending", "faucet_busy",
+                                              "daily_cap"):
             # Chưa có kết quả cuối -> GIỮ nonce (faucet hứa gửi lại cùng nonce không trả hai lần).
             busy_n += 1
             if busy_n < tries and (wait is None or wait <= pause):
-                log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {pause}s, giữ nguyên nonce")
+                keep = "giữ nguyên nonce" if rec.get("nonce") else "nonce mới"
+                log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {pause}s, {keep}")
                 sleep(pause)
                 slept += pause
                 continue
@@ -323,6 +437,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             return done("claimed-queued", retry=DAY + 120,
                         alert=f"✅ Faucet testnet: yêu cầu của ví {address[:8]}…{address[-4:]} đã vào hàng cấp "
                               "(grant_pending) — coi là đã nhận, xin lại sau 24 giờ.")
+        if wait is None and reason == "agent_daily_cap":
+            wait = _eligible_wait(body, now_i)
         first = rec.get("refused_reason") != reason
         rec["refused_reason"] = reason
         msg = str(body.get("error") or "")[:160]

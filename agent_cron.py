@@ -3780,6 +3780,22 @@ def _claim_http_post(url, body):
     return r.status_code, data, dict(r.headers)
 
 
+def _claim_http_status(url, receipt):
+    # Biên nhận claim bất đồng bộ chỉ đi trong header Authorization — không vào URL hay log.
+    r = requests.get(url, headers={"User-Agent": UA, "Authorization": f"Bearer {receipt}"}, timeout=15)
+    try:
+        data = r.json() if r.content else None
+    except ValueError:
+        data = None
+    return r.status_code, data, dict(r.headers)
+
+
+# Biên nhận claim bất đồng bộ: state CỤC BỘ riêng (Actions cache), KHÔNG nằm trong `testnet_claim` vì khoá đó được
+# mirror lên KV công khai. Mất cache -> mất biên nhận: lượt sau gửi lại cùng nonce, faucet trả cùng giao dịch.
+CLAIM_RECEIPT_KEY = "testnet_claim_receipt"
+_RECEIPT_FIELDS = ("receipt", "receipt_at")
+
+
 def _claim_wallet_txs(addr):
     # Giao dịch gần đây của ví (explorer testnet): tìm khoản faucet đã chuyển dù POST trả lỗi.
     r = _explorer_get(f"{_explorer_base('testnet')}/api/accounts/{addr}/transactions", params={"limit": "50"},
@@ -3804,16 +3820,22 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
             print("[claim] bỏ qua — chưa có ví (FLOP_WALLET_USE_DID=on hoặc FLOP_WALLET_SEED_HEX)")
             return "no-wallet"
         addr = flop_gateway.wallet_address(wk)
-        rec, outcome, alert = fac.run_step(state.get(fac.KEY), wk, addr, time.time() if now is None else now,
+        rec_in = dict(state.get(fac.KEY) or {})
+        sec = state.get(CLAIM_RECEIPT_KEY)
+        if isinstance(sec, dict):
+            rec_in.update({k: sec[k] for k in _RECEIPT_FIELDS if sec.get(k)})
+        rec, outcome, alert = fac.run_step(rec_in, wk, addr, time.time() if now is None else now,
                                            _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
-                                           sleep=time.sleep if now is None else None)
+                                           sleep=time.sleep if now is None else None, http_status=_claim_http_status)
         if outcome == "wait":
             return outcome
         print(f"[claim] faucet testnet: {outcome}")
         if alert:
             _telegram_send(alert)
+        sec = {k: rec.pop(k) for k in _RECEIPT_FIELDS if k in rec}
         state[fac.KEY] = rec
-        save_state({fac.KEY: rec})
+        state[CLAIM_RECEIPT_KEY] = sec
+        save_state({fac.KEY: rec, CLAIM_RECEIPT_KEY: sec})
         return outcome
     except Exception as e:
         print(f"[claim] bỏ qua ({type(e).__name__}: {str(e)[:100]})")
