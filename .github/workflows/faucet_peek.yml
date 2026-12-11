@@ -26,6 +26,8 @@ jobs:
             curl -sSL -m 20 "$u" -o doc.txt || continue
             wc -c doc.txt
             grep -n -i -E "faucet|claim|async" doc.txt | head -80
+            echo "----- Authorization (spaced)"
+            grep -o "Authorization.\{0,80\}" doc.txt | sed 's/./& /g' | head -5
             echo "----- context"
             awk 'tolower($0) ~ /faucet/ {s=NR} s && NR<=s+60' doc.txt | head -250
           done
