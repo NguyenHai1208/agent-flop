@@ -4196,3 +4196,13 @@ def test_expected_session_fees_are_held_back_so_wallet_stays_above_reserve(monke
     assert sorted(x[x.index("--max-flop") + 1] for x in runs) == ["16.575", "16.575"]
     assert any("phí dự kiến 2" in x for x in logs)
     assert fd.config()[0]["fee_session"] == Decimal("1")
+
+
+
+def test_preferred_miners_are_tried_before_miners_that_just_paid(monkeypatch, three_miners):
+    """FLOP_DIRECT_PREFER_MINERS đứng trước cả miner vừa PAID với ví (nhóm 1)."""
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", M3[:8])
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): {"last_used": NOW - 100, "own_ok": 3, "last_ok": NOW - 100}}}}
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
+    assert cli.miners()[0] == M3

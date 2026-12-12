@@ -426,6 +426,7 @@ jobs:
           # Chia số dư: mỗi lượt N phiên, mỗi phiên 1/N số dư khả dụng (2 = nửa ví, 2 miner khác nhau); trần mỗi phiên là
           # FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng 200), thay cho FLOP_DIRECT_MAX_FLOP. 1 = dồn hết vào một phiên.
           # Thử N miner đầu FLOP_DIRECT_MINERS (top theo miner_rank) trước mọi miner khác; 0 = tắt.
+          FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS || '5DoFiXLc 5ECZcVAi 5GE9fHKN 5Ge5Tsqb 5GFDCKnc 5EnKaXL9 5FTjJdgh' }}
           FLOP_DIRECT_PRIORITY_TOP: ${{ vars.FLOP_DIRECT_PRIORITY_TOP || '12' }}
           FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '2' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '2' }}
