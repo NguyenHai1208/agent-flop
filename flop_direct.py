@@ -2759,13 +2759,22 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # Một "vòng" chia gồm n phiên, có thể trải qua nhiều lượt (phiên treo ăn hết thời gian của lượt):
                     # phiên còn lại của vòng dùng đúng phần chia của vòng, không chia đôi tiếp phần còn lại.
                     rnd = g.get("split_round") if isinstance(g.get("split_round"), dict) else {}
+                    b0 = avail()
+                    try:
+                        r_base = Decimal(str(rnd.get("base"))) if rnd else Decimal(0)
+                    except ArithmeticError:
+                        r_base = Decimal(0)
+                    # Vòng cũ chỉ dùng tiếp khi có phần chia thật (> 0) và chưa có tiền MỚI về (số dư khả dụng không
+                    # vượt gốc của vòng). 12/12 07:56Z: vòng gốc 0 (tạo lúc ví trống) được dùng tiếp sau khi faucet cấp
+                    # ~55 FLOP -> không chia, dồn cả 54.878 vào một kênh.
                     if rnd and int(rnd.get("left") or 0) > 0 and now - int(rnd.get("ts") or 0) <= SPLIT_ROUND_SEC \
-                            and int(rnd.get("n") or 0) == n_split:
-                        split_base.append(Decimal(str(rnd["base"])))
+                            and int(rnd.get("n") or 0) == n_split and r_base > 0 \
+                            and (b0 is None or b0 <= r_base + ESCROW_ALL_STEP):
+                        split_base.append(r_base)
                     else:
-                        b0 = avail()
                         split_base.append(b0)
-                        if b0 is not None:
+                        g.pop("split_round", None)
+                        if b0 is not None and b0 > 0:
                             g["split_round"] = {"base": _flop_str(max(Decimal(0), b0)), "n": n_split, "left": n_split,
                                                 "ts": now}
                 share = split_share(split_base[0], n_split, Decimal(esc) if esc is not None else None)

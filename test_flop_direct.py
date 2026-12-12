@@ -4018,3 +4018,27 @@ def test_paid_rate_counts_only_big_escrow_channels_when_asked():
     small = [{"openedAt": (NOW - 600) * 1000, "escrow": str(10 ** 17), "paymentStatus": "REFUNDED"} for _ in range(6)]
     assert fd.miner_paid_rate(big + small, NOW, min_escrow=Decimal("5")) == (4, 4)
     assert fd.miner_paid_rate(big + small, NOW) == (4, 10)
+
+
+def test_escrow_split_ignores_a_zero_round_left_from_an_empty_wallet(monkeypatch, three_miners):
+    # 12/12 07:56Z: vòng gốc 0 (ví trống lúc tạo) được dùng tiếp sau khi faucet cấp -> dồn cả 54.878 vào một kênh.
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+    st = {fd.KEY: {"split_round": {"base": "0", "n": 2, "left": 2, "ts": NOW - 600}}}
+    cli = MultiCLI()
+    step(st, cli, balance_fn=lambda a: Decimal("55.5"), offers_fn=_offers_for(MINER, M2, M3))
+    cmd = cli.sessions()[0]["cmd"]
+    assert cmd[cmd.index("--max-flop") + 1] == "27.675"
+    assert st[fd.KEY]["split_round"]["base"] == "55.35" and st[fd.KEY]["split_round"]["left"] == 1
+
+
+def test_escrow_split_new_money_starts_a_new_round(monkeypatch, three_miners):
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+    st = {fd.KEY: {"split_round": {"base": "10", "n": 2, "left": 1, "ts": NOW - 600}}}
+    cli = MultiCLI()
+    step(st, cli, balance_fn=lambda a: Decimal("100.5"), offers_fn=_offers_for(MINER, M2, M3))
+    cmd = cli.sessions()[0]["cmd"]
+    assert cmd[cmd.index("--max-flop") + 1] == "50.175"
