@@ -1488,9 +1488,9 @@ def test_open_channels_are_never_dropped_by_age():
 def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
-    assert ac.direct_deadline() == 2650.0
+    assert ac.direct_deadline() == 3400.0
     monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 2720.0
+    assert ac.direct_deadline() == 3700.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 

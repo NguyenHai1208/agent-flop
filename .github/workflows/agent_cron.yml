@@ -41,8 +41,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Run thường ~1–2 phút (dài nhất đo được ~7,4 phút, faucet có thể chờ trong run ~10 phút).
     # Mặc định GitHub là 6 GIỜ: một run treo sẽ giữ hàng đợi `concurrency` và mọi run sau
-    # phải chờ (~72 run lỡ). 30 phút: phiên theo offer miner (kênh 1200 s) phải sống tới hạn kênh khi miner lỗi.
-    timeout-minutes: 30
+    # phải chờ (~72 run lỡ). 55 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
+    # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 2 700 s (FLOP_DIRECT_RUN_BUDGET_SEC).
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
 
