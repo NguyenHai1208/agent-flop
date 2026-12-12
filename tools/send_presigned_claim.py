@@ -530,6 +530,19 @@ def proxy_ip(timeout: float = PROXY_TIMEOUT):
         return None, "ipify trả nội dung lạ qua proxy"
 
 
+def _keep_awake(on: bool) -> bool:
+    """Windows: giữ máy không ngủ lại trong lúc gửi một đợt (~5 phút) sau khi Task Scheduler đánh thức (WakeToRun);
+    Windows thường cho máy ngủ lại ~2 phút sau khi thức vì hẹn giờ. Nơi khác: không làm gì."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        flags = 0x80000000 | (0x00000001 if on else 0)          # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Gửi một yêu cầu faucet đã ký sẵn khi tới giờ.")
     ap.add_argument("--file", default=str(DEFAULT_FILE))
@@ -569,6 +582,7 @@ def main(argv=None):
     state = state if isinstance(state, dict) else {}
     if state.get("address") != doc.get("address"):
         state = {"address": doc.get("address")}      # file chữ ký của ví KHÁC (đã tạo ví mới): hẹn giờ cũ không còn đúng
+    _migrate_refill(state)                            # trước kiểm IP: lịch 24 giờ cũ không được làm bỏ qua bước ghim IP
     allow = allowed_ips(ipf)
     if allow and time.time() >= int(state.get("next_ts") or 0):
         cur = public_ips()
@@ -578,7 +592,12 @@ def main(argv=None):
             state["last_outcome"], state["at"] = "wrong-ip", int(time.time())
             _save(sf, state)
             return 0
-    out = run(doc, state, time.time())
+    awake = _keep_awake(True) if time.time() >= int(state.get("next_ts") or 0) else False
+    try:
+        out = run(doc, state, time.time())
+    finally:
+        if awake:
+            _keep_awake(False)
     state["used"] = list(state.get("used") or [])[-400:]
     state["last_outcome"], state["at"] = out, int(time.time())
     _save(sf, state)
