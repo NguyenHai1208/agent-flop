@@ -516,6 +516,14 @@ ESCROW_ALL_STEP = Decimal("0.001")
 SPLIT_ROUND_SEC = 3600             # vòng chia số dư còn hiệu lực chừng này (phiên treo tới hạn kênh ~25 phút)
 
 
+def priority_top() -> int:
+    """FLOP_DIRECT_PRIORITY_TOP: số miner đầu danh sách được thử trước mọi miner khác (mặc định 10; 0 = tắt)."""
+    try:
+        return max(0, int(_env("FLOP_DIRECT_PRIORITY_TOP") or 10))
+    except ValueError:
+        return 10
+
+
 def escrow_split() -> int:
     """FLOP_DIRECT_ESCROW_SPLIT: số phiên chia đều số dư khả dụng của MỘT lượt (mặc định 2 = mỗi phiên nửa ví, 2 phiên
     với 2 miner; 1 = dồn hết vào một phiên). Kẹp [1, 4]."""
@@ -2479,7 +2487,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     return (0, 0, -_tier(st_m), int(st_m.get("last_used") or 0))
                 return (own, 1, -int(st_m.get("own_ok") or 0), 0)
             return (_rank.get(h[0], 1), 1, -(h[2] or 0), -h[1])
-        rr.sort(key=_order)
+        # Ưu tiên N miner ĐẦU danh sách cấu hình (FLOP_DIRECT_PRIORITY_TOP, mặc định 10 = top 10 theo miner_rank): thử
+        # hết nhóm này (trong nhóm vẫn xếp theo sức khoẻ) rồi mới tới phần còn lại. 0 = tắt.
+        n_top = priority_top()
+        pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
+        rr.sort(key=lambda m: (0 if n_top and pos.get(_mkey(m["miner"]), n_top) < n_top else 1, _order(m)))
+    elif priority_top():
+        n_top = priority_top()
+        pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
+        rr.sort(key=lambda m: 0 if pos.get(_mkey(m["miner"]), n_top) < n_top else 1)      # giữ vòng xoay trong mỗi nhóm
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
     def save():

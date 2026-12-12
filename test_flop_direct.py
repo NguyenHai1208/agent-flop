@@ -3983,3 +3983,13 @@ def test_escrow_split_second_session_in_a_later_run_uses_the_round_share(monkeyp
     step(st, cli3, now=NOW + 600, balance_fn=lambda a: Decimal("10.5"), offers_fn=_offers_for(MINER, M2, M3))
     third = cli3.sessions()[0]["cmd"]
     assert third[third.index("--max-flop") + 1] == "5.175"
+
+
+def test_priority_top_tries_the_first_configured_miners_before_the_rest(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.setenv("FLOP_DIRECT_PRIORITY_TOP", "1")
+    for k in range(3):
+        cli = MultiCLI()
+        st = {fd.KEY: {"miner_idx": k}}
+        step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
+        assert cli.miners() == [MINER]
