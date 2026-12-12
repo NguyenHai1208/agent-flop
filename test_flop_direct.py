@@ -43,6 +43,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_DIRECT_ENDPOINT": "https://miner.example", "FLOP_DIRECT_MODEL": "qwen/qwen2.5-0.5b-instruct",
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
+                 "FLOP_DIRECT_FEE_PER_SESSION": "0",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -4175,3 +4176,21 @@ def test_parallel_wait_recovers_expired_channel_mid_run(monkeypatch, three_miner
     p = [x for x in st[fd.KEY]["pending"] if x["channel"] == old][0]
     assert p["rec_tx"] == "0xt9"
     assert any("giữa lượt: thử lấy lại escrow 1 kênh" in x for x in logs)
+
+
+
+def test_expected_session_fees_are_held_back_so_wallet_stays_above_reserve(monkeypatch, three_miners):
+    """Chừa 5 + phí dự kiến 1/phiên × 2 phiên: ví 40.15 -> mỗi phiên (40.15 - 5 - 2) / 2, sau phí ví vẫn còn >= 5."""
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "2")
+    cli, logs = MultiCLI(), []
+    r = step({}, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2), log=logs.append)
+    runs = [c["cmd"] for c in cli.sessions()]
+    assert r["opened"] == 2
+    assert sorted(x[x.index("--max-flop") + 1] for x in runs) == ["16.575", "16.575"]
+    assert any("phí dự kiến 2" in x for x in logs)
+    assert fd.config()[0]["fee_session"] == Decimal("1")

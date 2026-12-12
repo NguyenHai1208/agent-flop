@@ -318,6 +318,9 @@ LOST_SWEEP_SEC = 1800              # quét kênh MẤT DẤU (đứng tên ví, 
 DONE_KEEP = 50                     # id (rút gọn) các kênh đã xử lý xong — để tìm kênh mồ côi không thêm lại
 DEFAULT_MAX_PER_RUN = 4            # phiên tối đa mỗi lượt (còn bị ngân sách thời gian của lượt chặn)
 DEFAULT_MAX_PENDING = 20           # kênh CLI báo đã settle nhưng explorer chưa ghi nhận — quá chừng này thì dừng
+DEFAULT_FEE_PER_SESSION = Decimal("1")  # phí dự kiến MỖI phiên (mở kênh + có thể timeout) trừ TRƯỚC khi chia số dư, để sau khi
+                                        # trả phí ví vẫn còn đủ FLOP_DIRECT_FEE_RESERVE (12/12: phí chain 51-100x, mỗi giao
+                                        # dịch ~0.3-0.6 FLOP -> ví tụt từ 5 xuống 2.8). FLOP_DIRECT_FEE_PER_SESSION
 DEFAULT_FEE_RESERVE = Decimal("0.5")  # FLOP chừa lại cho phí giao dịch mở/settle kênh (FLOP_DIRECT_FEE_RESERVE)
 SECRET_ENV = "FLOP_DIRECT_IMPORT_SECRET"
 PASSWORD_ENV = "FLOP_DIRECT_KEYSTORE_PASSWORD"
@@ -473,6 +476,15 @@ def config() -> tuple:
         errs.append("FLOP_DIRECT_FEE_RESERVE phải là số >= 0 (FLOP)")
         fee_reserve = DEFAULT_FEE_RESERVE
     try:
+        raw_fs = _env("FLOP_DIRECT_FEE_PER_SESSION")
+        fee_session = Decimal(raw_fs) if raw_fs else DEFAULT_FEE_PER_SESSION
+        if not fee_session.is_finite() or fee_session < 0:
+            raise InvalidOperation
+        fee_session = min(fee_session, Decimal(20))
+    except (InvalidOperation, ValueError):
+        errs.append("FLOP_DIRECT_FEE_PER_SESSION phải là số >= 0 (FLOP)")
+        fee_session = DEFAULT_FEE_PER_SESSION
+    try:
         raw_om = _env("FLOP_DIRECT_OVERPAY_MIN_FLOP")
         overpay_min = Decimal(raw_om) if raw_om else DEFAULT_OVERPAY_MIN
         if not overpay_min.is_finite() or overpay_min < 0:
@@ -480,7 +492,7 @@ def config() -> tuple:
     except (InvalidOperation, ValueError):
         errs.append("FLOP_DIRECT_OVERPAY_MIN_FLOP phải là số >= 0 (FLOP)")
         overpay_min = DEFAULT_OVERPAY_MIN
-    cfg = {"miners": miners, "price": price, "fee_reserve": fee_reserve,
+    cfg = {"miners": miners, "price": price, "fee_reserve": fee_reserve, "fee_session": fee_session,
            "max_overpay": max(0.0, _num("FLOP_DIRECT_MAX_OVERPAY", DEFAULT_MAX_OVERPAY)), "overpay_min": overpay_min,
            "settle_target": max(30, int(_num("FLOP_DIRECT_SETTLE_TARGET_SEC", DEFAULT_SETTLE_TARGET_SEC))),
            "margin": max(0.0, min(200.0, _num("FLOP_DIRECT_MARGIN_PCT", DEFAULT_MARGIN_PCT))) / 100,
@@ -2547,6 +2559,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     bal = {"read": False, "avail": None}                 # số dư đọc MỘT lần mỗi lượt, trừ dần escrow đã đưa CLI
 
+    def hold_back() -> Decimal:
+        """Phần số dư KHÔNG đem đặt cọc: mức chừa phí + phí dự kiến của các phiên lượt này (mở kênh, có thể timeout),
+        để sau khi trả phí ví vẫn còn >= FLOP_DIRECT_FEE_RESERVE."""
+        n = max(1, int(cfg.get("split") or 1)) if cfg.get("escrow_all") else 1
+        return cfg["fee_reserve"] + cfg.get("fee_session", Decimal(0)) * n
+
     def avail():
         if not bal["read"]:
             bal["read"] = True
@@ -2554,7 +2572,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 try:
                     b = balance_fn(addr)
                     if b is not None:
-                        bal["avail"] = Decimal(str(b)) - cfg["fee_reserve"]
+                        bal["avail"] = Decimal(str(b)) - hold_back()
                         out["balance"] = float(b)
                 except Exception as e:
                     log(f"[direct] đọc số dư ví lỗi ({type(e).__name__}) — không thu escrow theo số dư lượt này")
@@ -2563,7 +2581,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     split_base = []                  # số dư khả dụng lúc định cỡ phiên ĐẦU của lượt (chia đều cho các phiên)
 
     def low_reason(need):
-        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(cfg['fee_reserve'])} "
+        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(hold_back())} "
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
 
     offer_cache = {}
@@ -3164,7 +3182,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 out["escrow"] = max_flop
                 log(f"[direct] dồn số dư: escrow phiên này {max_flop} FLOP (trần {cfg['max_flop']}, "
                     f"chia {cfg.get('split') or 1} phiên/lượt, "
-                    f"chừa {_flop_str(cfg['fee_reserve'])} phí mở/hoàn kênh)")
+                    f"chừa {_flop_str(cfg['fee_reserve'])} + phí dự kiến {_flop_str(hold_back() - cfg['fee_reserve'])} "
+                    "để ví không xuống dưới mức chừa)")
             per_session = float(max_flop)
             if cfg["per_day"] > 0 and float(ds["escrow"]) + per_session > limit + 1e-9:
                 last = (cap_kind, cap_reason())

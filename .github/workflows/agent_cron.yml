@@ -460,6 +460,7 @@ jobs:
           # ~10 FLOP vẫn trả được phí khi miner hỏng. Phiên dồn số dư còn ~9.65 FLOP thay vì ~9.99.
           FLOP_DIRECT_MAX_FEE_MULTIPLIER: ${{ vars.FLOP_DIRECT_MAX_FEE_MULTIPLIER || '100' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '5' }}
+          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 2400, trần 2400): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
