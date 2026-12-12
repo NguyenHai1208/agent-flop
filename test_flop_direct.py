@@ -3909,3 +3909,30 @@ def test_cli_rpc_override(monkeypatch):
     assert fd.recover_rpc("testnet") == "wss://flop-testnet-rpc.publicnode.com"
     monkeypatch.setenv("FLOP_DIRECT_RECOVER_RPC", "wss://other.example")
     assert fd.recover_rpc("testnet") == "wss://other.example"
+
+
+def test_a_miner_that_switched_model_is_used_with_its_new_model(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.delenv("FLOP_DIRECT_FOLLOW_MODEL", raising=False)
+    cli, logs, asked = MultiCLI(), [], []
+
+    def ready(m):
+        asked.append((m["miner"], m["model"]))
+        if m["miner"] == MINER and m["model"] != "Qwen/Qwen3-14B":
+            return fd.MODEL_SWITCH_PREFIX + "Qwen/Qwen3-14B"
+        return ""
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), ready_fn=ready, log=logs.append)
+    assert r["outcome"] == "opened" and cli.miners() == [MINER]
+    assert cli.sessions()[0]["cmd"][cli.sessions()[0]["cmd"].index("--model") + 1] == "Qwen/Qwen3-14B"
+    assert asked[:2] == [(MINER, asked[0][1]), (MINER, "Qwen/Qwen3-14B")]
+
+
+def test_follow_model_off_skips_a_miner_that_switched(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FOLLOW_MODEL", "off")
+    cli = MultiCLI()
+
+    def ready(m):
+        return fd.MODEL_SWITCH_PREFIX + "Qwen/Qwen3-14B" if m["miner"] == MINER else ""
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), ready_fn=ready, log=lambda *_: None)
+    assert r["outcome"] == "opened" and MINER not in cli.miners()

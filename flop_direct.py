@@ -815,8 +815,23 @@ def miner_ready(endpoint: str, miner: str, *, model: str = "", genesis: str = ""
     got = str(((d.get("model_identity") or {}) if isinstance(d.get("model_identity"), dict) else {})
               .get("registry_model") or "")
     if model and got and got.lower() != model.lower():
-        return f"miner đang chạy model {got[:40]}"
+        return f"{MODEL_SWITCH_PREFIX}{got[:80]}"
     return ""
+
+
+# Miner đổi model (12/12: gpupark m3/m6/m7 chuyển qwen3-8b -> Qwen3-14B). FLOP_DIRECT_FOLLOW_MODEL=on (mặc định): dùng
+# model miner ĐANG chạy (info-proof đã ký đúng tài khoản + genesis), bỏ model_hash cấu hình để lấy hash từ offer miner ký.
+MODEL_SWITCH_PREFIX = "miner đang chạy model "
+
+
+def follow_model() -> bool:
+    return _env("FLOP_DIRECT_FOLLOW_MODEL").lower() not in ("off", "0", "false", "no")
+
+
+def switched_model(reason: str) -> str:
+    """Tên model mới nếu `reason` là lý do 'miner đổi model' của miner_ready, ngược lại ''."""
+    r = str(reason or "")
+    return r[len(MODEL_SWITCH_PREFIX):].strip() if r.startswith(MODEL_SWITCH_PREFIX) else ""
 
 
 def _text(v) -> str:
@@ -2461,6 +2476,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     nr = ready_fn(m)
                 except Exception as e:
                     nr = f"kiểm sẵn sàng lỗi ({type(e).__name__})"
+                new_model = switched_model(nr) if follow_model() else ""
+                if new_model:
+                    log(f"[direct] miner {m['miner'][:8]}… đổi model {m.get('model')} -> {new_model}: dùng model mới, "
+                        "hash lấy từ offer miner ký")
+                    m = {**m, "model": new_model, "model_hash": None}
+                    try:
+                        nr = ready_fn(m)
+                    except Exception as e:
+                        nr = f"kiểm sẵn sàng lỗi ({type(e).__name__})"
                 if nr:
                     st.update(wait_until=now + NOT_READY_BACKOFF_SEC, wait_why="not ready")
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {nr}; thử miner khác, kiểm lại sau "
