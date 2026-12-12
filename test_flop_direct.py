@@ -3993,3 +3993,10 @@ def test_priority_top_tries_the_first_configured_miners_before_the_rest(monkeypa
         st = {fd.KEY: {"miner_idx": k}}
         step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
         assert cli.miners() == [MINER]
+
+
+def test_split_round_survives_the_compact_kv_copy():
+    g = {"split_round": {"base": "28.7", "n": 2, "left": 1, "ts": NOW}, "rev": 3}
+    assert fd.durable_view(g)["split_round"] == g["split_round"]
+    st = {}
+    assert fd.restore(st, fd.durable_view(g)) and st[fd.KEY]["split_round"]["left"] == 1
