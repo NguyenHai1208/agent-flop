@@ -141,6 +141,8 @@ _MINER_OK_AVAIL = ("available", "online")
 # mạng chung, không phải của miner -> nghỉ CHUNG ngắn rồi thử lại, không chặn miner 1 giờ. Testnet 27/11: RPC quá tải
 # (trả lời 4-10 s, sát ngưỡng 10 s của CLI) khiến cả 2 miner bị chặn 1 giờ mỗi lần chập chờn.
 RPC_BACKOFF_SEC = 600
+FEE_HIGH_BACKOFF_SEC = 300
+FEE_RESET_TAG = "fee_ceiling_reset_1212"
 # RPC TỚI ĐƯỢC nhưng block finalized lệch quá SPEND_FRESH_LIMIT_MS (SDK không ký): độ lệch dao động nhanh (01/12: 21 s
 # lúc 09:47Z, ổn lại sau vài phút) và lần kiểm không gửi giao dịch nào -> chỉ bỏ MỘT lượt (lượt 5 phút kế tiếp thử
 # lại), thay vì RPC_BACKOFF_SEC (mất 2 lượt ngay sau khi faucet về).
@@ -991,7 +993,7 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "wallet", "split_round")
+                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist")
@@ -1862,6 +1864,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         g.pop("wait_until", None)
         g.pop("wait_why", None)
         log("[direct] cầu dao toàn ví đã tắt (FLOP_DIRECT_FAIL_BREAKER=0): gỡ khoản nghỉ còn sót")
+
+    if not g.get(FEE_RESET_TAG):
+        # Một lần: gỡ nghỉ của các miner bị phạt oan vì "fee multiplier exceeds ceiling" (12/12 11:10–11:35Z).
+        g[FEE_RESET_TAG] = 1
+        for _k, _st in (g.get("miners") or {}).items():
+            if isinstance(_st, dict) and _st.get("wait_why") == "SESSION_FAILED" and _st.get("wait_until"):
+                _st.pop("wait_until", None)
+                _st.pop("wait_why", None)
+                _st["fail_streak"] = 0
 
     def done(outcome, **kw):
         out.update(outcome=outcome, **kw)
@@ -3087,6 +3098,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 breaker_fail(g, m["miner"], msg, now)
                 breaker_check(g, now, alert, log)
                 break                                  # "outcome unknown" thường do RPC/chain: miner kế cũng sẽ gặp
+            if not has_ch and "fee multiplier" in low and "exceeds ceiling" in low:
+                # Phí CHAIN cao (vd. 51x > trần 50x của SDK): không phải lỗi của miner, miner kế cũng bị từ chối y hệt.
+                # 12/12 11:25Z: mỗi lần từ chối bị tính là lỗi miner -> cả danh sách miner nghỉ 1 giờ.
+                g.update(wait_until=now + FEE_HIGH_BACKOFF_SEC, wait_why="chain fee multiplier above ceiling")
+                log(f"[direct] phí chain vượt trần ({msg[:110]}) — nghỉ chung {FEE_HIGH_BACKOFF_SEC // 60} phút, "
+                    f"không chặn miner {m['miner'][:8]}… (đổi trần: FLOP_DIRECT_MAX_FEE_MULTIPLIER)")
+                last = ("fee_high", msg)
+                break
             if refused and not has_ch and any(x in low for x in _RPC_DOWN_MARKERS):
                 g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc unreachable")
                 log(f"[direct] RPC chain không tới được — nghỉ chung {RPC_BACKOFF_SEC // 60} phút, không chặn miner "

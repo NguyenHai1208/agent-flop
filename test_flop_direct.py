@@ -4067,3 +4067,23 @@ def test_fee_ceiling_off_and_clamped(monkeypatch, tmp_path):
     env = fd.fee_ceiling_env(str(tmp_path), str(tmp_path))
     assert (tmp_path / fd.FEE_HOOK_FILE).exists() and (tmp_path / fd.FEE_HOOK_LOADER).exists()
     assert env["NODE_OPTIONS"] == f"--import={tmp_path}/{fd.FEE_HOOK_FILE}"
+
+
+def test_fee_multiplier_refusal_pauses_the_wallet_not_the_miner(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "4")
+    msg = "direct session open refused: chain fee multiplier 51.3x exceeds ceiling 50x"
+    bad = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": msg}))
+    cli = MultiCLI(by_miner={MINER: bad, M2: bad, M3: bad})
+    st = {}
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
+    g = st[fd.KEY]
+    assert r["outcome"] == "fee_high" and len(cli.sessions()) == 1
+    assert g["wait_why"] == "chain fee multiplier above ceiling" and g["wait_until"] == NOW + fd.FEE_HIGH_BACKOFF_SEC
+    assert not any(int(v.get("wait_until") or 0) > NOW for v in g.get("miners", {}).values())
+
+
+def test_one_shot_reset_clears_miners_penalized_by_fee_refusals():
+    st = {fd.KEY: {"miners": {MINER: {"wait_until": NOW + 3000, "wait_why": "SESSION_FAILED", "fail_streak": 1}}}}
+    cli = CLI()
+    step(st, cli)
+    assert st[fd.KEY][fd.FEE_RESET_TAG] == 1 and len(cli.sessions()) == 1
