@@ -313,7 +313,10 @@ ORPHAN_CHAIN_AFTER_SEC = 300           # khoản giữ (lúc CLI bị ngắt, đ
                                        # (đang chạy) vẫn không có kênh -> đọc chain
 CHAIN_SCAN_MAX_TX = 60
 FINALIZE_RETRY_SEC = 86400
-FINALIZE_MAX_TRIES = 3
+# Cửa sổ tranh chấp tính theo BLOCK (604800): block 1 s -> 7 ngày, nhưng testnet 12/12 chạy ~2-2.4 s/block -> tới
+# ~14-17 ngày. Trước đây chỉ thử 3 lần (ngày 7, 8, 9) -> hết lượt thử trước khi cửa sổ đóng, kênh nằm khoá mãi.
+FINALIZE_MAX_TRIES = 12
+FINALIZE_PAID_ALERT_DAYS = 3        # đã finalize mà explorer chưa ghi PAID sau chừng này ngày -> báo một lần
 LOST_SWEEP_SEC = 1800              # quét kênh MẤT DẤU (đứng tên ví, mở sau phiên cuối state biết) tối đa mỗi chừng này
 DONE_KEEP = 50                     # id (rút gọn) các kênh đã xử lý xong — để tìm kênh mồ côi không thêm lại
 DEFAULT_MAX_PER_RUN = 4            # phiên tối đa mỗi lượt (còn bị ngân sách thời gian của lượt chặn)
@@ -2311,11 +2314,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if p.get("fin_tx"):
                     # Đã finalize thành công: chỉ chờ explorer ghi PAID, KHÔNG gọi lại (lần sau sẽ lỗi vì kênh đã xong,
                     # tốn phí và báo nhầm "thất bại"). Quá FINALIZE_RETRY_SEC × 3 mà chưa PAID thì báo một lần.
-                    if now - int(p.get("fin_at") or now) >= FINALIZE_RETRY_SEC * FINALIZE_MAX_TRIES \
+                    if now - int(p.get("fin_at") or now) >= FINALIZE_RETRY_SEC * FINALIZE_PAID_ALERT_DAYS \
                             and not p.get("fin_alerted"):
                         p = {**p, "fin_alerted": now}
                         alert(f"⚠️ FLOP direct: kênh {p['channel'][:18]}… đã finalize (tx {str(p['fin_tx'])[:18]}…) "
-                              f"{FINALIZE_MAX_TRIES} ngày mà explorer chưa ghi PAID — kiểm kênh trên explorer/RPC.")
+                              f"{FINALIZE_PAID_ALERT_DAYS} ngày mà explorer chưa ghi PAID — kiểm kênh trên explorer/RPC.")
                 elif age >= FINALIZE_AFTER_SEC and now - int(p.get("fin_at") or 0) >= FINALIZE_RETRY_SEC \
                         and int(p.get("fin_tries") or 0) < FINALIZE_MAX_TRIES:
                     to_finalize.append(p["channel"])

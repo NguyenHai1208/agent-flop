@@ -1585,15 +1585,17 @@ def test_force_settled_session_is_finalized_after_the_challenge_window():
     assert tm.load_ledger()["session_cumulative"]["FLOP"] == "0.021"                    # PAID sau finalize -> ghi sổ
 
 
-def test_finalize_gives_up_after_three_failures_with_an_alert():
+def test_finalize_gives_up_after_max_failures_with_an_alert():
     st, alerts = {}, []
     step(st, CLI(session=FORCED))
     bad = (1, "", json.dumps({"ok": False, "message": "ChallengeWindowOpen"}))
     t = NOW + fd.FINALIZE_AFTER_SEC + 1
-    for i in range(4):
+    n = fd.FINALIZE_MAX_TRIES
+    assert n >= 10                                   # cửa sổ 604800 block ở ~2 s/block: tới ~14-17 ngày
+    for i in range(n + 1):
         cli = FinCLI(fin=bad, session=OTHER_SESSION)
         step(st, cli, explorer={CH: STILL_OPEN}, now=t + i * fd.FINALIZE_RETRY_SEC, alerts=alerts)
-        assert len(cli.finalizes()) == (1 if i < 3 else 0)
+        assert len(cli.finalizes()) == (1 if i < n else 0)
     assert sum(1 for a in alerts if "finalize" in a) == 1
 
 
