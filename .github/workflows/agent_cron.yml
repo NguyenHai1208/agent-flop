@@ -44,7 +44,7 @@ jobs:
     # phải chờ (~72 run lỡ). 50 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
     # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 2 400 s (FLOP_DIRECT_RUN_BUDGET_SEC). concurrency
     # cancel-in-progress=false: lượt dài không bị huỷ giữa chừng, các lượt cron đang chờ chỉ bị gộp lại.
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
 
@@ -464,7 +464,7 @@ jobs:
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
           FLOP_DIRECT_PACE_WINDOW_H: ${{ vars.FLOP_DIRECT_PACE_WINDOW_H }}
           FLOP_DIRECT_PACE_JITTER_PCT: ${{ vars.FLOP_DIRECT_PACE_JITTER_PCT }}
-          FLOP_DIRECT_TIMEOUT_SEC: ${{ vars.FLOP_DIRECT_TIMEOUT_SEC }}
+          FLOP_DIRECT_TIMEOUT_SEC: ${{ vars.FLOP_DIRECT_TIMEOUT_SEC || '2700' }}
           # offer (mặc định) = chỉ dùng offer có chữ ký của miner. auto/force có thể mở kênh cưỡng bức (khoá
           # FLOP tới hạn nếu miner không xác nhận) -> cần thêm FLOP_DIRECT_ALLOW_FORCE=on.
           # agent-flop: FLOPScan đã gỡ /api/session-offers (404, 03/12) và miner không xác nhận kênh FORCE 0.5 FLOP

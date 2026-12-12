@@ -6223,7 +6223,7 @@ def direct_deadline() -> float:
     Trần cũ 1 720 s không vừa offer maxDuration 1800 block (CLI phải sống ~2 040 s) -> các miner đó bị bỏ qua lặng lẽ."""
     if _RUN_STARTED is None:
         return float("inf")
-    return _RUN_STARTED + max(60.0, min(2400.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 2400)))
+    return _RUN_STARTED + max(60.0, min(3300.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 3300)))
 
 
 def run_deadline() -> float:
