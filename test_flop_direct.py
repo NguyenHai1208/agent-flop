@@ -1490,7 +1490,7 @@ def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
     assert ac.direct_deadline() == 3400.0
     monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 3700.0
+    assert ac.direct_deadline() == 3400.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 

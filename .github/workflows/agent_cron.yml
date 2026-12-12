@@ -41,9 +41,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Run thường ~1–2 phút (dài nhất đo được ~7,4 phút, faucet có thể chờ trong run ~10 phút).
     # Mặc định GitHub là 6 GIỜ: một run treo sẽ giữ hàng đợi `concurrency` và mọi run sau
-    # phải chờ (~72 run lỡ). 55 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
-    # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 2 700 s (FLOP_DIRECT_RUN_BUDGET_SEC).
-    timeout-minutes: 55
+    # phải chờ (~72 run lỡ). 50 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
+    # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 2 400 s (FLOP_DIRECT_RUN_BUDGET_SEC). concurrency
+    # cancel-in-progress=false: lượt dài không bị huỷ giữa chừng, các lượt cron đang chờ chỉ bị gộp lại.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
 
@@ -455,8 +456,8 @@ jobs:
           # 09/12: 0.5 — phí mạng từng vọt lên 1.78-2.28 FLOP (05-06/12); chừa dư để giao dịch hoàn cọc (timeout) của phiên
           # ~10 FLOP vẫn trả được phí khi miner hỏng. Phiên dồn số dư còn ~9.65 FLOP thay vì ~9.99.
           FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '0.5' }}
-          # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 1020, trần 1080): phiên phải sống quá
-          # maxDuration của kênh để SDK tự thu hồi kênh hỏng.
+          # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 2400, trần 2400): phiên phải sống quá
+          # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
           FLOP_DIRECT_PACE_WINDOW_H: ${{ vars.FLOP_DIRECT_PACE_WINDOW_H }}
           FLOP_DIRECT_PACE_JITTER_PCT: ${{ vars.FLOP_DIRECT_PACE_JITTER_PCT }}
