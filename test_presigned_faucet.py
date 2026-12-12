@@ -275,7 +275,7 @@ def test_sender_drops_old_wallet_schedule_when_file_is_for_a_new_wallet(tmp_path
     seen = {}
     monkeypatch.setattr(sp, "run", lambda doc, state, now: seen.update(state) or "ok")
     assert sp.main(["--file", str(f)]) == 0
-    assert seen == {"address": ADDR}
+    assert seen == {"address": ADDR, "refill_rules": 1}
     assert json.loads(sf.read_text(encoding="utf-8"))["address"] == ADDR
 
 
