@@ -93,6 +93,16 @@ def wallet_txs(address: str):
     return None                                      # không đọc được: không kết luận gì
 
 
+def _migrate_refill(state: dict) -> None:
+    """Lịch cũ hẹn 24 giờ sau lần nhận (trước luật cấp lại 11/12): bỏ hẹn đó một lần để xin theo luật mới."""
+    if state.get("refill_rules") == 1:
+        return
+    state["refill_rules"] = 1
+    ok, nxt = int(state.get("last_ok_ts") or 0), int(state.get("next_ts") or 0)
+    if ok and nxt - ok >= fac.DAY:
+        state["next_ts"] = ok + REFILL_WAIT
+
+
 def _spent_since(txs, address: str, since: int) -> bool:
     """Ví đã TỰ gửi giao dịch thành công (mở kênh compute...) sau `since` chưa — dấu hiệu đã chi phần vừa cấp."""
     for t in txs or []:
@@ -203,6 +213,7 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         log=print, status=http_status) -> str:
     """Một lượt; sửa `state` tại chỗ; trả kết quả ngắn."""
     addr, gen = doc.get("address") or "", str(doc.get("genesis") or "").lower()
+    _migrate_refill(state)
     if now < int(state.get("next_ts") or 0):
         return "wait"
     txs = txs_fn(addr)

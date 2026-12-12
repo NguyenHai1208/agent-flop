@@ -525,3 +525,14 @@ def test_stale_nonce_from_parallel_agent_moves_to_next_frame_soon():
     out = sp.run(_doc(), st, now, get=_get, post=_post([(409, {"reason": "nonce_not_increasing"})], sent),
                  txs_fn=lambda a: [], sleep=lambda s: None)
     assert out.startswith("refused-nonce") and st["next_ts"] == now + 300 and sent[0]["nonce"] in st["used"]
+
+
+def test_old_24h_schedule_is_dropped_once_for_refill_rules():
+    calls = []
+    ok = DAY0 + 11 * 3600
+    st = {"last_ok_ts": ok, "next_ts": ok + fac.DAY + 120}
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: calls.append(u) or (500, None), post=None,
+                 txs_fn=lambda a: None, sleep=lambda s: None)
+    assert out != "wait" and st["refill_rules"] == 1
+    st2 = {"refill_rules": 1, "last_ok_ts": ok, "next_ts": ok + fac.DAY + 120}
+    assert sp.run(_doc(), st2, DAY0 + 20 * 3600, get=None, post=None, txs_fn=None) == "wait"
