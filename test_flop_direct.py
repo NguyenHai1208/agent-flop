@@ -4206,3 +4206,28 @@ def test_preferred_miners_are_tried_before_miners_that_just_paid(monkeypatch, th
     cli = MultiCLI()
     step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
     assert cli.miners()[0] == M3
+
+
+def test_failed_parallel_session_is_replaced_while_the_other_still_runs(monkeypatch, three_miners):
+    """Phiên song song hỏng ngay -> mở phiên thay thế với miner thứ ba trong lúc phiên kia còn chạy."""
+    import threading
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setattr(fd, "MID_RECOVER_POLL_SEC", 0.01)
+    third_started = threading.Event()
+    bad = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": "miner refused"}))
+
+    class Par(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd:
+                miner = cmd[cmd.index("--miner") + 1]
+                if miner == M3:
+                    third_started.set()
+                elif miner != MINER:
+                    assert third_started.wait(5)        # phiên này chỉ xong SAU khi phiên thay thế đã mở
+            return super().__call__(cmd, env, timeout)
+    cli = Par(by_miner={MINER: bad})
+    r = step({}, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
+    assert third_started.is_set() and r["opened"] == 2 and len(cli.sessions()) == 3

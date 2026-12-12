@@ -2966,6 +2966,38 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         flights.clear()
         return stop
 
+    def drain_any() -> bool:
+        """Chờ tới khi MỘT phiên song song xong, xử lý nó và trả chỗ. Phiên hỏng sớm -> vòng lặp mở ngay phiên thay thế
+        với miner khác (nếu lượt còn đủ thời gian), thay vì để phần số dư đó nằm yên tới khi phiên kia xong (~47 phút;
+        12/12 18:05Z: m7 hỏng ngay, 61.7 FLOP chờ tới hết lượt). True = có phiên báo dừng mở thêm."""
+        while True:
+            done_fl = next((f for f in flights if not f.is_alive()), None)
+            if done_fl is not None:
+                break
+            flights[0].join(MID_RECOVER_POLL_SEC)
+            if all(f.is_alive() for f in flights):
+                try:
+                    mid_recover()
+                except Exception as e:
+                    log(f"[direct] giữa lượt: lấy lại escrow lỗi ({type(e).__name__}: {str(e)[:160]})")
+        flights.remove(done_fl)
+        if done_fl.error is not None:
+            raise done_fl.error
+        done_fl.ctx["res"] = done_fl.res
+        drop_attempt(done_fl.att)
+        opened0 = out["opened"]
+        stop = handle(done_fl.ctx) == "break"
+        if out["opened"] == opened0 and flights and bal["avail"] is not None and balance_fn is not None:
+            # Phiên hỏng: CLI có thể đã hoàn cọc -> đọc lại số dư (không vượt phần đã giữ cho phiên đó, tránh đặt trùng).
+            try:
+                b = balance_fn(addr)
+                if b is not None:
+                    fresh = Decimal(str(b)) - hold_back()
+                    bal["avail"] = min(fresh, bal["avail"] + Decimal(str(done_fl.ctx["max_flop"])))
+            except Exception:
+                pass
+        return stop
+
     try:
         while out["opened"] + len(flights) < cfg["per_run"] and tried < len(miners) * cfg["per_run"]:
             if dirty:
@@ -3316,7 +3348,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if len(flights) < n_par and out["opened"] + len(flights) < cfg["per_run"]:
                     _stagger(nonce_fn, addr, pre_nonce, clock)      # tx mở kênh kế tiếp dùng nonce mới
                     continue
-                if drain():
+                if drain_any():
                     break
                 continue
             save()
