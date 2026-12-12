@@ -6,7 +6,7 @@ Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự
    đã tự gửi giao dịch (mở kênh compute) sau khoản đó, tức đã chi; chưa chi thì hẹn 20 phút, thoát.
 3. Faucet phải báo đúng testnet + genesis và đang mở (/chain, /limits); không thì hẹn 30 phút.
 4. Gửi chữ ký: nonce đang dở (lần trước lỗi tạm thời) dùng LẠI — faucet hứa cùng nonce không trả hai lần; không có thì
-   lấy khung đã tới giờ gần nhất chưa dùng. Faucet bận / 5xx -> thử lại mỗi 20 giây, tối đa 20 lượt (~6,5 phút), giữ
+   lấy khung đã tới giờ gần nhất chưa dùng. Faucet bận / 5xx -> thử lại mỗi 20 giây, tối đa 15 lượt (~5 phút), giữ
    nonce; vẫn bận thì đợt sau bắt đầu 20 phút sau ĐẦU đợt này. Kết quả cuối: cấp -> hẹn 20 phút (xin lại khi đã chi); từ chối -> bỏ nonce đó, hẹn đúng giờ faucet báo (không báo: 1-6 giờ).
    Không bao giờ gõ lặp khi bị từ chối (hướng dẫn chính thức: "Never retry a refusal in a loop").
 
@@ -51,12 +51,12 @@ from claim_faucet import UA, http_get, http_post  # noqa: E402
 
 DEFAULT_FILE = Path(os.environ.get("USERPROFILE") or Path.home()) / ".flop-faucet" / "faucet_presigned.json"
 EXPLORER = "https://testnet.flopscan.io"
-TRIES = 20
+TRIES = 15                         # mỗi đợt 15 lượt (cách nhau PAUSE_SEC), các đợt cách nhau 20 phút
 PAUSE_SEC = 20
 CLOSED_WAIT = 1800
 TRANSIENT_WAIT = 900
-# Faucet vẫn bận sau một đợt TRIES x PAUSE_SEC (~6,5 phút): đợt sau bắt đầu 20 phút sau ĐẦU đợt này (theo yêu cầu: mỗi
-# 20 phút một đợt, mỗi đợt 20 lượt). Lưu ý đã đo: 02/12 gửi dày (32 POST/~15 phút) và 03/12 (22 POST/~18 phút) đều bị
+# Faucet vẫn bận sau một đợt TRIES x PAUSE_SEC (~5 phút): đợt sau bắt đầu 20 phút sau ĐẦU đợt này (theo yêu cầu: mỗi
+# 20 phút một đợt, mỗi đợt 15 lượt). Lưu ý đã đo: 02/12 gửi dày (32 POST/~15 phút) và 03/12 (22 POST/~18 phút) đều bị
 # Cloudflare 429 và bắt nghỉ 1 giờ. Nhịp này có thể chạm ngưỡng đó; khi bị 429, script GIỮ nonce và nghỉ đúng thời gian
 # chặn (EDGE_LIMIT_WAIT + biên) rồi mới gửi lại — không bao giờ gửi tiếp khi đang bị chặn.
 BUSY_WAIT = 1200
