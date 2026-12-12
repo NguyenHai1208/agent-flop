@@ -4000,3 +4000,21 @@ def test_split_round_survives_the_compact_kv_copy():
     assert fd.durable_view(g)["split_round"] == g["split_round"]
     st = {}
     assert fd.restore(st, fd.durable_view(g)) and st[fd.KEY]["split_round"]["left"] == 1
+
+
+def test_high_paid_big_escrow_miner_goes_before_the_priority_top(monkeypatch, three_miners):
+    # MINER đứng đầu danh sách (top 1) nhưng chỉ 2/10 PAID; M3 ngoài top trả 9/10 kênh cọc lớn -> M3 trước.
+    monkeypatch.setenv("FLOP_DIRECT_PRIORITY_TOP", "1")
+    def mk(paid, fail):
+        return [_hce(100 + 60 * i) for i in range(paid)] + [_hce(2000 + 60 * i, "REFUNDED") for i in range(fail)]
+    table = {MINER: mk(2, 8), M2: mk(4, 6), M3: mk(9, 1)}
+    cli = MultiCLI()
+    step({}, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table))
+    assert cli.miners()[0] == M3
+
+
+def test_paid_rate_counts_only_big_escrow_channels_when_asked():
+    big = [{"openedAt": (NOW - 600) * 1000, "escrow": str(20 * 10 ** 18), "paymentStatus": "PAID"} for _ in range(4)]
+    small = [{"openedAt": (NOW - 600) * 1000, "escrow": str(10 ** 17), "paymentStatus": "REFUNDED"} for _ in range(6)]
+    assert fd.miner_paid_rate(big + small, NOW, min_escrow=Decimal("5")) == (4, 4)
+    assert fd.miner_paid_rate(big + small, NOW) == (4, 10)

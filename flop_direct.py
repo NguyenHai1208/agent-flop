@@ -516,6 +516,10 @@ ESCROW_ALL_STEP = Decimal("0.001")
 SPLIT_ROUND_SEC = 3600             # vòng chia số dư còn hiệu lực chừng này (phiên treo tới hạn kênh ~25 phút)
 
 
+BIG_ESCROW_MIN = Decimal("2")      # ngưỡng "cọc lớn" tối thiểu khi chấm tỉ lệ PAID theo cỡ phiên
+HIGH_PAID_RATE = 0.75              # nhóm ưu tiên số 1: PAID >= 75% kênh cọc lớn (mọi agent)
+
+
 def priority_top() -> int:
     """FLOP_DIRECT_PRIORITY_TOP: số miner đầu danh sách được thử trước mọi miner khác (mặc định 10; 0 = tắt)."""
     try:
@@ -1342,14 +1346,19 @@ def own_history_rank(st: dict, now: int) -> int:
     return 0 if ok else 1
 
 
-def miner_paid_rate(rows, now: int, max_escrow=None) -> tuple:
+def miner_paid_rate(rows, now: int, max_escrow=None, min_escrow=None) -> tuple:
     """(số kênh PAID, số kênh đã có kết cục) của MỘT miner (mọi agent) mở trong HEALTH_RATE_SEC. Kết cục = PAID, hoàn
-    tiền, hoặc còn khoá quá HEALTH_LOCKED_SEC. `max_escrow` (FLOP): chỉ đếm kênh escrow trong [x0.25, x1.05] của nó
-    nếu có đủ HEALTH_RATE_MIN kết cục cỡ đó; không thì đếm mọi kênh."""
+    tiền, hoặc còn khoá quá HEALTH_LOCKED_SEC. `max_escrow` (FLOP): chỉ đếm kênh escrow trong [x0.25, x1.05] của nó;
+    `min_escrow` (FLOP, ưu tiên hơn): chỉ đếm kênh CỌC LỚN (escrow >= nó) — tỉ lệ PAID ở cỡ cọc agent sắp đặt. Chỉ lọc
+    khi có đủ HEALTH_RATE_MIN kết cục cỡ đó; không thì đếm mọi kênh."""
     lim = None
     try:
-        cap = Decimal(str(max_escrow)) * 10 ** 18 if max_escrow else None
-        lim = (cap / 4, cap * Decimal("1.05")) if cap and cap > 0 else None
+        if min_escrow:
+            lo = Decimal(str(min_escrow)) * 10 ** 18
+            lim = (lo, Decimal(10) ** 40) if lo > 0 else None
+        else:
+            cap = Decimal(str(max_escrow)) * 10 ** 18 if max_escrow else None
+            lim = (cap / 4, cap * Decimal("1.05")) if cap and cap > 0 else None
     except (InvalidOperation, ValueError):
         lim = None
 
@@ -2322,6 +2331,21 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     _health = {}
     _explorer = {"down": False}
 
+    _big = []
+
+    def big_escrow():
+        """Ngưỡng "cọc lớn" để chấm tỉ lệ PAID: nửa cỡ phiên sắp đặt (số dư khả dụng / số phiên chia, trần phiên), tối
+        thiểu BIG_ESCROW_MIN. Chỉ khi chia số dư; không thì None (giữ dải theo trần escrow như cũ)."""
+        if not _big:
+            v = None
+            if cfg.get("escrow_all") and int(cfg.get("split") or 1) > 1 and cfg.get("max_flop"):
+                b0 = avail()
+                if b0 is not None and b0 > 0:
+                    share = min(Decimal(str(cfg["max_flop"])), b0 / int(cfg["split"]))
+                    v = max(BIG_ESCROW_MIN, share / 2)
+            _big.append(v)
+        return _big[0]
+
     def health(m):
         """("ok"|"stale"|"new"|"unknown", số PAID gần đây, giờ PAID mới nhất) — đọc explorer MỘT lần mỗi miner mỗi lượt."""
         k = _mkey(m["miner"])
@@ -2340,7 +2364,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _health[k] = miner_health(rows, now) + (latest_outcome_paid(rows, now),)
                     mstate(m)["health"] = list(_health[k]) + [int(now)]
                     cap = cfg.get("max_flop") or cfg.get("escrow_cap")
-                    mstate(m)["rate"] = list(miner_paid_rate(rows, now, cap)) + [int(now)]
+                    mstate(m)["rate"] = list(miner_paid_rate(rows, now, cap, min_escrow=big_escrow())) + [int(now)]
                 else:
                     _health[k] = cached_health(mstate(m).get("health"), now)
                     why = f"lỗi ({err})" if err else "bỏ qua (explorer đang lỗi)"
@@ -2491,7 +2515,25 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # hết nhóm này (trong nhóm vẫn xếp theo sức khoẻ) rồi mới tới phần còn lại. 0 = tắt.
         n_top = priority_top()
         pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
-        rr.sort(key=lambda m: (0 if n_top and pos.get(_mkey(m["miner"]), n_top) < n_top else 1, _order(m)))
+
+        def _high(m):
+            # Nhóm "cọc lớn + PAID cao": tỉ lệ PAID (kênh cọc lớn, mọi agent) >= HIGH_PAID_RATE trên >= HEALTH_RATE_MIN
+            # kết cục, đọc trong HEALTH_CACHE_SEC.
+            r = mstate(m).get("rate")
+            try:
+                fresh = 0 <= now - int(r[2]) <= HEALTH_CACHE_SEC
+                return fresh and int(r[1]) >= HEALTH_RATE_MIN and int(r[0]) >= HIGH_PAID_RATE * int(r[1])
+            except (TypeError, ValueError, IndexError):
+                return False
+
+        def _group(m):
+            if _bad(m):
+                return 2
+            o = _order(m)                                   # đọc sức khoẻ + tỉ lệ PAID của miner trước khi xét nhóm
+            hi = tuple(o[:2]) == (0, 0) and not int(mstate(m).get("fail_streak") or 0) and _high(m)
+            top = bool(n_top) and pos.get(_mkey(m["miner"]), n_top) < n_top
+            return 0 if hi else (1 if top else 2)
+        rr.sort(key=lambda m: (_group(m), _order(m)))
     elif priority_top():
         n_top = priority_top()
         pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
