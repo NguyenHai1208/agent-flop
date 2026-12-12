@@ -402,6 +402,13 @@ def config() -> tuple:
         except (InvalidOperation, ValueError):
             errs.append(f"FLOP_DIRECT_MAX_FLOP phải là số dương <= {HARD_MAX_FLOP} (nhận {raw!r})")
             max_flop = None
+    if max_flop is not None and escrow_split() > 1 and _env("FLOP_DIRECT_ESCROW_ALL").lower() in ("on", "1", "true", "yes"):
+        # Chia số dư: trần mỗi phiên là FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng), thay FLOP_DIRECT_MAX_FLOP.
+        try:
+            sc = Decimal(_env("FLOP_DIRECT_SPLIT_CAP") or HARD_MAX_FLOP)
+            max_flop = min(HARD_MAX_FLOP, sc) if sc > 0 else max_flop
+        except (InvalidOperation, ValueError):
+            errs.append("FLOP_DIRECT_SPLIT_CAP phải là số dương")
     raw_cap = _env("FLOP_DIRECT_ESCROW_CAP")
     try:
         escrow_cap = Decimal(raw_cap) if raw_cap else DEFAULT_ESCROW_CAP
@@ -480,6 +487,7 @@ def config() -> tuple:
            # Dồn số dư: escrow = min(FLOP_DIRECT_MAX_FLOP, số dư - FLOP_DIRECT_FEE_RESERVE, phần trần ngày còn lại),
            # không dưới minEscrow của offer. MAX_FLOP thành TRẦN thay vì số cố định.
            "escrow_all": _env("FLOP_DIRECT_ESCROW_ALL").lower() in ("on", "1", "true", "yes"),
+           "split": escrow_split(),
            "pace_window": max(1.0, min(24.0, _num("FLOP_DIRECT_PACE_WINDOW_H", DEFAULT_PACE_WINDOW_H))),
            "pace_jitter": max(0.0, min(50.0, _num("FLOP_DIRECT_PACE_JITTER_PCT", DEFAULT_PACE_JITTER_PCT))) / 100,
            "timeout": max(60, int(_num("FLOP_DIRECT_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC)))}
@@ -505,6 +513,26 @@ def _flop_str(d: Decimal) -> str:
 ESCROW_ALL_STEP = Decimal("0.001")
 
 
+def escrow_split() -> int:
+    """FLOP_DIRECT_ESCROW_SPLIT: số phiên chia đều số dư khả dụng của MỘT lượt (mặc định 2 = mỗi phiên nửa ví, 2 phiên
+    với 2 miner; 1 = dồn hết vào một phiên). Kẹp [1, 4]."""
+    try:
+        return max(1, min(4, int(_env("FLOP_DIRECT_ESCROW_SPLIT") or 2)))
+    except ValueError:
+        return 2
+
+
+def split_share(base, n: int, min_escrow):
+    """Phần escrow mỗi phiên khi chia `base` (số dư khả dụng đầu lượt) cho `n` phiên, làm tròn xuống 0.001. None = không
+    chia (n <= 1, chưa đọc được số dư, hoặc phần chia < minEscrow của offer -> dồn hết như cũ)."""
+    if n <= 1 or base is None:
+        return None
+    share = (Decimal(str(base)) / n).quantize(ESCROW_ALL_STEP, rounding=ROUND_DOWN)
+    if share <= 0 or (min_escrow is not None and share < min_escrow):
+        return None
+    return share
+
+
 def size_escrow_all(cap: Decimal, avail, day_left, combined_left, min_escrow) -> str:
     """Escrow "dồn số dư": phần nhỏ nhất của trần phiên, số dư khả dụng (đã chừa phí), phần trần ngày còn lại và
     trần chi chung còn lại, làm tròn XUỐNG 0.001. Nhỏ hơn minEscrow (hoặc <= 0) -> trả lại trần: các chốt số dư/trần
@@ -512,7 +540,10 @@ def size_escrow_all(cap: Decimal, avail, day_left, combined_left, min_escrow) ->
     room = [cap] + [Decimal(str(x)) for x in (avail, day_left, combined_left) if x is not None]
     size = min(room).quantize(ESCROW_ALL_STEP, rounding=ROUND_DOWN)
     if size <= 0 or (min_escrow is not None and size < min_escrow):
-        return _flop_str(cap)
+        # Trả trần nhưng không vượt phần trần ngày / trần chung còn lại: lý do chặn phía sau là số dư, không phải trần
+        # ngày giả (trần phiên khi chia số dư = trần cứng, lớn hơn trần ngày).
+        lim = [Decimal(str(x)) for x in (day_left, combined_left) if x is not None and Decimal(str(x)) > 0]
+        return _flop_str(min([cap] + lim))
     return _flop_str(size)
 
 
@@ -2363,6 +2394,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     log(f"[direct] đọc số dư ví lỗi ({type(e).__name__}) — không thu escrow theo số dư lượt này")
         return bal["avail"]
 
+    split_base = []                  # số dư khả dụng lúc định cỡ phiên ĐẦU của lượt (chia đều cho các phiên)
+
     def low_reason(need):
         return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(cfg['fee_reserve'])} "
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
@@ -2654,11 +2687,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
                 break
             if cfg.get("escrow_all") and cfg["max_flop"] is not None:
+                if not split_base:
+                    split_base.append(avail())
+                share = split_share(split_base[0], int(cfg.get("split") or 1), Decimal(esc) if esc is not None else None)
+                if share is not None:
+                    max_flop = _flop_str(min(Decimal(max_flop), share))
                 max_flop = size_escrow_all(Decimal(max_flop), avail(), (Decimal(str(limit)) - Decimal(str(ds["escrow"])))
                                            if cfg["per_day"] > 0 else None, combined_left(),
                                            Decimal(esc) if esc is not None else None)
                 out["escrow"] = max_flop
                 log(f"[direct] dồn số dư: escrow phiên này {max_flop} FLOP (trần {cfg['max_flop']}, "
+                    f"chia {cfg.get('split') or 1} phiên/lượt, "
                     f"chừa {_flop_str(cfg['fee_reserve'])} phí mở/hoàn kênh)")
             per_session = float(max_flop)
             if cfg["per_day"] > 0 and float(ds["escrow"]) + per_session > limit + 1e-9:

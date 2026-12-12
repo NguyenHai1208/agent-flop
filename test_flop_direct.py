@@ -3864,6 +3864,7 @@ def _escrow_all(monkeypatch, per_day="10.5"):
 
 def test_escrow_all_puts_the_whole_balance_minus_fees_into_one_session(monkeypatch):
     _escrow_all(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "1")
     for bal, want in (("10.49", "10"), ("5.2", "5.05")):
         cli = CLI()
         r = step({}, cli, balance_fn=lambda a, b=bal: Decimal(b), offers=[offer(min_escrow=5 * 10 ** 17)])
@@ -3936,3 +3937,21 @@ def test_follow_model_off_skips_a_miner_that_switched(monkeypatch, three_miners)
         return fd.MODEL_SWITCH_PREFIX + "Qwen/Qwen3-14B" if m["miner"] == MINER else ""
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), ready_fn=ready, log=lambda *_: None)
     assert r["outcome"] == "opened" and MINER not in cli.miners()
+
+
+def test_escrow_split_puts_half_the_balance_into_each_of_two_sessions_with_two_miners(monkeypatch, three_miners):
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "4")
+    monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+    cli = MultiCLI()
+    r = step({}, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
+    runs = [c["cmd"] for c in cli.sessions()]
+    assert [x[x.index("--max-flop") + 1] for x in runs] == ["20", "20"]
+    assert len(set(cli.miners())) == 2 and r["outcome"] in ("opened", "low_balance")
+
+
+def test_escrow_split_share_below_min_escrow_goes_all_in():
+    assert fd.split_share(Decimal("0.8"), 2, Decimal("0.5")) is None
+    assert fd.split_share(Decimal("9.99"), 2, Decimal("3.5")) == Decimal("4.995")
+    assert fd.split_share(Decimal("10"), 1, None) is None
+    assert fd.split_share(None, 2, None) is None

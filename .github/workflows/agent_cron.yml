@@ -422,6 +422,10 @@ jobs:
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '5' }}
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'on' }}
+          # Chia số dư: mỗi lượt N phiên, mỗi phiên 1/N số dư khả dụng (2 = nửa ví, 2 miner khác nhau); trần mỗi phiên là
+          # FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng 200), thay cho FLOP_DIRECT_MAX_FLOP. 1 = dồn hết vào một phiên.
+          FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '2' }}
+          FLOP_DIRECT_SPLIT_CAP: ${{ vars.FLOP_DIRECT_SPLIT_CAP }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '10' }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
