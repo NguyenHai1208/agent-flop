@@ -3964,3 +3964,22 @@ def test_breaker_off_clears_a_leftover_wallet_hold(monkeypatch):
     r = step(st, cli)
     assert r["outcome"] == "opened" and len(cli.sessions()) == 1
     assert st[fd.KEY].get("wait_why") != "fail breaker"
+
+
+def test_escrow_split_second_session_in_a_later_run_uses_the_round_share(monkeypatch, three_miners):
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+    st = {}
+    cli = MultiCLI()
+    step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
+    cli2 = MultiCLI()
+    step(st, cli2, now=NOW + 300, balance_fn=lambda a: Decimal("20.15"), offers_fn=_offers_for(MINER, M2, M3))
+    first = cli.sessions()[0]["cmd"]
+    second = cli2.sessions()[0]["cmd"]
+    assert first[first.index("--max-flop") + 1] == "20" and second[second.index("--max-flop") + 1] == "20"
+    # Vòng xong: lượt sau chia đôi số dư mới.
+    cli3 = MultiCLI()
+    step(st, cli3, now=NOW + 600, balance_fn=lambda a: Decimal("10.5"), offers_fn=_offers_for(MINER, M2, M3))
+    third = cli3.sessions()[0]["cmd"]
+    assert third[third.index("--max-flop") + 1] == "5.175"

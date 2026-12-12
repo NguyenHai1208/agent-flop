@@ -513,6 +513,9 @@ def _flop_str(d: Decimal) -> str:
 ESCROW_ALL_STEP = Decimal("0.001")
 
 
+SPLIT_ROUND_SEC = 3600             # vòng chia số dư còn hiệu lực chừng này (phiên treo tới hạn kênh ~25 phút)
+
+
 def escrow_split() -> int:
     """FLOP_DIRECT_ESCROW_SPLIT: số phiên chia đều số dư khả dụng của MỘT lượt (mặc định 2 = mỗi phiên nửa ví, 2 phiên
     với 2 miner; 1 = dồn hết vào một phiên). Kẹp [1, 4]."""
@@ -2693,9 +2696,21 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
                 break
             if cfg.get("escrow_all") and cfg["max_flop"] is not None:
+                n_split = int(cfg.get("split") or 1)
                 if not split_base:
-                    split_base.append(avail())
-                share = split_share(split_base[0], int(cfg.get("split") or 1), Decimal(esc) if esc is not None else None)
+                    # Một "vòng" chia gồm n phiên, có thể trải qua nhiều lượt (phiên treo ăn hết thời gian của lượt):
+                    # phiên còn lại của vòng dùng đúng phần chia của vòng, không chia đôi tiếp phần còn lại.
+                    rnd = g.get("split_round") if isinstance(g.get("split_round"), dict) else {}
+                    if rnd and int(rnd.get("left") or 0) > 0 and now - int(rnd.get("ts") or 0) <= SPLIT_ROUND_SEC \
+                            and int(rnd.get("n") or 0) == n_split:
+                        split_base.append(Decimal(str(rnd["base"])))
+                    else:
+                        b0 = avail()
+                        split_base.append(b0)
+                        if b0 is not None:
+                            g["split_round"] = {"base": _flop_str(max(Decimal(0), b0)), "n": n_split, "left": n_split,
+                                                "ts": now}
+                share = split_share(split_base[0], n_split, Decimal(esc) if esc is not None else None)
                 if share is not None:
                     max_flop = _flop_str(min(Decimal(max_flop), share))
                 max_flop = size_escrow_all(Decimal(max_flop), avail(), (Decimal(str(limit)) - Decimal(str(ds["escrow"])))
@@ -2784,6 +2799,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             ds = {"day": day, "escrow": round(float(ds["escrow"]) + per_session, 9)}
             g["day"] = ds
             g["last_attempt"] = now
+            if isinstance(g.get("split_round"), dict):
+                g["split_round"]["left"] = max(0, int(g["split_round"].get("left") or 0) - 1)
             st["last_used"] = now
             if bal["avail"] is not None:
                 bal["avail"] -= Decimal(max_flop)
