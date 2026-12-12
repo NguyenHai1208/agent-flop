@@ -94,7 +94,7 @@ def test_sends_latest_due_slot_and_waits_a_day():
     ok = (200, {"success": True, "txHash": "0xabc"})
     out = sp.run(_doc(), st, now, get=_get, post=_post([ok], sent), txs_fn=lambda a: [])
     assert out.startswith("claimed") and sent[0]["nonce"] == str((DAY0 + 19 * 3600 + 45 * 60) * 1000)
-    assert sent[0]["address"] == ADDR and st["next_ts"] == int(now) + fac.DAY + 120 and "pending" not in st
+    assert sent[0]["address"] == ADDR and st["next_ts"] == int(now) + sp.REFILL_WAIT and "pending" not in st
 
 
 def test_busy_faucet_retries_every_20s_bounded_then_keeps_the_same_nonce():
@@ -127,8 +127,36 @@ def test_recent_grant_on_chain_skips_the_faucet():
              "params": [[{"section": "balances", "method": "transferKeepAlive",
                           "args": {"dest": {"Id": ADDR}, "value": "10,000,000,000,000,000,000"}}]]}
     st = {}
+    # Cấp 19:00Z, chưa chi gì -> 20:00Z chưa xin (không phí lượt theo IP), hẹn 20 phút.
     out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: calls.append(u), post=None, txs_fn=lambda a: [grant])
-    assert out == "already-granted" and calls == [] and st["next_ts"] == DAY0 + 19 * 3600 + fac.DAY + 120
+    assert out == "wait-spend" and calls == [] and st["next_ts"] == DAY0 + 20 * 3600 + sp.REFILL_WAIT
+    # Vừa cấp 10 phút trước -> chờ đủ 20 phút tính từ khoản cấp.
+    st = {}
+    out = sp.run(_doc(), st, DAY0 + 19 * 3600 + 600, get=lambda u: calls.append(u), post=None, txs_fn=lambda a: [grant])
+    assert out == "already-granted" and calls == [] and st["next_ts"] == DAY0 + 19 * 3600 + sp.REFILL_WAIT
+
+
+def test_spent_after_grant_claims_again_without_waiting_a_day():
+    grant = {"hash": "0xg", "method": "batchAll", "section": "utility", "sender": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw",
+             "success": True, "timestamp": str((DAY0 + 19 * 3600) * 1000),
+             "params": [[{"section": "balances", "method": "transferKeepAlive",
+                          "args": {"dest": {"Id": ADDR}, "value": "10,000,000,000,000,000,000"}}]]}
+    spend = {"hash": "0xs", "method": "openChannel", "section": "computeChannels", "sender": ADDR, "success": True,
+             "timestamp": str((DAY0 + 19 * 3600 + 900) * 1000), "params": []}
+    sent = []
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), {}, now, get=_get, post=_post([(200, {"success": True, "txHash": "0xnew"})], sent),
+                 txs_fn=lambda a: [spend, grant], sleep=lambda s: None)
+    assert out.startswith("claimed") and len(sent) == 1
+
+
+def test_agent_spend_missing_retries_in_twenty_minutes():
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, post=_post([(403, {"reason": "agent_spend_missing"})], sent),
+                 txs_fn=lambda a: [], sleep=lambda s: None)
+    assert out == "refused:403:agent_spend_missing" and st["next_ts"] == now + sp.SPEND_MISSING_WAIT
+    assert sent[0]["nonce"] in st["used"]
 
 
 def test_closed_faucet_or_no_due_slot_waits_without_posting():
@@ -178,7 +206,7 @@ def test_grant_pending_then_429_counts_as_granted(monkeypatch):
     out = sp.run(_doc(), st, now, get=_get, sleep=lambda s: None, txs_fn=lambda a: [],
                  post=_post([(503, {"reason": "grant_pending"}), (429, {})], sent))
     assert out == "granted-queued:429" and len(sent) == 2 and sent[0]["nonce"] == sent[1]["nonce"]
-    assert st["last_ok_ts"] == now and st["next_ts"] == now + fac.DAY + 120 and "pending" not in st
+    assert st["last_ok_ts"] == now and st["next_ts"] == now + sp.REFILL_WAIT and "pending" not in st
 
 
 def test_plain_429_without_a_queued_grant_is_still_a_refusal(monkeypatch):
@@ -471,7 +499,7 @@ def test_async_claim_with_presigned_signature_polls_the_receipt():
                  txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None, status=status)
     assert sent[0]["async"] is True and out.startswith("claimed-async")
     assert seen[0][0].endswith(fac.STATUS_PATH) and seen[0][1] == "rc" and "receipt" not in st
-    assert st["next_ts"] == int(now) + 3 + fac.DAY + 120                # tính từ lúc nhận kết quả (sau 3 giây chờ)
+    assert st["next_ts"] == int(now) + 3 + sp.REFILL_WAIT                # tính từ lúc nhận kết quả (sau 3 giây chờ)
 
 
 def test_faucet_queue_busy_moves_to_a_higher_presigned_nonce_never_a_lower_one():
@@ -489,3 +517,11 @@ def test_faucet_queue_busy_moves_to_a_higher_presigned_nonce_never_a_lower_one()
     sp.run(_doc(), st, now + 1300, get=_get, post=_post([(200, {"success": True, "txHash": "0x2"})], sent3),
            txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None)
     assert int(sent3[0]["nonce"]) > int(sent[0]["nonce"])
+
+
+def test_stale_nonce_from_parallel_agent_moves_to_next_frame_soon():
+    sent, st = [], {}
+    now = DAY0 + 20 * 3600
+    out = sp.run(_doc(), st, now, get=_get, post=_post([(409, {"reason": "nonce_not_increasing"})], sent),
+                 txs_fn=lambda a: [], sleep=lambda s: None)
+    assert out.startswith("refused-nonce") and st["next_ts"] == now + 300 and sent[0]["nonce"] in st["used"]

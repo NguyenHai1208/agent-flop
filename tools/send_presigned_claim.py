@@ -1,13 +1,13 @@
 """Gửi MỘT yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) khi tới giờ — chạy theo lịch trên máy nhà.
 
 Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự bỏ qua khi chưa tới giờ):
-1. Chưa tới `next_ts` (24 giờ sau lần nhận gần nhất, hoặc giờ faucet hẹn) -> thoát ngay, KHÔNG gọi faucet.
-2. Ví đã nhận faucet trong 24 giờ qua (xem giao dịch ví trên explorer, kể cả nhận thủ công / agent nhận) -> hẹn
-   24 giờ sau khoản đó, thoát.
+1. Chưa tới `next_ts` (20 phút sau lần nhận gần nhất, hoặc giờ faucet hẹn) -> thoát ngay, KHÔNG gọi faucet.
+2. Luật cấp lại (11/12): ví vừa nhận faucet (explorer, kể cả agent GitHub nhận) -> chờ 20 phút; sau đó chỉ xin khi ví
+   đã tự gửi giao dịch (mở kênh compute) sau khoản đó, tức đã chi; chưa chi thì hẹn 20 phút, thoát.
 3. Faucet phải báo đúng testnet + genesis và đang mở (/chain, /limits); không thì hẹn 30 phút.
 4. Gửi chữ ký: nonce đang dở (lần trước lỗi tạm thời) dùng LẠI — faucet hứa cùng nonce không trả hai lần; không có thì
    lấy khung đã tới giờ gần nhất chưa dùng. Faucet bận / 5xx -> thử lại mỗi 20 giây, tối đa 20 lượt (~6,5 phút), giữ
-   nonce; vẫn bận thì đợt sau bắt đầu 20 phút sau ĐẦU đợt này. Kết quả cuối: cấp -> hẹn 24 giờ; từ chối -> bỏ nonce đó, hẹn đúng giờ faucet báo (không báo: 1-6 giờ).
+   nonce; vẫn bận thì đợt sau bắt đầu 20 phút sau ĐẦU đợt này. Kết quả cuối: cấp -> hẹn 20 phút (xin lại khi đã chi); từ chối -> bỏ nonce đó, hẹn đúng giờ faucet báo (không báo: 1-6 giờ).
    Không bao giờ gõ lặp khi bị từ chối (hướng dẫn chính thức: "Never retry a refusal in a loop").
 
 CHỈ GỬI TỪ IP ĐÃ GHIM: có file allowed_ip.txt cạnh file chữ ký (mỗi dòng một IP) thì trước khi gửi, script hỏi IP công
@@ -60,6 +60,12 @@ TRANSIENT_WAIT = 900
 # Cloudflare 429 và bắt nghỉ 1 giờ. Nhịp này có thể chạm ngưỡng đó; khi bị 429, script GIỮ nonce và nghỉ đúng thời gian
 # chặn (EDGE_LIMIT_WAIT + biên) rồi mới gửi lại — không bao giờ gửi tiếp khi đang bị chặn.
 BUSY_WAIT = 1200
+# Luật faucet 11/12: cấp lại = 2 x số đã chi qua kênh compute (tối thiểu 10, trần 1000/ví/24 giờ), KHÔNG còn chờ 24 giờ:
+# đã chi >= 0.425 FLOP kể từ lần cấp trước là xin lại được. Sau một lần cấp chỉ chờ REFILL_WAIT (đúng nhịp khung ký sẵn
+# 20 phút) và chỉ gửi khi explorer thấy ví đã tự gửi giao dịch (mở kênh) sau lần cấp đó — chưa chi thì không gửi, để
+# khỏi phí lượt theo IP (3 lần/IP/24 giờ).
+REFILL_WAIT = 1200
+SPEND_MISSING_WAIT = 1200
 STALE_SLOT_SEC = 6 * 3600          # khung đã quá giờ lâu hơn chừng này thì bỏ qua (dùng khung mới hơn)
 # Cloudflare trước faucet chặn theo IP (429 trang HTML, "error code: 1015") khi gửi dày: KHÔNG phải faucet từ chối
 # (yêu cầu chưa tới faucet) -> giữ nguyên nonce, nghỉ chừng này rồi thử lại. Testnet 01/12 08:38Z: faucet trả 503
@@ -85,6 +91,19 @@ def wallet_txs(address: str):
             pass
         time.sleep(2 * (i + 1))
     return None                                      # không đọc được: không kết luận gì
+
+
+def _spent_since(txs, address: str, since: int) -> bool:
+    """Ví đã TỰ gửi giao dịch thành công (mở kênh compute...) sau `since` chưa — dấu hiệu đã chi phần vừa cấp."""
+    for t in txs or []:
+        if not isinstance(t, dict) or t.get("success") is not True or not fac._same_account(t.get("sender"), address):
+            continue
+        try:
+            if int(t.get("timestamp")) // 1000 > since:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _load(path: Path, default):
@@ -127,7 +146,7 @@ def _poll(state: dict, base: str, now: float, status) -> tuple:
         for k in ("pending", "receipt", "receipt_at"):
             state.pop(k, None)
         state["last_ok_ts"] = int(now)
-        state["next_ts"] = int(now) + fac.DAY + 120
+        state["next_ts"] = int(now) + REFILL_WAIT
         state["last_tx"] = str(body.get("txHash") or "")[:80]
         return "done", f"claimed-async:{state['last_tx'][:18]}"
     if st == 502 or s == "transfer_failed":
@@ -191,11 +210,16 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         recent = [g for g in fac.incoming_grants(txs, addr) if now - g["ts"] < fac.DAY and fac.MIN_GRANT <= g["amount"] <= fac.MAX_AMOUNT]
         if recent:
             last = max(g["ts"] for g in recent)
-            state["next_ts"] = last + fac.DAY + 120
+            if last > int(state.get("last_ok_ts") or 0):
+                state.pop("pending", None)                  # khoản cấp MỚI (agent GitHub hoặc máy này): nonce dở đã xong
+                state.pop("receipt", None)
             state["last_ok_ts"] = max(int(state.get("last_ok_ts") or 0), last)
-            state.pop("pending", None)
-            state.pop("receipt", None)
-            return "already-granted"
+            if now - last < REFILL_WAIT:
+                state["next_ts"] = last + REFILL_WAIT
+                return "already-granted"
+            if not _spent_since(txs, addr, last):
+                state["next_ts"] = now + REFILL_WAIT        # chưa chi phần vừa cấp: chưa xin (không phí lượt theo IP)
+                return "wait-spend"
     base = fac.base_url()
     if state.get("receipt") and state.get("pending"):
         if now - int(state.get("receipt_at") or now) > fac.ASYNC_MAX_AGE:
@@ -260,10 +284,27 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             state.setdefault("used", []).append(c["nonce"])
             state.pop("pending", None)
             state["last_ok_ts"] = int(now)
-            state["next_ts"] = int(now) + fac.DAY + 120
+            state["next_ts"] = int(now) + REFILL_WAIT
             state["last_tx"] = str(body.get("txHash") or "")[:80]
             return f"claimed:{state['last_tx'][:18]}"
         queued = queued or reason == "grant_pending"
+        if reason == "agent_spend_missing":
+            # Faucet chưa thấy khoản chi finalized của phần cấp trước: nonce này xong, thử lại sau 20 phút (không 6 giờ).
+            state.setdefault("used", []).append(c["nonce"])
+            state.pop("pending", None)
+            state["next_ts"] = now + slept + (min(wait, SPEND_MISSING_WAIT) if wait else SPEND_MISSING_WAIT)
+            state["last_refusal"] = f"{st}:{reason}"
+            return f"refused:{st}:{reason}"
+        if "nonce" in reason.lower() and st in (400, 409, 422):
+            # Nonce thấp hơn nonce agent GitHub vừa dùng (hai nơi xin song song): bỏ khung này, khung 20 phút kế tiếp
+            # có nonce cao hơn — không nghỉ 6 giờ.
+            state.setdefault("used", []).append(c["nonce"])
+            state.pop("pending", None)
+            state["next_ts"] = now + slept + 300
+            state["last_refusal"] = f"{st}:{reason}"
+            return f"refused-nonce:{st}:{reason}"
+        if reason == "agent_daily_cap" and wait is None:
+            wait = fac._eligible_wait(body, int(now))        # đủ trần 1000/24 giờ: chờ đúng nextEligibleAt
         if st == 429 and edge:
             # Cloudflare chặn tần suất theo IP: yêu cầu chưa tới faucet -> giữ nonce đang dở, nghỉ rồi thử lại.
             # Nếu faucet thật ra đã cấp (grant_pending trước đó), lượt sau thấy khoản nhận trên explorer.
@@ -301,7 +342,7 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             # 24 giờ. Testnet 30/11 07:04Z: grant_pending x3 rồi 429 -> 10 FLOP về ví 07:05Z, nhưng lịch coi là bị từ
             # chối và sẽ xin lại (bị từ chối) mỗi giờ suốt 24 giờ.
             state["last_ok_ts"] = int(now)
-            state["next_ts"] = int(now) + fac.DAY + 120
+            state["next_ts"] = int(now) + REFILL_WAIT
             state["last_refusal"] = f"{st}:{reason} (sau grant_pending)"
             return f"granted-queued:{st}"
         state["next_ts"] = now + (max(60, wait) if wait is not None else (3600 if st == 429 else fac.REFUSE_MIN))
