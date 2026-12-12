@@ -3955,3 +3955,12 @@ def test_escrow_split_share_below_min_escrow_goes_all_in():
     assert fd.split_share(Decimal("9.99"), 2, Decimal("3.5")) == Decimal("4.995")
     assert fd.split_share(Decimal("10"), 1, None) is None
     assert fd.split_share(None, 2, None) is None
+
+
+def test_breaker_off_clears_a_leftover_wallet_hold(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_FAIL_BREAKER", "0")
+    st = {fd.KEY: {"wait_until": NOW + 6 * 3600, "wait_why": "fail breaker"}}
+    cli = CLI()
+    r = step(st, cli)
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 1
+    assert st[fd.KEY].get("wait_why") != "fail breaker"

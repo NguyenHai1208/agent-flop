@@ -469,6 +469,9 @@ jobs:
           # indexer tạm trên runner — escrow cố định FLOP_DIRECT_MAX_FLOP phải >= minEscrow của offer.
           FLOP_DIRECT_VIA: ${{ vars.FLOP_DIRECT_VIA || 'offer' }}
           # Gỡ cầu dao một lần cho chuỗi lỗi bắt đầu trước mốc này (giờ epoch của bản sửa token/offer, 04/12 01:40Z).
+          # Cầu dao toàn ví (N phiên liền hỏng trên >= 2 miner -> ngừng mở kênh 6h/12h/24h): 0 = tắt (12/12, theo yêu cầu).
+          # Nghỉ theo từng miner (miner lỗi / không rõ kết quả) vẫn giữ.
+          FLOP_DIRECT_FAIL_BREAKER: ${{ vars.FLOP_DIRECT_FAIL_BREAKER || '0' }}
           FLOP_DIRECT_BREAKER_RESET_AT: ${{ vars.FLOP_DIRECT_BREAKER_RESET_AT || '1797019715' }}
           # Mạng mua trực tiếp (testnet | devnet); trống = theo TESTNET_ENABLED. Thời hạn kênh (giây) cho --max-duration.
           FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK || 'testnet' }}

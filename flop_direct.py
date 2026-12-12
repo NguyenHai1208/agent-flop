@@ -1785,6 +1785,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 st0.pop("fail_streak", None)
         log("[direct] gỡ cầu dao + nghỉ của miner (FLOP_DIRECT_BREAKER_RESET_AT): chuỗi lỗi trước bản sửa")
 
+    if not fail_breaker_n() and g.get("wait_why") == "fail breaker":
+        # Cầu dao đã tắt (FLOP_DIRECT_FAIL_BREAKER=0): gỡ khoản nghỉ toàn ví còn sót từ lúc nó còn bật.
+        g.pop("wait_until", None)
+        g.pop("wait_why", None)
+        log("[direct] cầu dao toàn ví đã tắt (FLOP_DIRECT_FAIL_BREAKER=0): gỡ khoản nghỉ còn sót")
+
     def done(outcome, **kw):
         out.update(outcome=outcome, **kw)
         g["last_outcome"], g["last_run"] = outcome, now
