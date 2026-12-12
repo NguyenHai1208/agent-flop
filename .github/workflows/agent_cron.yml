@@ -468,7 +468,11 @@ jobs:
           FLOP_DIRECT_NETWORK: ${{ vars.FLOP_DIRECT_NETWORK || 'testnet' }}
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}
           # RPC đọc nonce ví (gỡ sớm khoản giữ "không rõ kết quả"); trống = testnet.flop.network trên testnet.
-          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL }}
+          # 12/12: RPC chính thức tụt ~1 600 s so với chain, PublicNode ~3 s -> dùng PublicNode cho cả đọc (nonce, số dư, kiểm
+          # độ mới) lẫn CLI (`--rpc`) và lấy lại escrow. Đặt Repo Variable để đổi; https/wss phải cùng một nhà cung cấp.
+          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
+          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
+          FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
           FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS || '120000' }}
           # Chấm sức khoẻ miner qua explorer (mặc định bật; "off" = xoay vòng mù như cũ).

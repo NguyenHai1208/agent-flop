@@ -3894,3 +3894,18 @@ def test_escrow_all_off_keeps_the_fixed_escrow(monkeypatch):
     step({}, cli, balance_fn=lambda a: Decimal("10.49"), offers=[offer(min_escrow=5 * 10 ** 17)])
     run = cli.sessions()[0]["cmd"]
     assert run[run.index("--max-flop") + 1] == "0.5"
+
+
+def test_cli_rpc_override(monkeypatch):
+    import flop_direct as fd
+    monkeypatch.delenv("FLOP_DIRECT_CLI_RPC", raising=False)
+    monkeypatch.delenv("FLOP_DIRECT_RECOVER_RPC", raising=False)
+    assert fd.cli_rpc_args() == []
+    assert fd.recover_rpc("testnet") == "wss://testnet.flop.network"
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "https://not-wss.example")
+    assert fd.cli_rpc_args() == []
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
+    assert fd.cli_rpc_args() == ["--rpc", "wss://flop-testnet-rpc.publicnode.com"]
+    assert fd.recover_rpc("testnet") == "wss://flop-testnet-rpc.publicnode.com"
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER_RPC", "wss://other.example")
+    assert fd.recover_rpc("testnet") == "wss://other.example"

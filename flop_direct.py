@@ -1044,7 +1044,7 @@ def finalize_channels(channels, *, wkey, addr: str, network: str, runner, log=pr
             return {c: (False, "keys import") for c in channels}
         for cid in channels:
             base, ks = cli_command(work, [PASSWORD_ENV], name=f"flop-direct-{secrets.token_hex(6)}")
-            rc, so, se = runner(base + ["--network", network, "--rpc-timeout", str(rpc_ms), "--keystore", ks,
+            rc, so, se = runner(base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_ms), "--keystore", ks,
                                         "--password-env", PASSWORD_ENV, "--output", "agent", "channel", "finalize",
                                         cid], {PASSWORD_ENV: password}, 180 + rpc_ms // 1000)
             if rc == 0:
@@ -1075,9 +1075,24 @@ def recover_command(env_names):
     return cmd + [image]
 
 
+def cli_rpc() -> str:
+    """FLOP_DIRECT_CLI_RPC (wss://…): RPC mà CLI dùng thay RPC mặc định của --network (CLI `--rpc`). 12/12: RPC chính thức
+    testnet.flop.network tụt ~1 600 s so với chain trong khi PublicNode chỉ ~3 s -> SDK từ chối ký mọi lệnh chi (lệch
+    > 16 s). Trống / không phải wss -> '' (CLI dùng RPC mặc định của mạng)."""
+    v = _env("FLOP_DIRECT_CLI_RPC")
+    return v if v.startswith("wss://") else ""
+
+
+def cli_rpc_args() -> list:
+    v = cli_rpc()
+    return ["--rpc", v] if v else []
+
+
 def recover_rpc(network: str) -> str:
     v = _env("FLOP_DIRECT_RECOVER_RPC")
-    return v if v.startswith("wss://") else RECOVER_RPC.get(network, "")
+    if v.startswith("wss://"):
+        return v
+    return cli_rpc() or RECOVER_RPC.get(network, "")
 
 
 def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=print) -> dict:
@@ -2683,7 +2698,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
-            cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
+            cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
                           "--endpoint", m["endpoint"], "--prompt", prompt_i[:4000], "--max-flop", max_flop,
                           "--max-tokens", str(tokens)]
