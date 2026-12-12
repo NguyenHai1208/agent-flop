@@ -427,6 +427,7 @@ jobs:
           # FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng 200), thay cho FLOP_DIRECT_MAX_FLOP. 1 = dồn hết vào một phiên.
           # Thử N miner đầu FLOP_DIRECT_MINERS (top theo miner_rank) trước mọi miner khác; 0 = tắt.
           FLOP_DIRECT_PRIORITY_TOP: ${{ vars.FLOP_DIRECT_PRIORITY_TOP || '12' }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '2' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '2' }}
           FLOP_DIRECT_SPLIT_CAP: ${{ vars.FLOP_DIRECT_SPLIT_CAP }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.

@@ -4087,3 +4087,51 @@ def test_one_shot_reset_clears_miners_penalized_by_fee_refusals():
     cli = CLI()
     step(st, cli)
     assert st[fd.KEY][fd.FEE_RESET_TAG] == 1 and len(cli.sessions()) == 1
+
+
+def test_parallel_runs_two_sessions_at_once_with_two_miners(monkeypatch, three_miners):
+    import threading
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    both = threading.Barrier(2, timeout=5)        # chỉ qua được khi HAI phiên cùng đang chạy
+
+    class Par(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd:
+                both.wait()
+            return super().__call__(cmd, env, timeout)
+    cli, logs, st = Par(), [], {}
+    r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3), log=logs.append,
+             prompts=["Q one?", "Q two?"])
+    runs = [c["cmd"] for c in cli.sessions()]
+    assert r["outcome"] == "opened" and r["opened"] == 2 and len(set(cli.miners())) == 2
+    assert sorted(x[x.index("--max-flop") + 1] for x in runs) == ["20", "20"]
+    assert "attempt" not in st[fd.KEY] and len(st[fd.KEY]["pending"]) == 2
+    assert any("song song phiên 2/2" in x for x in logs)
+    prompts = [x[x.index("--prompt") + 1] for x in runs]
+    assert len(set(prompts)) == 2
+
+
+def test_parallel_handles_a_failed_and_an_ok_session(monkeypatch, three_miners):
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    bad = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": "miner refused"}))
+    cli, st = MultiCLI(by_miner={MINER: bad}), {}
+    r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
+    assert len(cli.sessions()) == 3 and r["opened"] == 2           # phiên lỗi -> thử miner thứ ba
+    assert int(st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_until"]) > NOW
+
+
+def test_attempt_list_from_a_killed_parallel_run_marks_both_miners():
+    st = {fd.KEY: {"attempt": [{"ts": NOW - 600, "network": "testnet", "miner": MINER, "escrow": "20", "span": 3000},
+                               {"ts": NOW - 590, "network": "testnet", "miner": M2, "escrow": "20", "span": 3000}]}}
+    alerts = []
+    step(st, CLI(), alerts=alerts)
+    ms = st[fd.KEY]["miners"]
+    assert int(ms[fd._mkey(MINER)]["unknown_until"]) > NOW and int(ms[fd._mkey(M2)]["unknown_until"]) > NOW
+    assert sum("NGẮT giữa phiên" in a for a in alerts) == 2
