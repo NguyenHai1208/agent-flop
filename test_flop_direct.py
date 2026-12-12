@@ -4042,3 +4042,28 @@ def test_escrow_split_new_money_starts_a_new_round(monkeypatch, three_miners):
     step(st, cli, balance_fn=lambda a: Decimal("100.5"), offers_fn=_offers_for(MINER, M2, M3))
     cmd = cli.sessions()[0]["cmd"]
     assert cmd[cmd.index("--max-flop") + 1] == "50.175"
+
+
+def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, three_miners):
+    monkeypatch.delenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", raising=False)
+    monkeypatch.delenv("FLOP_DIRECT_CLI", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    assert fd.max_fee_multiplier() == 80
+    cli = MultiCLI()
+    step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
+    env = cli.sessions()[0]["env"]
+    assert env["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and env["FLOP_MAX_FEE_MULTIPLIER"] == "80"
+    cmd = cli.sessions()[0]["cmd"]
+    if cmd[0] == "docker":
+        assert "NODE_OPTIONS" in cmd and "FLOP_MAX_FEE_MULTIPLIER" in cmd
+
+
+def test_fee_ceiling_off_and_clamped(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", "50")
+    assert fd.max_fee_multiplier() == 0 and fd.fee_ceiling_env(str(tmp_path), "/work") == {}
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", "500")
+    assert fd.max_fee_multiplier() == 100
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", "80")
+    env = fd.fee_ceiling_env(str(tmp_path), str(tmp_path))
+    assert (tmp_path / fd.FEE_HOOK_FILE).exists() and (tmp_path / fd.FEE_HOOK_LOADER).exists()
+    assert env["NODE_OPTIONS"] == f"--import={tmp_path}/{fd.FEE_HOOK_FILE}"

@@ -1136,6 +1136,58 @@ def recover_command(env_names):
     return cmd + [image]
 
 
+FEE_HOOK_FILE = "flop_fee_ceiling.mjs"
+FEE_HOOK_LOADER = "flop_fee_ceiling_hook.mjs"
+_FEE_HOOK_MAIN = """try {
+  const { register } = await import("node:module");
+  register("./%s", import.meta.url);
+} catch (e) {
+  process.stderr.write("[fee-ceiling] không cài được hook: " + (e && e.message) + "\\n");
+}
+""" % FEE_HOOK_LOADER
+_FEE_HOOK_LOADER = """const X = String(process.env.FLOP_MAX_FEE_MULTIPLIER || "").replace(/[^0-9]/g, "");
+const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
+export async function load(url, context, nextLoad) {
+  const r = await nextLoad(url, context);
+  if (!X || r.source == null) return r;
+  const src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
+  if (!RE.test(src)) return r;
+  RE.lastIndex = 0;
+  process.stderr.write("[fee-ceiling] trần hệ số phí " + X + "x (thay 50x) trong " + url.split("/").slice(-2).join("/") + "\\n");
+  return { ...r, source: src.replace(RE, "$1" + X + "n$2") };
+}
+"""
+
+
+def max_fee_multiplier() -> int:
+    """FLOP_DIRECT_MAX_FEE_MULTIPLIER (mặc định 80): trần hệ số phí của chain mà CLI chấp nhận khi MỞ phiên. SDK mặc định
+    50x (từ runtime 1014049) và CLI không có tham số đổi; 12/12 11:11Z testnet ở 51–54x nên mọi phiên bị từ chối
+    ("chain fee multiplier 51.3x exceeds ceiling 50x"). 0 hoặc 50 = để nguyên mặc định của SDK. Kẹp 1..100 (runtime
+    tự chặn ở 100x)."""
+    v = _env("FLOP_DIRECT_MAX_FEE_MULTIPLIER") or "80"
+    try:
+        n = int(float(v))
+    except ValueError:
+        return 80
+    return 0 if n in (0, 50) else max(1, min(100, n))
+
+
+def fee_ceiling_env(workdir: str, cli_dir: str) -> dict:
+    """Ghi hook ESM vào workdir (CLI thấy nó ở cli_dir) và trả biến môi trường để `node` nạp hook trước CLI: hook đổi
+    hằng 50x của SDK thành trần đã đặt khi nạp module. {} khi để nguyên mặc định."""
+    n = max_fee_multiplier()
+    if not n:
+        return {}
+    try:
+        with open(os.path.join(workdir, FEE_HOOK_FILE), "w", encoding="utf-8") as f:
+            f.write(_FEE_HOOK_MAIN)
+        with open(os.path.join(workdir, FEE_HOOK_LOADER), "w", encoding="utf-8") as f:
+            f.write(_FEE_HOOK_LOADER)
+    except OSError:
+        return {}
+    return {"NODE_OPTIONS": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}", "FLOP_MAX_FEE_MULTIPLIER": str(n)}
+
+
 def cli_rpc() -> str:
     """FLOP_DIRECT_CLI_RPC (wss://…): RPC mà CLI dùng thay RPC mặc định của --network (CLI `--rpc`). 12/12: RPC chính thức
     testnet.flop.network tụt ~1 600 s so với chain trong khi PublicNode chỉ ~3 s -> SDK từ chối ký mọi lệnh chi (lệch
@@ -2848,6 +2900,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 dargs = ("--add-host", "host.docker.internal:host-gateway")
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
+            env_run.update(fee_ceiling_env(work, work if _env("FLOP_DIRECT_CLI") else "/work"))
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
