@@ -253,13 +253,13 @@ BUSY = (503, {"success": False, "reason": "faucet_busy", "queue": "busy"}, {"Ret
 
 def test_burst_retries_the_same_nonce_then_waits_from_the_start_of_the_burst():
     sent, naps = [], []
-    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 20, sent), sleep=naps.append, log=lambda *_: None)
-    assert len(sent) == 20 and len({b["nonce"] for _, b in sent}) == 1
-    assert naps == [20] * 19
-    assert out == "retry:503:faucet_busy:burst20" and rec["nonce"] == sent[0][1]["nonce"]
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 15, sent), sleep=naps.append, log=lambda *_: None)
+    assert len(sent) == 15 and len({b["nonce"] for _, b in sent}) == 1
+    assert naps == [20] * 14
+    assert out == "retry:503:faucet_busy:burst15" and rec["nonce"] == sent[0][1]["nonce"]
     assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BUSY_WAIT_SEC            # đợt sau bắt đầu 20 phút sau đầu đợt
     rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 600, _get(), _post([], sent), sleep=naps.append)
-    assert out2 == "wait" and len(sent) == 20                              # chưa tới đợt sau: không gửi gì
+    assert out2 == "wait" and len(sent) == 15                              # chưa tới đợt sau: không gửi gì
 
 
 def test_burst_stops_when_granted_and_keeps_the_nonce_it_was_using():
@@ -397,14 +397,14 @@ def test_no_async_flag_when_chain_does_not_advertise_it():
 
 def test_faucet_queue_busy_signs_a_higher_nonce_but_edge_busy_keeps_it():
     sent = []
-    inner = (503, {"success": False, "reason": "faucet_busy", "retryAfterSeconds": 600}, None)
+    inner = (503, {"success": False, "reason": "faucet_busy", "retryAfterSeconds": 900}, None)
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([inner], sent), sleep=lambda s: None,
                                log=lambda *_: None)
     assert out.startswith("retry:503:faucet_busy") and rec["nonce"] is None
     rec2, _, _ = fac.run_step(rec, KEY, ADDR, NOW + 1300, _get(), _post([inner], sent), sleep=lambda s: None,
                               log=lambda *_: None)
     assert int(sent[1][1]["nonce"]) > int(sent[0][1]["nonce"])
-    edge = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 600}, None)
+    edge = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 900}, None)
     rec3, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([edge], []), sleep=lambda s: None, log=lambda *_: None)
     assert rec3["nonce"]
 
@@ -469,3 +469,13 @@ def test_ledger_sums_direct_spends_after_a_timestamp(tmp_path, monkeypatch):
     tm.record_direct_spend("8.5", "inference-session direct m", "0x" + "a" * 64, escrow="10", path=p, log=lambda *a: None)
     assert tm.direct_spent_since(0, path=p) == tm.Decimal("8.5")
     assert tm.direct_spent_since(4102444800, path=p) == 0
+
+
+
+def test_burst_keeps_going_through_a_short_retry_after():
+    """Faucet bận kèm Retry-After 60 s: trước đây dừng ngay ở lượt 1 (burst1) -> GitHub chỉ gửi 1 lần / 20 phút."""
+    sent, naps = [], []
+    busy60 = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 60}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy60] * 15, sent), sleep=naps.append,
+                               log=lambda *_: None)
+    assert len(sent) == 15 and naps == [20] * 14 and out.startswith("retry:503:faucet_busy:burst15")
