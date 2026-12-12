@@ -4135,3 +4135,43 @@ def test_attempt_list_from_a_killed_parallel_run_marks_both_miners():
     ms = st[fd.KEY]["miners"]
     assert int(ms[fd._mkey(MINER)]["unknown_until"]) > NOW and int(ms[fd._mkey(M2)]["unknown_until"]) > NOW
     assert sum("NGẮT giữa phiên" in a for a in alerts) == 2
+
+
+def test_parallel_wait_recovers_expired_channel_mid_run(monkeypatch, three_miners):
+    """Lượt song song dài không còn giữ cọc kênh treo khác: trong lúc chờ, agent thử timeout kênh đã quá hạn."""
+    import threading
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setattr(fd, "MID_RECOVER_POLL_SEC", 0.01)
+    recovered = threading.Event()
+    old = "0x" + "ab" * 32
+
+    class Par(MultiCLI):
+        recover_calls = []
+
+        def __call__(self, cmd, env, timeout):
+            if "--entrypoint" in cmd:
+                self.recover_calls.append(env.get("FLOP_RECOVER_CHANNELS"))
+                recovered.set()
+                return 0, "\n".join([json.dumps({"channel": old, "state": "open", "action": "timeout", "ok": True,
+                                                 "tx": "0xt9", "refunded": "1"}), json.dumps({"done": True})]), ""
+            if "session" in cmd:
+                assert recovered.wait(5)                     # phiên chỉ xong SAU khi đã lấy lại cọc kênh cũ
+            return super().__call__(cmd, env, timeout)
+    t = [1000.0]
+
+    def clock():
+        t[0] += 60
+        return t[0]
+    st = {fd.KEY: {"pending": [{"channel": old, "ts": NOW - 3000, "network": "testnet", "miner": M3,
+                                "max_flop": "12", "error": "quá 2820s", "rec_at": NOW}]}}
+    logs = []
+    cli = Par()
+    r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2), log=logs.append,
+             prompts=["Q one?", "Q two?"], clock=clock)
+    assert r["opened"] == 2 and cli.recover_calls == [old]
+    p = [x for x in st[fd.KEY]["pending"] if x["channel"] == old][0]
+    assert p["rec_tx"] == "0xt9"
+    assert any("giữa lượt: thử lấy lại escrow 1 kênh" in x for x in logs)
