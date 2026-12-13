@@ -4376,3 +4376,11 @@ def test_offer_refusal_wait_for_404_and_paused():
     assert fd.offer_refusal_wait('HTTP 404 {"error":"not found"}')[0] == 6 * 3600
     assert fd.offer_refusal_wait('HTTP 503 {"error":"miner_temporarily_paused"}')[0] == 300
     assert fd.offer_refusal_wait('HTTP 503 {"error":"miner_standby","code":"no_legal_capacity"}')[0] == 180
+
+
+def test_prefer_tiers_split_on_pipe(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", "5AAAAAAA 5BBBBBBB | 5CCCCCCC |  | 5DDDDDDD")
+    assert fd.prefer_tiers() == [("5AAAAAAA", "5BBBBBBB"), ("5CCCCCCC",), ("5DDDDDDD",)]
+    assert fd.prefer_miners() == ("5AAAAAAA", "5BBBBBBB", "5CCCCCCC", "5DDDDDDD")
+    tiers = fd.prefer_tiers()
+    assert fd.prefer_tier("5CCCCCCCxyz", tiers) == 1 and fd.prefer_tier("5Zzzzzzz", tiers) == -1

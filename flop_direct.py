@@ -544,14 +544,33 @@ BIG_ESCROW_MIN = Decimal("2")      # ngưỡng "cọc lớn" tối thiểu khi c
 HIGH_PAID_RATE = 0.75              # nhóm ưu tiên số 1: PAID >= 75% kênh cọc lớn (mọi agent)
 
 
+def prefer_tiers() -> list:
+    """FLOP_DIRECT_PREFER_MINERS theo BẬC, ngăn bằng "|": bậc trước được thử hết (trừ miner hỏng/đang nghỉ) rồi mới tới
+    bậc sau. Trong một bậc: địa chỉ (hoặc 8+ ký tự đầu) ngăn bằng dấu phẩy / khoảng trắng, xếp theo sức khoẻ."""
+    out = []
+    for part in _env("FLOP_DIRECT_PREFER_MINERS").split("|"):
+        t = tuple(x for x in re.split(r"[\s,;]+", part) if len(x) >= 8)
+        if t:
+            out.append(t)
+    return out
+
+
 def prefer_miners() -> tuple:
-    """FLOP_DIRECT_PREFER_MINERS: địa chỉ (hoặc 8+ ký tự đầu) các miner được thử TRƯỚC mọi nhóm khác (kể cả nhóm cọc
-    lớn + PAID cao và miner vừa PAID với ví), trừ miner đang hỏng/đang nghỉ. Ngăn bằng dấu phẩy hoặc khoảng trắng."""
-    return tuple(x for x in re.split(r"[\s,;]+", _env("FLOP_DIRECT_PREFER_MINERS")) if len(x) >= 8)
+    """Mọi miner ưu tiên (gộp các bậc): được thử TRƯỚC mọi nhóm khác (kể cả nhóm cọc lớn + PAID cao và miner vừa PAID
+    với ví), trừ miner đang hỏng/đang nghỉ."""
+    return tuple(x for t in prefer_tiers() for x in t)
 
 
 def _is_preferred(miner: str, prefer) -> bool:
     return any(str(miner).startswith(p) for p in prefer)
+
+
+def prefer_tier(miner: str, tiers) -> int:
+    """Chỉ số bậc ưu tiên của miner (0 = bậc đầu); -1 = không ưu tiên."""
+    for i, t in enumerate(tiers):
+        if _is_preferred(miner, t):
+            return i
+    return -1
 
 
 def offer_refusal_wait(why: str) -> tuple:
@@ -2937,21 +2956,22 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             except (TypeError, ValueError, IndexError):
                 return False
 
-        prefer = prefer_miners()
+        tiers = prefer_tiers()
 
         def _group(m):
             if _bad(m):
                 return 2
-            if _is_preferred(m["miner"], prefer):
-                return -1                                   # FLOP_DIRECT_PREFER_MINERS: thử trước mọi nhóm khác
+            ti = prefer_tier(m["miner"], tiers)
+            if ti >= 0:
+                return -100 + ti                            # FLOP_DIRECT_PREFER_MINERS: thử trước mọi nhóm khác, theo bậc
             o = _order(m)                                   # đọc sức khoẻ + tỉ lệ PAID của miner trước khi xét nhóm
             hi = tuple(o[:2]) == (0, 0) and not int(mstate(m).get("fail_streak") or 0) and _high(m)
             top = bool(n_top) and pos.get(_mkey(m["miner"]), n_top) < n_top
             return 0 if hi else (1 if top else 2)
         rr.sort(key=lambda m: (_group(m), _order(m)))
     elif prefer_miners():
-        prefer = prefer_miners()
-        rr.sort(key=lambda m: 0 if _is_preferred(m["miner"], prefer) else 1)
+        tiers = prefer_tiers()
+        rr.sort(key=lambda m: (lambda t: t if t >= 0 else len(tiers))(prefer_tier(m["miner"], tiers)))
     elif priority_top():
         n_top = priority_top()
         pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
