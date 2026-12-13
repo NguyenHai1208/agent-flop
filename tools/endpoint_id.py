@@ -35,7 +35,19 @@ def main():
         try:
             st, txt = get(page)
             print(f"== {page} HTTP {st} ({len(txt)} ký tự)")
-            print(txt[:6000])
+            try:
+                d = json.loads(txt)
+            except ValueError:
+                d = None
+            if isinstance(d, dict) and isinstance(d.get("miners"), list):
+                print(f"updated={d.get('updated')} feeMultiplier={d.get('feeMultiplier')} indexer={d.get('indexerUrl')}")
+                for m in d["miners"]:
+                    if isinstance(m, dict):
+                        print("MINER " + " ".join(str(m.get(k)) for k in (
+                            "name", "miner", "endpoint", "model", "ready", "gasPaused", "capacity_free_slots",
+                            "in_progress", "latencyMs", "minEscrowFlop", "maxDurationSeconds")))
+            else:
+                print(txt[:6000])
         except Exception as e:
             print(f"== {page} LỖI {e!r}"[:300])
     keys = {"miner", "minerAddress", "miner_address", "address", "account", "model", "modelId", "is_ready", "ready",
