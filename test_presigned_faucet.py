@@ -559,3 +559,12 @@ def test_home_burst_only_in_its_slot_and_retries_at_the_next_slot(monkeypatch):
     assert out == "busy-retry-later" and 120 + sum(naps) <= 600 - fac.SLOT_END_MARGIN_SEC
     assert len(sent) == len(naps) + 1 <= sp.TRIES
     assert st["next_ts"] == DAY0 + 20 * 3600 + 2400
+
+
+def test_ip_lookup_failure_is_retried_before_skipping_the_slot():
+    answers, naps, logs = [set(), set(), {"171.229.24.212"}], [], []
+    cur = sp.public_ips_retry(get_ips=lambda: answers.pop(0), sleep=naps.append, log=logs.append)
+    assert cur == {"171.229.24.212"} and naps == [sp.IP_RETRY_PAUSE_SEC] * 2 and len(logs) == 2
+    naps = []
+    assert sp.public_ips_retry(get_ips=lambda: set(), sleep=naps.append, log=lambda m: None) == set()
+    assert len(naps) == sp.IP_RETRY_TRIES - 1

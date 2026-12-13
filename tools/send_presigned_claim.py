@@ -394,6 +394,25 @@ def public_ips(get=None) -> set:
     return out
 
 
+IP_RETRY_TRIES = 5
+IP_RETRY_PAUSE_SEC = 15
+
+
+def public_ips_retry(get_ips=None, sleep=time.sleep, log=print) -> set:
+    """Như public_ips nhưng KHÔNG HỎI ĐƯỢC (mạng chưa sẵn sàng, vd. máy vừa thức dậy / proxy chập chờn) thì thử lại vài
+    lần cách 15 s, để không lỡ cả khung 20 phút (13/12 21:21Z: hỏi IP thất bại một lần -> bỏ khung 21:20Z)."""
+    get_ips = get_ips or public_ips
+    for i in range(IP_RETRY_TRIES):
+        cur = get_ips()
+        if cur:
+            return cur
+        if i < IP_RETRY_TRIES - 1:
+            log(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} chưa hỏi được IP công khai — thử lại sau "
+                f"{IP_RETRY_PAUSE_SEC}s ({i + 1}/{IP_RETRY_TRIES})")
+            sleep(IP_RETRY_PAUSE_SEC)
+    return set()
+
+
 def allowed_ips(path: Path) -> set:
     import ipaddress
     try:
@@ -595,7 +614,7 @@ def main(argv=None):
     _migrate_refill(state)                            # trước kiểm IP: lịch 24 giờ cũ không được làm bỏ qua bước ghim IP
     allow = allowed_ips(ipf)
     if allow and time.time() >= int(state.get("next_ts") or 0):
-        cur = public_ips()
+        cur = public_ips_retry()
         if not cur & allow:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} sai IP: máy đang ra mạng bằng "
                   f"{', '.join(sorted(cur)) or '(không hỏi được)'} — chỉ gửi từ {', '.join(sorted(allow))}. Không gửi lượt này.")
