@@ -278,7 +278,7 @@ def test_burst_stops_at_a_cloudflare_block_keeping_the_nonce():
                                log=lambda *_: None)
     assert out == "edge-rate-limited:429" and len(sent) == 2
     assert rec["nonce"] == sent[0][1]["nonce"]                             # faucet chưa thấy yêu cầu: giữ nonce
-    assert rec["next_ts"] == int(NOW) + 20 + 3600 + fac.EDGE_MARGIN_SEC
+    assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BURST_PAUSE_SEC + 3600 + fac.EDGE_MARGIN_SEC
 
 
 def test_refusal_inside_a_burst_is_final_and_never_looped():
