@@ -4,6 +4,13 @@ name: rpc-probe
 # Không checkout secret, không dùng seed; chỉ đọc mã repo.
 on:
   workflow_dispatch:
+    inputs:
+      host:
+        description: 'RPC cho phần thử websocket (không https://)'
+        default: 'testnet.flop.network'
+      compare:
+        description: 'So sánh genesis + block đã chốt giữa các RPC (ngăn dấu cách)'
+        default: 'flop-testnet-rpc.publicnode.com flop.rpc.testnet.cumulo.me testnet.flop.network'
 
 permissions:
   contents: read
@@ -17,4 +24,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Probe testnet RPC
+        env:
+          PROBE_HOST: ${{ inputs.host }}
+          PROBE_COMPARE: ${{ inputs.compare }}
+          PROBE_TRIES: '2'
         run: python3 tools/rpc_probe.py

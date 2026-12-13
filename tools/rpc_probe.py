@@ -103,11 +103,49 @@ def trace():
         return f"trace lỗi: {e!r}"[:200]
 
 
+def rpc_call(host, method, params=None):
+    req = urllib.request.Request(f"https://{host}/", data=json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode(),
+        headers={"User-Agent": UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode()).get("result")
+
+
+def chain_report(host):
+    """Genesis + block mới nhất + block đã chốt (finalized) của một RPC qua HTTP."""
+    t = time.time()
+    try:
+        gen = rpc_call(host, "chain_getBlockHash", [0])
+        best = int(rpc_call(host, "chain_getHeader")["number"], 16)
+        fin = int(rpc_call(host, "chain_getHeader", [rpc_call(host, "chain_getFinalizedHead")])["number"], 16)
+        return {"host": host, "genesis": gen, "best": best, "fin": fin, "sec": round(time.time() - t, 2)}
+    except Exception as e:
+        return {"host": host, "error": repr(e)[:200], "sec": round(time.time() - t, 2)}
+
+
+def compare(hosts, rounds=3):
+    want = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+    for i in range(rounds):
+        rows = [chain_report(h) for h in hosts]
+        top = max((r.get("fin") or 0) for r in rows)
+        for r in rows:
+            if "error" in r:
+                print(f"[{i + 1}] {r['host']}: LỖI sau {r['sec']}s {r['error']}")
+                continue
+            print(f"[{i + 1}] {r['host']}: genesis {'ĐÚNG' if r['genesis'] == want else 'SAI ' + str(r['genesis'])} "
+                  f"best={r['best']} finalized={r['fin']} (chậm hơn RPC tốt nhất {top - r['fin']} block, "
+                  f"best-finalized={r['best'] - r['fin']}) trả lời {r['sec']}s")
+        time.sleep(10)
+
+
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+    hosts = [h.strip() for h in os.environ.get("PROBE_COMPARE", "").split() if h.strip()]
+    if hosts:
+        compare(hosts)
     print(trace())
     ok = 0
     for i in range(TRIES):
