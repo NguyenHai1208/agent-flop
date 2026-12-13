@@ -60,6 +60,9 @@ TRANSIENT_WAIT = 900
 # Cloudflare 429 và bắt nghỉ 1 giờ. Nhịp này có thể chạm ngưỡng đó; khi bị 429, script GIỮ nonce và nghỉ đúng thời gian
 # chặn (EDGE_LIMIT_WAIT + biên) rồi mới gửi lại — không bao giờ gửi tiếp khi đang bị chặn.
 BUSY_WAIT = 1200
+# Khung giờ của máy nhà (13/12): chỉ BẮT ĐẦU đợt ở phút :00-:05, :20-:25, :40-:45 UTC và xong trước :10/:30/:50 — khung
+# :10/:30/:50 là của agent GitHub, hai bên không xin cùng lúc. Đổi: biến môi trường FAUCET_SLOT_OFFSET_MIN (0-19, "off" tắt).
+SLOT_OFFSET_MIN = fac.HOME_SLOT_OFFSET_MIN
 # Luật faucet 11/12: cấp lại = 2 x số đã chi qua kênh compute (tối thiểu 10, trần 1000/ví/24 giờ), KHÔNG còn chờ 24 giờ:
 # đã chi >= 0.425 FLOP kể từ lần cấp trước là xin lại được. Sau một lần cấp chỉ chờ REFILL_WAIT (đúng nhịp khung ký sẵn
 # 20 phút) và chỉ gửi khi explorer thấy ví đã tự gửi giao dịch (mở kênh) sau lần cấp đó — chưa chi thì không gửi, để
@@ -243,6 +246,12 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
                     return val
             elif kind == "done":
                 return val
+    slot = fac.slot_offset("FAUCET_SLOT_OFFSET_MIN", SLOT_OFFSET_MIN)
+    slot_ok, slot_left, slot_next = fac.slot_info(now, slot)
+    if not slot_ok:
+        state["next_ts"] = int(now) + slot_next          # ngoài khung của máy nhà (khung kia của GitHub): hẹn đầu khung sau
+        return "wait-slot"
+    tries = fac.slot_tries(TRIES, PAUSE_SEC, slot_left)
     try:
         cs, chain = get(f"{base}/chain")
         ls, lim = get(f"{base}/limits")
@@ -271,7 +280,7 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
     state["pending"] = c["nonce"]
     queued = False
     slept = 0                                           # giây đã ngủ trong lượt (giờ thật = now + slept)
-    for i in range(TRIES):
+    for i in range(tries):
         try:
             req = {"address": addr, "nonce": c["nonce"], "signature": c["signature"]}
             if use_async:
@@ -328,8 +337,8 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             state.setdefault("used", []).append(c["nonce"])
             state.pop("pending", None)
             nxt = pick(doc, state, now + slept)
-            if nxt is not None and int(nxt["nonce"]) > int(c["nonce"]) and i < TRIES - 1 and (wait or 0) <= PAUSE_SEC:
-                log(f"[{i + 1}/{TRIES}] faucet {reason} — nonce cũ hỏng, chờ {PAUSE_SEC}s rồi dùng chữ ký nonce mới")
+            if nxt is not None and int(nxt["nonce"]) > int(c["nonce"]) and i < tries - 1 and (wait or 0) <= PAUSE_SEC:
+                log(f"[{i + 1}/{tries}] faucet {reason} — nonce cũ hỏng, chờ {PAUSE_SEC}s rồi dùng chữ ký nonce mới")
                 sleep(PAUSE_SEC)
                 slept += PAUSE_SEC
                 c = nxt
@@ -340,8 +349,8 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             return f"retry-new-nonce:{st}:{reason}"
         if st >= 500 or st == 0 or reason in ("retry_later", "indexer_unavailable", "grant_pending", "faucet_busy",
                                               "daily_cap"):
-            log(f"[{i + 1}/{TRIES}] faucet bận ({st} {detail}) — chờ {PAUSE_SEC}s, giữ nguyên nonce")
-            if i < TRIES - 1:
+            log(f"[{i + 1}/{tries}] faucet bận ({st} {detail}) — chờ {PAUSE_SEC}s, giữ nguyên nonce")
+            if i < tries - 1:
                 sleep(PAUSE_SEC)
                 slept += PAUSE_SEC
             continue
@@ -359,7 +368,8 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         state["next_ts"] = now + (max(60, wait) if wait is not None else (3600 if st == 429 else fac.REFUSE_MIN))
         state["last_refusal"] = f"{st}:{reason}"
         return f"refused:{st}:{reason}"
-    state["next_ts"] = now + BUSY_WAIT                # vẫn bận sau ~5 phút: lượt lịch sau thử lại CÙNG nonce
+    # Vẫn bận sau cả đợt: lượt lịch sau thử lại CÙNG nonce — đúng đầu khung kế tiếp của máy nhà (không lịch khung: 20 phút).
+    state["next_ts"] = now + (slot_next if slot is not None else BUSY_WAIT)
     return "busy-retry-later"
 
 

@@ -12,6 +12,12 @@ import flop_agent_claim as fac
 import flop_gateway
 
 
+@pytest.fixture(autouse=True)
+def _no_slot(monkeypatch):
+    """Các test cũ dùng giờ bất kỳ: tắt lịch khung giờ của máy nhà; test khung giờ tự bật lại."""
+    monkeypatch.setenv("FAUCET_SLOT_OFFSET_MIN", "off")
+
+
 def _load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / "tools" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
@@ -536,3 +542,20 @@ def test_old_24h_schedule_is_dropped_once_for_refill_rules():
     assert out != "wait" and st["refill_rules"] == 1
     st2 = {"refill_rules": 1, "last_ok_ts": ok, "next_ts": ok + fac.DAY + 120}
     assert sp.run(_doc(), st2, DAY0 + 20 * 3600, get=None, post=None, txs_fn=None) == "wait"
+
+
+def test_home_burst_only_in_its_slot_and_retries_at_the_next_slot(monkeypatch):
+    monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN")
+    calls, st = [], {}
+    # 20:10Z là khung của GitHub: máy nhà không gọi faucet, hẹn đúng đầu khung sau (20:20Z).
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600 + 600, get=lambda u: calls.append(u) or _get(u), post=None,
+                 txs_fn=lambda a: [])
+    assert out == "wait-slot" and not calls and st["next_ts"] == DAY0 + 20 * 3600 + 1200
+    # 20:22Z: đợt chạy, xong trước 20:30Z (khung GitHub), lần sau đúng 20:40Z.
+    sent, naps, st = [], [], {}
+    now = DAY0 + 20 * 3600 + 1320
+    out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy", "queue": "busy"})] * sp.TRIES, sent),
+                 txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None)
+    assert out == "busy-retry-later" and 120 + sum(naps) <= 600 - fac.SLOT_END_MARGIN_SEC
+    assert len(sent) == len(naps) + 1 <= sp.TRIES
+    assert st["next_ts"] == DAY0 + 20 * 3600 + 2400

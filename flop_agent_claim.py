@@ -102,6 +102,43 @@ def burst_config() -> tuple:
     return tries, pause, max(wait, tries * pause + 60)
 
 
+# Lịch xin theo KHUNG GIỜ (13/12): GitHub và máy nhà không xin cùng lúc. Chu kỳ 20 phút tính theo giờ UTC; mỗi bên chỉ
+# BẮT ĐẦU một đợt trong SLOT_START_MIN phút đầu khung của mình và phải XONG trong SLOT_LEN_MIN phút. Mặc định máy nhà
+# khung :00/:20/:40, GitHub khung :10/:30/:50 -> hai đợt nối tiếp, không chồng nhau.
+SLOT_PERIOD_SEC = 1200
+SLOT_START_MIN = 5
+SLOT_LEN_MIN = 10
+SLOT_END_MARGIN_SEC = 20
+GITHUB_SLOT_OFFSET_MIN = 10
+HOME_SLOT_OFFSET_MIN = 0
+
+
+def slot_offset(env: str, default: int):
+    """Phút lệch của khung (0..19) từ biến môi trường; "off"/"none" = tắt lịch khung (None)."""
+    raw = os.environ.get(env, "").strip().lower()
+    if raw in ("off", "none", "no", "false", "-1"):
+        return None
+    try:
+        return int(raw) % 20 if raw else default
+    except ValueError:
+        return default
+
+
+def slot_info(now: float, offset_min) -> tuple:
+    """(được bắt đầu đợt không, giây còn lại để đợt xong, giây tới đầu khung kế tiếp). offset None = không giới hạn."""
+    if offset_min is None:
+        return True, 10 ** 9, 0
+    m = int(now - offset_min * 60) % SLOT_PERIOD_SEC
+    can = m < SLOT_START_MIN * 60
+    left = SLOT_LEN_MIN * 60 - SLOT_END_MARGIN_SEC - m
+    return can, left, SLOT_PERIOD_SEC - m
+
+
+def slot_tries(tries: int, pause: int, left: int) -> int:
+    """Số lượt tối đa để đợt (lượt đầu + (n-1) lần nghỉ) xong trước hết khung."""
+    return max(1, min(tries, 1 + max(0, left) // max(1, pause)))
+
+
 def expected_genesis() -> str:
     return (os.environ.get("FLOP_FAUCET_TESTNET_GENESIS", "").strip() or DEFAULT_GENESIS).lower()
 
@@ -344,6 +381,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             elif r[0] != "lost":
                 return r
 
+    slot = slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN) if sleep is not None else None
+    slot_ok, slot_left, slot_next = slot_info(now_i, slot)
+    if not slot_ok:
+        return rec, "wait-slot", None                  # ngoài khung của GitHub (khung kia là của máy nhà): không gửi
     try:
         cs, chain = http_get(f"{base}/chain")
         ls, lim = http_get(f"{base}/limits")
@@ -367,6 +408,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     use_async = chain.get("asyncClaims") is True and http_status is not None
     wrapped = rec.get("variant") == "wrapped"
     tries, pause, busy_wait = burst_config() if sleep is not None else (1, 0, 0)
+    if slot is not None:
+        tries = slot_tries(tries, pause, slot_left)    # đợt phải xong trước khung của máy nhà
+        busy_wait = slot_next                          # đợt sau: đúng đầu khung kế tiếp của GitHub
     busy_n = slept = 0
     sig_tries = 0
     while sig_tries < 2:

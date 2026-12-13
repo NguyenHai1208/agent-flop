@@ -1,3 +1,4 @@
+import pytest
 """Làn agent của faucet testnet (flop_agent_claim): kiểm mạng trước khi ký, đúng chuỗi ký, giữ nonce khi chưa có
 kết quả cuối, thử bản <Bytes> đúng một lần, không gõ lặp khi bị từ chối."""
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -8,6 +9,12 @@ KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 ADDR = "5CFP215CEbCtDduwG1Nzu5rmYXKfHc47wSATUi1oRvrkQnUP"
 GEN = fac.DEFAULT_GENESIS
 NOW = 1_795_600_000.0
+
+
+@pytest.fixture(autouse=True)
+def _no_slot(monkeypatch):
+    """Các test cũ dùng NOW bất kỳ: tắt lịch khung giờ; test khung giờ tự bật lại."""
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "off")
 CHAIN = {"network": "testnet", "genesisHash": GEN}
 LIMITS = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims", "grantFlop": 10}}}
 
@@ -479,3 +486,52 @@ def test_burst_keeps_going_through_a_short_retry_after():
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy60] * 15, sent), sleep=naps.append,
                                log=lambda *_: None)
     assert len(sent) == 15 and naps == [25] * 14 and out.startswith("retry:503:faucet_busy:burst15")
+
+
+def test_slot_info_github_and_home_windows_never_overlap():
+    base = 1_795_599_600                                   # bội số của 1200 s (đầu khung :00/:20/:40 UTC)
+    assert base % fac.SLOT_PERIOD_SEC == 0
+    for sec in range(0, fac.SLOT_PERIOD_SEC, 10):
+        home_ok, home_left, _ = fac.slot_info(base + sec, fac.HOME_SLOT_OFFSET_MIN)
+        gh_ok, gh_left, _ = fac.slot_info(base + sec, fac.GITHUB_SLOT_OFFSET_MIN)
+        assert not (home_ok and gh_ok)
+        if home_ok:                                        # đợt máy nhà bắt đầu lúc này phải xong trước khung GitHub
+            assert sec + home_left <= 600
+        if gh_ok:
+            assert (sec - 600) + gh_left <= 600
+    assert fac.slot_info(base + 600, 10)[0] and not fac.slot_info(base + 900, 10)[0]
+    assert fac.slot_info(base + 900, 10)[2] == 900         # tới đầu khung kế tiếp (:30)
+    assert fac.slot_info(base + 5, None) == (True, 10 ** 9, 0)
+
+
+def test_slot_tries_caps_the_burst_to_end_inside_the_window():
+    assert fac.slot_tries(15, 25, 580) == 15
+    assert fac.slot_tries(15, 25, 280) == 12
+    assert fac.slot_tries(15, 25, 0) == 1
+
+
+def test_slot_offset_env(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "off")
+    assert fac.slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", 10) is None
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "15")
+    assert fac.slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", 10) == 15
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN")
+    assert fac.slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", 10) == 10
+
+
+def test_github_burst_only_starts_in_its_slot_and_next_burst_is_the_next_slot(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN")
+    base = 1_795_599_600
+    priv = Ed25519PrivateKey.generate()
+    calls, sent = [], []
+    # Phút :05 (khung máy nhà vừa xong): KHÔNG gọi faucet, không đổi hẹn.
+    rec, out, _ = fac.run_step({}, priv, "5Addr", base + 300, _get(calls=calls), _post([], sent), sleep=lambda s: None)
+    assert out == "wait-slot" and not calls and not sent and "next_ts" not in rec
+    # Phút :14 (cuối cửa bắt đầu của GitHub): đợt bị cắt bớt để xong trước :20, đợt sau đúng :30.
+    busy = (503, {"error": "busy", "reason": "faucet_busy", "queue": "busy"}, {})
+    naps = []
+    rec, out, _ = fac.run_step({}, priv, "5Addr", base + 840, _get(), _post([busy] * 30, sent), sleep=naps.append)
+    assert out.startswith("retry:503:faucet_busy:burst")
+    assert 840 + sum(naps) <= 1200 - fac.SLOT_END_MARGIN_SEC
+    assert len(sent) == len(naps) + 1 < fac.DEFAULT_BURST_TRIES
+    assert rec["next_ts"] == base + 1800

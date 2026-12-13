@@ -3807,7 +3807,8 @@ def _claim_wallet_txs(addr):
     return d if isinstance(d, list) else []
 
 
-MID_CLAIM_SEC = 300   # giữa lượt mua trực tiếp: gọi bước faucet tối đa 5 phút một lần (bước tự giữ nhịp đợt 20 phút)
+MID_CLAIM_SEC = 60    # giữa lượt mua trực tiếp: gọi bước faucet tối đa mỗi phút (rẻ: ngoài giờ/khung thì không gọi mạng),
+                      # để không lỡ cửa 5 phút đầu khung :10/:30/:50 của GitHub
 
 
 def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
@@ -3839,7 +3840,7 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
                                            _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
                                            sleep=time.sleep if now is None else None, http_status=_claim_http_status,
                                            spent_since=spent)
-        if outcome == "wait":
+        if outcome in ("wait", "wait-slot"):
             return outcome
         print(f"[claim] faucet testnet: {outcome}")
         if alert:
@@ -6099,7 +6100,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
                 return
             _mid_claim["at"] = time.time()
             out = testnet_claim_step(state, private_key)
-            if out not in ("wait", "off"):
+            if out not in ("wait", "wait-slot", "off"):
                 print(f"[direct] giữa lượt: xin faucet -> {out}")
 
         r = flop_direct.run_step(
