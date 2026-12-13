@@ -3362,9 +3362,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
             cli_dir = work if _env("FLOP_DIRECT_CLI") else "/work"
-            turn_env = turn_timeout_env(work, cli_dir)   # mọi phiên: chờ miner trả lời mỗi lượt lâu hơn 60 s
             hook_env = fee_ceiling_env(work, cli_dir)    # chỉ dùng khi CLI từ chối vì phí > 50x
-            env_run.update(turn_env)
+            if hook_env:                                 # lần chạy lại với SDK vá: chờ mỗi lượt lâu hơn luôn
+                hook_env.update({k: v for k, v in turn_timeout_env(work, cli_dir).items() if k != "NODE_OPTIONS"})
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
@@ -3403,7 +3403,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
-            sess_runner = _fee_fallback_runner(runner, hook_env, log, keep=turn_env)
+            sess_runner = _fee_fallback_runner(runner, hook_env, log)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:
                 g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1     # phiên song song kế tiếp: đề khác
