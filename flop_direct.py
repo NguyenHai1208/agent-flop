@@ -1182,7 +1182,7 @@ _FEE_HOOK_MAIN = """try {
 _FEE_HOOK_LOADER = """const X = String(process.env.FLOP_MAX_FEE_MULTIPLIER || "").replace(/[^0-9]/g, "");
 const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
-const RT = /(DEFAULT_TURN_TIMEOUT_MS\\s*=\\s*)60_?000\\b/g;
+const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
   if ((!X && !T) || r.source == null) return r;
