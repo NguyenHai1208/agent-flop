@@ -1,0 +1,30 @@
+name: endpoint-id
+
+# Chạy tay: đọc /session/info công khai của các endpoint miner để lấy địa chỉ miner + model (thêm miner vào danh sách).
+# Chỉ đọc — không seed, không mở kênh.
+on:
+  workflow_dispatch:
+    inputs:
+      endpoints:
+        description: 'Endpoint miner (ngăn dấu cách)'
+        default: ''
+      page:
+        description: 'Trang tổng hợp để in (tuỳ chọn)'
+        default: 'https://flopmesh.com/live'
+
+permissions:
+  contents: read
+
+jobs:
+  id:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA)
+        with:
+          persist-credentials: false
+      - name: Read endpoints
+        env:
+          ID_ENDPOINTS: ${{ inputs.endpoints }}
+          ID_PAGE: ${{ inputs.page }}
+        run: python3 tools/endpoint_id.py
