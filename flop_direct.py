@@ -868,6 +868,7 @@ def miner_ready(endpoint: str, miner: str, *, model: str = "", genesis: str = ""
     import urllib.request
 
     body = json.dumps({"challenge": secrets.token_hex(32)}).encode()
+    t0 = time.monotonic()
     try:
         if post is not None:
             status, d = post(f"{endpoint}/session/info-proof", body, timeout)
@@ -896,6 +897,74 @@ def miner_ready(endpoint: str, miner: str, *, model: str = "", genesis: str = ""
               .get("registry_model") or "")
     if model and got and got.lower() != model.lower():
         return f"{MODEL_SWITCH_PREFIX}{got[:80]}"
+    took = time.monotonic() - t0
+    slow = ready_slow_sec()
+    if slow and took > slow:
+        return f"info-proof trả lời chậm {took:.1f}s > {slow:g}s (miner đang bận)"
+    return ""
+
+
+def ready_slow_sec() -> float:
+    """FLOP_DIRECT_READY_SLOW_SEC (mặc định 5): miner trả lời info-proof chậm hơn chừng này -> coi là đang bận. 0 = tắt."""
+    try:
+        return max(0.0, float(_env("FLOP_DIRECT_READY_SLOW_SEC") or 5))
+    except ValueError:
+        return 5.0
+
+
+def max_gen_sec() -> float:
+    """FLOP_DIRECT_MAX_GEN_SEC (mặc định 120): ước tính thời gian miner sinh đủ max token (theo tốc độ hiệu chuẩn của
+    nó) vượt chừng này -> bỏ qua. 0 = tắt."""
+    try:
+        return max(0.0, float(_env("FLOP_DIRECT_MAX_GEN_SEC") or 120))
+    except ValueError:
+        return 120.0
+
+
+def miner_info_check(endpoint: str, model: str = "", max_tokens: int = 1024, get=None,
+                     timeout: float = READY_TIMEOUT_SEC) -> str:
+    """'' hoặc lý do bỏ qua, từ GET /session/info (không ký, chỉ đọc): hiệu chuẩn chưa sẵn sàng / hết hạn, hoặc tốc độ
+    hiệu chuẩn (capGflopsPerSec) quá chậm để sinh `max_tokens` trong max_gen_sec(). Miner đòi ký tên, lỗi mạng, thiếu
+    trường -> '' (không đủ bằng chứng để chặn)."""
+    try:
+        if get is not None:
+            status, d = get(f"{endpoint}/session/info", timeout)
+        else:
+            import urllib.request
+
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *a, **k):
+                    return None
+            req = urllib.request.Request(f"{endpoint}/session/info", method="GET",
+                                         headers={"user-agent": "flop-direct"})
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+                status, d = r.status, json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    if status != 200 or not isinstance(d, dict):
+        return ""
+    if d.get("is_ready") is False:
+        return "/session/info báo is_ready=false"
+    cal = d.get("calibration")
+    if isinstance(cal, dict):
+        if cal.get("ready") is False:
+            return f"hiệu chuẩn chưa sẵn sàng ({str(cal.get('state') or '?')[:30]})"
+        try:
+            exp, cur = cal.get("expiresAt"), cal.get("currentBlock")
+            if exp is not None and cur is not None and int(exp) <= int(cur):
+                return "hiệu chuẩn đã hết hạn"
+        except (TypeError, ValueError):
+            pass
+        lim = max_gen_sec()
+        try:
+            cap = float(cal.get("capGflopsPerSec") or 0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        size = model_size_b(model or str(d.get("model") or ""))
+        if lim and cap > 0 and size:
+            est = max_tokens * 2 * size / cap            # ~2 x tham số (tỉ) GFLOP mỗi token
+            if est > lim:
+                return f"ước tính sinh {max_tokens} token mất {est:.0f}s > {lim:g}s (tốc độ hiệu chuẩn {cap:g} GFLOP/s)"
     return ""
 
 
@@ -1447,6 +1516,34 @@ def miner_health(rows, now: int) -> tuple:
     if len(tail) >= HEALTH_DEGRADED_N and not any(ok for _, ok in tail):
         return "stale", len(recent), last_paid      # đang hỏng: chỉ thăm dò, dùng lại ngay khi PAID cho ai đó
     return ("ok" if recent else "stale"), len(recent), last_paid
+
+
+RECENT_FAIL_SEC = 3600   # cửa sổ xét miner đang quá tải: kênh mở trong 1 giờ qua (mọi agent)
+RECENT_FAIL_N = 2        # >= chừng này kênh bị hoàn tiền trong cửa sổ, nhiều hơn số PAID -> coi là đang quá tải
+
+
+def miner_recent_fails(rows, now: int) -> tuple:
+    """(số kênh bị hoàn tiền, số kênh PAID) của MỘT miner (mọi agent) mở trong RECENT_FAIL_SEC."""
+    bad = ok = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            t = int(r.get("openedAt")) // 1000
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= now - t <= RECENT_FAIL_SEC:
+            continue
+        pay = str(r.get("paymentStatus") or "").upper()
+        if pay == "PAID":
+            ok += 1
+        elif pay == "REFUNDED":
+            bad += 1
+    return bad, ok
+
+
+def recent_fail_check() -> bool:
+    return _env("FLOP_DIRECT_RECENT_FAIL_CHECK").lower() not in ("off", "0", "false", "no")
 
 
 def cached_health(saved, now: int) -> tuple:
@@ -2595,6 +2692,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             _big.append(v)
         return _big[0]
 
+    _recent, _recent_logged = {}, set()
+
     def health(m):
         """("ok"|"stale"|"new"|"unknown", số PAID gần đây, giờ PAID mới nhất) — đọc explorer MỘT lần mỗi miner mỗi lượt."""
         k = _mkey(m["miner"])
@@ -2614,6 +2713,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     mstate(m)["health"] = list(_health[k]) + [int(now)]
                     cap = cfg.get("max_flop") or cfg.get("escrow_cap")
                     mstate(m)["rate"] = list(miner_paid_rate(rows, now, cap, min_escrow=big_escrow())) + [int(now)]
+                    _recent[k] = miner_recent_fails(rows, now)
                 else:
                     _health[k] = cached_health(mstate(m).get("health"), now)
                     why = f"lỗi ({err})" if err else "bỏ qua (explorer đang lỗi)"
@@ -2634,6 +2734,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         h = health(m)
         if h[0] == "stale" and now - int(st.get("probe_at") or 0) < STALE_PROBE_SEC:
             return "stale"
+        rf = _recent.get(_mkey(m["miner"]))
+        if rf and recent_fail_check() and rf[0] >= RECENT_FAIL_N and rf[0] > rf[1]:
+            if _mkey(m["miner"]) not in _recent_logged:
+                _recent_logged.add(_mkey(m["miner"]))
+                log(f"[direct] bỏ qua miner {m['miner'][:8]}… — 1 giờ qua {rf[0]} kênh bị hoàn tiền, {rf[1]} PAID "
+                    "(đang quá tải)")
+            return "recent_fail"
         return ""
 
     day = time.strftime("%Y-%m-%d", time.gmtime(now))

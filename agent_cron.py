@@ -6163,8 +6163,15 @@ def direct_miner_ready(m: dict, testnet: bool) -> str:
     """Endpoint miner còn trả lời info-proof sẵn sàng, đúng tài khoản / model / genesis testnet ('' = ổn | lý do)."""
     import flop_agent_claim
     import flop_direct
-    return flop_direct.miner_ready(m["endpoint"], m["miner"], model=m.get("model") or "",
-                                   genesis=flop_agent_claim.DEFAULT_GENESIS if testnet else "")
+    why = flop_direct.miner_ready(m["endpoint"], m["miner"], model=m.get("model") or "",
+                                  genesis=flop_agent_claim.DEFAULT_GENESIS if testnet else "")
+    if why:
+        return why
+    try:
+        toks = int(os.environ.get("FLOP_DIRECT_MAX_TOKENS") or 1024)
+    except ValueError:
+        toks = 1024
+    return flop_direct.miner_info_check(m["endpoint"], m.get("model") or "", toks)
 
 
 def direct_rpc_free_balance(call, addr):

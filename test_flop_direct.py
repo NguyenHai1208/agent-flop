@@ -4280,3 +4280,49 @@ def test_failed_parallel_session_is_replaced_while_the_other_still_runs(monkeypa
     cli = Par(by_miner={MINER: bad})
     r = step({}, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
     assert third_started.is_set() and r["opened"] == 2 and len(cli.sessions()) == 3
+
+
+
+def test_overloaded_miner_with_recent_refunds_is_skipped(monkeypatch, three_miners):
+    table = {MINER: [_hch(300, "REFUNDED"), _hch(600, "REFUNDED"), _hch(900)],     # 2 hoàn tiền > 1 PAID trong 1 giờ
+             M2: [_hch(300), _hch(600)], M3: [_hch(400)]}
+    cli, logs = MultiCLI(), []
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", MINER[:8])
+    step({}, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table), log=logs.append)
+    assert MINER not in cli.miners() and any("đang quá tải" in x for x in logs)
+    monkeypatch.setenv("FLOP_DIRECT_RECENT_FAIL_CHECK", "off")
+    cli = MultiCLI()
+    step({}, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table))
+    assert cli.miners() == [MINER]
+
+
+def test_slow_info_proof_marks_the_miner_busy(monkeypatch):
+    clock = iter([100.0, 107.5])
+    monkeypatch.setattr(fd.time, "monotonic", lambda: next(clock))
+    why = fd.miner_ready("https://m.example", MINER, model="qwen/qwen3-8b", genesis=GEN,
+                         post=lambda u, b, t: (200, _proof()))
+    assert "chậm 7.5s" in why
+    monkeypatch.setenv("FLOP_DIRECT_READY_SLOW_SEC", "0")
+    clock = iter([100.0, 107.5])
+    assert fd.miner_ready("https://m.example", MINER, model="qwen/qwen3-8b", genesis=GEN,
+                          post=lambda u, b, t: (200, _proof())) == ""
+
+
+def test_session_info_check_reads_calibration_and_speed():
+    def g(d, status=200):
+        return lambda url, t: (status, d)
+    ok = {"is_ready": True, "calibration": {"ready": True, "currentBlock": 10, "expiresAt": 99, "capGflopsPerSec": 5000}}
+    assert fd.miner_info_check("https://m", "qwen/qwen3-32b-fp8", 1024, get=g(ok)) == ""
+    assert "is_ready" in fd.miner_info_check("https://m", "", 1024, get=g({"is_ready": False}))
+    assert "chưa sẵn sàng" in fd.miner_info_check("https://m", "", 1024,
+                                                   get=g({"calibration": {"ready": False, "state": "pending"}}))
+    assert "hết hạn" in fd.miner_info_check("https://m", "", 1024,
+                                            get=g({"calibration": {"ready": True, "currentBlock": 50, "expiresAt": 40}}))
+    slow = {"calibration": {"ready": True, "capGflopsPerSec": 100}}         # 1024 x 64 / 100 = 655 s
+    assert "655s" in fd.miner_info_check("https://m", "qwen/qwen3-32b-fp8", 1024, get=g(slow))
+    assert fd.miner_info_check("https://m", "", 1024, get=g({}, 401)) == ""   # đòi ký tên: không chặn
+
+    def boom(url, t):
+        raise TimeoutError("x")
+    assert fd.miner_info_check("https://m", "", 1024, get=boom) == ""
