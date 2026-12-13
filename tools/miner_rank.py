@@ -25,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import miner_scout as ms  # noqa: E402
 
 PLANCK = 10 ** 18
+EXPLORER_PAUSE_SEC = 45          # explorer 503 tạm thời: nghỉ rồi hỏi lại
+EXPLORER_MAX_PAUSES = 6          # số lần nghỉ liên tiếp trước khi bỏ hẳn số liệu kênh
 
 
 def _f(name: str, default: float) -> float:
@@ -106,7 +108,7 @@ def main() -> int:
     ms.MAX_PROBES = max(ms.MAX_PROBES, len(eps))
     proofs = ms.probe(eps)
 
-    rows, seen, explorer_down = [], set(), False
+    rows, seen, explorer_down, ex_fails = [], set(), False, 0
     for ep in eps:
         pr = proofs.get(ep) or {}
         ss58 = found[ep]["accounts"].get(str(pr.get("account") or ""))
@@ -117,10 +119,21 @@ def main() -> int:
             continue
         seen.add(pub)
         ch = [] if explorer_down else ms.explorer_channels(ss58)
+        while ch is None and not explorer_down:
+            # Explorer lỗi (thường 503 tạm thời): nghỉ rồi hỏi lại; chỉ bỏ hẳn sau EXPLORER_MAX_PAUSES lần nghỉ liên tiếp.
+            ex_fails += 1
+            if ex_fails > EXPLORER_MAX_PAUSES:
+                print(f"[rank] explorer không trả lời từ {ss58[:8]}… — phần còn lại không có số liệu kênh")
+                explorer_down = True
+                break
+            print(f"[rank] explorer lỗi ở {ss58[:8]}… — nghỉ {EXPLORER_PAUSE_SEC}s rồi thử lại ({ex_fails}/{EXPLORER_MAX_PAUSES})")
+            time.sleep(EXPLORER_PAUSE_SEC)
+            ms._EXPLORER_DOWN["down"] = False
+            ch = ms.explorer_channels(ss58)
         if ch is None:
-            # Explorer lỗi: không còn số liệu kênh, nhưng vẫn quét tiếp để hỏi offer của mọi miner.
-            print(f"[rank] explorer không trả lời từ {ss58[:8]}… — phần còn lại không có số liệu kênh")
-            explorer_down, ch = True, []
+            ch = []
+        else:
+            ex_fails = 0
         st = size_stats(ch, now, escrow, window_s, self_pub)
         slug = str(pr.get("slug") or "").lower()
         mh = "0x" + str(pr.get("model_hash") or "").lower().removeprefix("0x")
