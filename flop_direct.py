@@ -1180,15 +1180,30 @@ _FEE_HOOK_MAIN = """try {
 }
 """ % FEE_HOOK_LOADER
 _FEE_HOOK_LOADER = """const X = String(process.env.FLOP_MAX_FEE_MULTIPLIER || "").replace(/[^0-9]/g, "");
+const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
+const RT = /(DEFAULT_TURN_TIMEOUT_MS\\s*=\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if (!X || r.source == null) return r;
-  const src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
-  if (!RE.test(src)) return r;
+  if ((!X && !T) || r.source == null) return r;
+  let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
+  const where = url.split("/").slice(-2).join("/");
+  let hit = false;
+  if (X && RE.test(src)) {
+    RE.lastIndex = 0;
+    src = src.replace(RE, "$1" + X + "n$2");
+    process.stderr.write("[fee-ceiling] trần hệ số phí " + X + "x (thay 50x) trong " + where + "\\n");
+    hit = true;
+  }
   RE.lastIndex = 0;
-  process.stderr.write("[fee-ceiling] trần hệ số phí " + X + "x (thay 50x) trong " + url.split("/").slice(-2).join("/") + "\\n");
-  return { ...r, source: src.replace(RE, "$1" + X + "n$2") };
+  if (T && RT.test(src)) {
+    RT.lastIndex = 0;
+    src = src.replace(RT, "$1" + T);
+    process.stderr.write("[turn-timeout] chờ câu trả lời mỗi lượt " + T + " ms (thay 60000) trong " + where + "\\n");
+    hit = true;
+  }
+  RT.lastIndex = 0;
+  return hit ? { ...r, source: src } : r;
 }
 """
 
@@ -1206,12 +1221,19 @@ def max_fee_multiplier() -> int:
     return 0 if n in (0, 50) else max(1, min(100, n))
 
 
-def fee_ceiling_env(workdir: str, cli_dir: str) -> dict:
-    """Ghi hook ESM vào workdir (CLI thấy nó ở cli_dir) và trả biến môi trường để `node` nạp hook trước CLI: hook đổi
-    hằng 50x của SDK thành trần đã đặt khi nạp module. {} khi để nguyên mặc định."""
-    n = max_fee_multiplier()
-    if not n:
-        return {}
+def turn_timeout_ms() -> int:
+    """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 180000): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
+    (DEFAULT_TURN_TIMEOUT_MS, CLI không có tham số) -> miner bận nhận cọc lớn hay hỏng 'turn 0 timed out after 60000ms'.
+    Vá ở MỌI phiên qua hook NODE_OPTIONS. 0 hoặc 60000 = để nguyên SDK. Kẹp 60000..600000."""
+    v = _env("FLOP_DIRECT_TURN_TIMEOUT_MS") or "180000"
+    try:
+        n = int(float(v))
+    except ValueError:
+        return 180000
+    return 0 if n in (0, 60000) else max(60000, min(600000, n))
+
+
+def _write_sdk_hook(workdir: str) -> bool:
     try:
         for fname, body in ((FEE_HOOK_FILE, _FEE_HOOK_MAIN), (FEE_HOOK_LOADER, _FEE_HOOK_LOADER)):
             path = os.path.join(workdir, fname)
@@ -1219,6 +1241,23 @@ def fee_ceiling_env(workdir: str, cli_dir: str) -> dict:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(body)
     except OSError:
+        return False
+    return True
+
+
+def turn_timeout_env(workdir: str, cli_dir: str) -> dict:
+    """Biến môi trường để hook nâng thời gian chờ mỗi lượt của SDK ở mọi phiên. {} khi để nguyên 60 s."""
+    n = turn_timeout_ms()
+    if not n or not _write_sdk_hook(workdir):
+        return {}
+    return {"NODE_OPTIONS": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": str(n)}
+
+
+def fee_ceiling_env(workdir: str, cli_dir: str) -> dict:
+    """Ghi hook ESM vào workdir (CLI thấy nó ở cli_dir) và trả biến môi trường để `node` nạp hook trước CLI: hook đổi
+    hằng 50x của SDK thành trần đã đặt khi nạp module. {} khi để nguyên mặc định."""
+    n = max_fee_multiplier()
+    if not n or not _write_sdk_hook(workdir):
         return {}
     return {"NODE_OPTIONS": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}", "FLOP_MAX_FEE_MULTIPLIER": str(n)}
 
@@ -1830,14 +1869,14 @@ def _fee_refused(rc, so, se) -> bool:
     return rc not in (0, None) and "fee multiplier" in txt and "exceeds ceiling" in txt
 
 
-def _fee_fallback_runner(runner, hook_env: dict, log):
+def _fee_fallback_runner(runner, hook_env: dict, log, keep: dict = None):
     """Chạy CLI như thường (trần phí 50x của SDK). Chỉ khi CLI từ chối vì hệ số phí > 50x mới chạy lại NGAY với SDK đã
     vá trần (FLOP_DIRECT_MAX_FEE_MULTIPLIER, hook NODE_OPTIONS). Không có hook (tắt / =50) -> runner nguyên bản."""
     if not hook_env:
         return runner
 
     def run(cmd, env, timeout):
-        plain = {k: v for k, v in env.items() if k not in hook_env}
+        plain = {k: v for k, v in env.items() if k not in hook_env or k in (keep or {})}
         t0 = time.monotonic()
         rc, so, se = runner(cmd, plain, timeout)
         if not _fee_refused(rc, so, se):
@@ -3322,7 +3361,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 dargs = ("--add-host", "host.docker.internal:host-gateway")
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
-            hook_env = fee_ceiling_env(work, work if _env("FLOP_DIRECT_CLI") else "/work")
+            cli_dir = work if _env("FLOP_DIRECT_CLI") else "/work"
+            turn_env = turn_timeout_env(work, cli_dir)   # mọi phiên: chờ miner trả lời mỗi lượt lâu hơn 60 s
+            hook_env = fee_ceiling_env(work, cli_dir)    # chỉ dùng khi CLI từ chối vì phí > 50x
+            env_run.update(turn_env)
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
@@ -3361,7 +3403,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
-            sess_runner = _fee_fallback_runner(runner, hook_env, log)
+            sess_runner = _fee_fallback_runner(runner, hook_env, log, keep=turn_env)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:
                 g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1     # phiên song song kế tiếp: đề khác
