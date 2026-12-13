@@ -1882,6 +1882,22 @@ def _fee_refused(rc, so, se) -> bool:
     return rc not in (0, None) and "fee multiplier" in txt and "exceeds ceiling" in txt
 
 
+def _turn_check_runner(runner, turn_env: dict, log):
+    """Ghi vào log bản vá chờ lượt có thật sự khớp mã SDK trong image CLI không (hook in '[turn-timeout]' ra stderr)."""
+    if not turn_env:
+        return runner
+
+    def run(cmd, env, timeout):
+        rc, so, se = runner(cmd, env, timeout)
+        if env.get("FLOP_TURN_TIMEOUT_MS") and "session" in cmd:
+            if "[turn-timeout]" in f"{se or ''}":
+                log(f"[direct] SDK vá: chờ miner trả lời mỗi lượt {int(turn_env['FLOP_TURN_TIMEOUT_MS']) // 1000} s")
+            else:
+                log("[direct] ⚠️ bản vá chờ lượt không khớp mã SDK trong image CLI — phiên vẫn chờ 60 s")
+        return rc, so, se
+    return run
+
+
 def _fee_fallback_runner(runner, hook_env: dict, log, keep: dict = None):
     """Chạy CLI như thường (trần phí 50x của SDK). Chỉ khi CLI từ chối vì hệ số phí > 50x mới chạy lại NGAY với SDK đã
     vá trần (FLOP_DIRECT_MAX_FEE_MULTIPLIER, hook NODE_OPTIONS). Không có hook (tắt / =50) -> runner nguyên bản."""
@@ -3393,9 +3409,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
             cli_dir = work if _env("FLOP_DIRECT_CLI") else "/work"
-            hook_env = fee_ceiling_env(work, cli_dir)    # chỉ dùng khi CLI từ chối vì phí > 50x
-            if hook_env:                                 # lần chạy lại với SDK vá: chờ mỗi lượt lâu hơn luôn
-                hook_env.update({k: v for k, v in turn_timeout_env(work, cli_dir).items() if k != "NODE_OPTIONS"})
+            turn_env = turn_timeout_env(work, cli_dir)   # mọi phiên: SDK vá chờ miner trả lời mỗi lượt 180 s (thay 60 s)
+            hook_env = fee_ceiling_env(work, cli_dir)    # trần phí: chỉ khi CLI từ chối vì phí > 50x
+            env_run.update(turn_env)
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
@@ -3434,7 +3450,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
-            sess_runner = _fee_fallback_runner(runner, hook_env, log)
+            sess_runner = _fee_fallback_runner(_turn_check_runner(runner, turn_env, log), hook_env, log, keep=turn_env)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:
                 g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1     # phiên song song kế tiếp: đề khác

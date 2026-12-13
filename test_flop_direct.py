@@ -4065,8 +4065,7 @@ def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, th
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
     first, second = cli.sessions()[0]["env"], cli.sessions()[1]["env"]
     assert "FLOP_MAX_FEE_MULTIPLIER" not in first                       # lần đầu: trần phí 50x như trước
-    assert "NODE_OPTIONS" not in first and "FLOP_TURN_TIMEOUT_MS" not in first   # CLI nguyên bản
-    assert second["FLOP_TURN_TIMEOUT_MS"] == "180000"
+    assert first["FLOP_TURN_TIMEOUT_MS"] == "180000" and second["FLOP_TURN_TIMEOUT_MS"] == "180000"
     assert second["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and second["FLOP_MAX_FEE_MULTIPLIER"] == "80"
     assert r["opened"] == 1 and len(cli.sessions()) == 2 and any("SDK nâng trần" in x for x in logs)
     cmd = cli.sessions()[0]["cmd"]
@@ -4080,7 +4079,7 @@ def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
     env = cli.sessions()[0]["env"]
     assert r["opened"] == 1 and len(cli.sessions()) == 1 and "FLOP_MAX_FEE_MULTIPLIER" not in env
-    assert "NODE_OPTIONS" not in env and "FLOP_TURN_TIMEOUT_MS" not in env   # phí thường: CLI nguyên bản, không vá SDK
+    assert env["FLOP_TURN_TIMEOUT_MS"] == "180000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 180 s
 
 
 def test_turn_timeout_off_keeps_the_plain_cli(monkeypatch, three_miners, tmp_path):
