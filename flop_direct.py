@@ -560,8 +560,13 @@ def offer_refusal_wait(why: str) -> tuple:
     w = str(why or "").lower()
     if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
         return 300, "miner từ chối vì phí chain vượt trần phí của miner"
-    if "no free capacity" in w or "headroom" in w:
+    if "no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w:
         return 180, "miner hết chỗ nhận phiên"
+    if "temporarily_paused" in w or "paused" in w:
+        return 300, "miner đang tạm dừng"
+    if w.startswith("http 404"):
+        # Miner không có đường /session/offer (image cũ hoặc endpoint sai): xin lại vô ích, nghỉ lâu.
+        return 6 * 3600, "miner không có đường xin offer (404)"
     return 900, "không đọc được session-offers"
 
 
@@ -1896,14 +1901,46 @@ OFFER_RESPONSE_MAX = 64 * 1024
 OFFER_STATUS = {}   # endpoint -> lý do miner không cấp offer lần gần nhất (HTTP mã / dữ liệu sai), để ghi log
 
 
-def request_offer(endpoint: str, post=None, timeout: int = 15) -> list:
+OFFER_BUSY_RETRIES = 2          # miner hết chỗ nhưng hẹn thử lại sau vài giây: thử lại tối đa 2 lần trong lượt
+OFFER_BUSY_RETRY_MAX_SEC = 10
+
+
+def _offer_busy_retry_after(r):
+    """Giây miner hẹn thử lại khi 503 vì HẾT CHỖ (no free capacity / headroom / standby); None = không thử lại."""
+    if getattr(r, "status_code", 0) != 503:
+        return None
+    try:
+        body = r.json()
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    err = (str(body.get("error") or "") + " " + str(body.get("code") or "")).lower()
+    if not any(k in err for k in ("no free capacity", "headroom", "capacity_full", "standby")):
+        return None
+    try:
+        ra = float(body.get("retry_after_seconds"))
+    except (TypeError, ValueError):
+        ra = 3.0 if "no free capacity" in err else None
+    return ra if ra is not None and 0 <= ra <= OFFER_BUSY_RETRY_MAX_SEC else None
+
+
+def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> list:
     """[dòng offer] miner vừa ký ({"offer": {...}, "minerSignature": ...}), [] khi miner không cấp (404/401/402/503…).
+    Miner hết chỗ mà hẹn lại vài giây -> chờ đúng hẹn rồi xin lại (tối đa OFFER_BUSY_RETRIES lần).
     Không ký gì, không mở kênh, không tốn FLOP."""
     if post is None:
         import requests
         post = requests.post
-    r = post(str(endpoint).rstrip("/") + "/session/offer", data=b"", timeout=timeout, allow_redirects=False,
-             headers={"User-Agent": "agent-flop-direct/1"})
+    if sleep is None:
+        sleep = time.sleep
+    for _i in range(OFFER_BUSY_RETRIES + 1):
+        r = post(str(endpoint).rstrip("/") + "/session/offer", data=b"", timeout=timeout, allow_redirects=False,
+                 headers={"User-Agent": "agent-flop-direct/1"})
+        ra = _offer_busy_retry_after(r) if _i < OFFER_BUSY_RETRIES else None
+        if ra is None:
+            break
+        sleep(max(1.0, ra))
     ep = str(endpoint).rstrip("/")
     if getattr(r, "status_code", 0) != 200:
         txt = ""

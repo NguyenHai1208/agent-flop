@@ -4334,3 +4334,45 @@ def test_offer_refusal_for_fee_or_capacity_is_a_short_skip():
     assert fd.offer_refusal_wait('HTTP 503 {"error":"no free capacity for another offer"}')[0] == 180
     assert fd.offer_refusal_wait('HTTP 503 {"error":"offer headroom guard: 14 free slot(s)"}')[0] == 180
     assert fd.offer_refusal_wait(None)[0] == 900
+
+
+class _OfferResp:
+    def __init__(self, status, body):
+        self.status_code, self._b = status, body
+        import json as _j
+        self.text = _j.dumps(body)
+        self.content = self.text.encode()
+
+    def json(self):
+        return self._b
+
+
+def test_request_offer_waits_out_a_short_busy_then_gets_the_offer():
+    good = {"offer": {"minEscrow": "1"}, "minerSignature": "0xab"}
+    seq = [_OfferResp(503, {"error": "no free capacity for another offer", "retry_after_seconds": 3}),
+           _OfferResp(503, {"error": "miner_standby", "code": "miner_onchain_capacity_full", "retry_after_seconds": 5}),
+           _OfferResp(200, good)]
+    naps = []
+    rows = fd.request_offer("https://m.example", post=lambda *a, **k: seq.pop(0), sleep=naps.append)
+    assert rows == [good] and naps == [3, 5]
+
+
+def test_request_offer_does_not_retry_fee_refusals_or_long_waits():
+    calls = []
+
+    def post(*a, **k):
+        calls.append(1)
+        return _OfferResp(503, {"error": "fee multiplier 61.5x exceeds offer ceiling 50x"})
+    assert fd.request_offer("https://m1.example", post=post, sleep=lambda s: None) == [] and len(calls) == 1
+    calls.clear()
+
+    def post2(*a, **k):
+        calls.append(1)
+        return _OfferResp(503, {"error": "no free capacity for another offer", "retry_after_seconds": 120})
+    assert fd.request_offer("https://m2.example", post=post2, sleep=lambda s: None) == [] and len(calls) == 1
+
+
+def test_offer_refusal_wait_for_404_and_paused():
+    assert fd.offer_refusal_wait('HTTP 404 {"error":"not found"}')[0] == 6 * 3600
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"miner_temporarily_paused"}')[0] == 300
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"miner_standby","code":"no_legal_capacity"}')[0] == 180
