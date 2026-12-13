@@ -45,14 +45,14 @@ MIN_GRANT = 1.0
 NONCE_MAX_AGE = 6 * 3600
 # XIN THEO ĐỢT khi faucet bận (faucet_busy / 5xx / retry_later): trong CÙNG một lượt gửi lại CÙNG nonce tối đa
 # BURST_TRIES lần, cách nhau BURST_PAUSE_SEC; cả đợt vẫn bận -> đợt sau bắt đầu BUSY_WAIT_SEC sau ĐẦU đợt này. Nhịp
-# 15 x 20 s, đợt cách đợt 25 phút (nghỉ ~20 phút) là nhịp đã đo trong tools/send_presigned_claim.py: 02/12 nghỉ ngắn
+# 15 x 25 s, đợt sau bắt đầu 20 phút sau đầu đợt trước. Nhịp gần với nhịp đã đo trong tools/send_presigned_claim.py: 02/12 nghỉ ngắn
 # hơn (gửi liên tục 20 s; rồi nghỉ ~10 phút) đều bị Cloudflare 429 chặn IP 1 giờ. Faucet bận = hạn mức CHUNG đang đầy,
 # chỗ trống mở dần và ai gửi lúc đó thì được — đợt dày tăng cơ hội, nhưng KHÔNG thể nhận quá 10 FLOP / ví / 24 giờ.
 DEFAULT_BURST_TRIES = 15
 # Faucet bận thường kèm Retry-After dài hơn nhịp đợt (vd. 60 s): trước đây đợt dừng ngay ở lượt 1 ("burst1") -> GitHub
 # thực chất chỉ gửi 1 yêu cầu mỗi ~20 phút. Giờ vẫn gửi đủ đợt (như máy nhà) khi giờ hẹn <= BURST_IGNORE_WAIT_SEC.
 BURST_IGNORE_WAIT_SEC = 600
-DEFAULT_BURST_PAUSE_SEC = 20
+DEFAULT_BURST_PAUSE_SEC = 25          # 13/12: 15 lượt x 25 s mỗi đợt, đợt cách đợt 20 phút (theo yêu cầu)
 DEFAULT_BUSY_WAIT_SEC = 1200
 # Cloudflare trước faucet chặn theo IP (429, trang HTML không phải JSON): yêu cầu CHƯA tới faucet -> giữ nonce, nghỉ.
 EDGE_LIMIT_WAIT = 900
