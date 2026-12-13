@@ -2140,7 +2140,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
-             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None) -> dict:
+             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None,
+             tick_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -3127,7 +3128,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     mid = {"at": None, "t0": clock()}
 
     def mid_recover():
-        """Giữa lượt (đang chờ phiên song song): thử lấy lại escrow các kênh đang theo dõi đã quá hạn."""
+        """Giữa lượt (đang chờ phiên song song): thử lấy lại escrow các kênh đang theo dõi đã quá hạn. `tick_fn` (vd.
+        xin faucet theo nhịp) cũng chạy ở đây để lượt dài không làm lỡ nhịp của nó."""
+        if tick_fn is not None:
+            try:
+                tick_fn()
+            except Exception as e:
+                log(f"[direct] giữa lượt: tick lỗi ({type(e).__name__})")
         t = clock()
         if mid["at"] is None:
             mid["at"] = t                                             # lần đầu: chờ đủ MID_RECOVER_SEC (cho giao dịch mở xong)

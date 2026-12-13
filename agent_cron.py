@@ -3807,6 +3807,9 @@ def _claim_wallet_txs(addr):
     return d if isinstance(d, list) else []
 
 
+MID_CLAIM_SEC = 300   # giữa lượt mua trực tiếp: gọi bước faucet tối đa 5 phút một lần (bước tự giữ nhịp đợt 20 phút)
+
+
 def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
     """(GATED FLOP_FAUCET_AGENT_CLAIM) Nhận 10 FLOP testnet/ngày qua làn agent của faucet, ký bằng khoá ví (DID).
     Không ghi sổ cái; chỉ lưu lịch sử claim (bền qua KV) và báo Telegram khi nhận / khi bị từ chối lần đầu."""
@@ -6087,6 +6090,18 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             direct_kv_persist(state, private_key)            # trước: bước này tăng `rev` của bản sẽ lưu
             save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
 
+        _mid_claim = {"at": time.time()}
+
+        def mid_claim():
+            # Lượt chờ phiên dài (tới ~50 phút) chặn các lượt 5 phút -> faucet chỉ được xin ~1 lần/giờ. Giữa lượt: thử xin
+            # theo nhịp của bước faucet (tự đợi đủ 20 phút giữa các đợt; tối đa 1 lần gọi mỗi MID_CLAIM_SEC).
+            if not testnet or time.time() - _mid_claim["at"] < MID_CLAIM_SEC:
+                return
+            _mid_claim["at"] = time.time()
+            out = testnet_claim_step(state, private_key)
+            if out not in ("wait", "off"):
+                print(f"[direct] giữa lượt: xin faucet -> {out}")
+
         r = flop_direct.run_step(
             state, agent_key=private_key, now=now, prompts=prompts, network=network,
             fetch_channel=fetch_channel, book_fn=book if testnet else None, offers_fn=offers,
@@ -6101,7 +6116,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
-            ready_fn=lambda m: direct_miner_ready(m, testnet))
+            ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim)
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST
