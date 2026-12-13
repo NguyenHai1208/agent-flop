@@ -1824,6 +1824,31 @@ def parallel_sessions() -> int:
         return 1
 
 
+def _fee_refused(rc, so, se) -> bool:
+    """CLI từ chối mở phiên vì hệ số phí chain vượt trần (trước khi gửi giao dịch nào -> không tốn phí)."""
+    txt = f"{so or ''}\n{se or ''}"
+    return rc not in (0, None) and "fee multiplier" in txt and "exceeds ceiling" in txt
+
+
+def _fee_fallback_runner(runner, hook_env: dict, log):
+    """Chạy CLI như thường (trần phí 50x của SDK). Chỉ khi CLI từ chối vì hệ số phí > 50x mới chạy lại NGAY với SDK đã
+    vá trần (FLOP_DIRECT_MAX_FEE_MULTIPLIER, hook NODE_OPTIONS). Không có hook (tắt / =50) -> runner nguyên bản."""
+    if not hook_env:
+        return runner
+
+    def run(cmd, env, timeout):
+        plain = {k: v for k, v in env.items() if k not in hook_env}
+        t0 = time.monotonic()
+        rc, so, se = runner(cmd, plain, timeout)
+        if not _fee_refused(rc, so, se):
+            return rc, so, se
+        log(f"[direct] CLI từ chối vì hệ số phí chain > 50x — chạy lại với SDK nâng trần "
+            f"{hook_env.get('FLOP_MAX_FEE_MULTIPLIER')}x")
+        left = int(timeout - (time.monotonic() - t0))
+        return runner(cmd, {**plain, **hook_env}, max(60, left))
+    return run
+
+
 class _Flight(threading.Thread):
     """Một phiên CLI chạy nền (song song). `res` = (mã thoát | None, stdout, stderr) như runner tuần tự."""
 
@@ -3297,7 +3322,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 dargs = ("--add-host", "host.docker.internal:host-gateway")
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
-            env_run.update(fee_ceiling_env(work, work if _env("FLOP_DIRECT_CLI") else "/work"))
+            hook_env = fee_ceiling_env(work, work if _env("FLOP_DIRECT_CLI") else "/work")
+            env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
@@ -3335,11 +3361,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
+            sess_runner = _fee_fallback_runner(runner, hook_env, log)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:
                 g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1     # phiên song song kế tiếp: đề khác
                 ctx["prompt_done"] = True
-                fl = _Flight(runner, cmd, env_run, sess_timeout, ctx, g["attempt"])
+                fl = _Flight(sess_runner, cmd, env_run, sess_timeout, ctx, g["attempt"])
                 g["attempt"] = [f.att for f in flights] + [fl.att]
                 save()
                 fl.start()
@@ -3352,7 +3379,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     break
                 continue
             save()
-            ctx["res"] = runner(cmd, env_run, sess_timeout)
+            ctx["res"] = sess_runner(cmd, env_run, sess_timeout)
             g.pop("attempt", None)
             if handle(ctx) == "break":
                 break

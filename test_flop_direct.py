@@ -4052,13 +4052,31 @@ def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, th
     monkeypatch.delenv("FLOP_DIRECT_CLI", raising=False)
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
     assert fd.max_fee_multiplier() == 80
-    cli = MultiCLI()
-    step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
-    env = cli.sessions()[0]["env"]
-    assert env["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and env["FLOP_MAX_FEE_MULTIPLIER"] == "80"
+    msg = "direct session open refused: chain fee multiplier 61.2x exceeds ceiling 50x"
+    refused = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": msg}))
+
+    class FeeCLI(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd and "NODE_OPTIONS" not in env:
+                self.calls.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+                return refused                      # CLI thường (trần 50x) từ chối
+            return super().__call__(cmd, env, timeout)
+    cli, logs = FeeCLI(), []
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
+    first, second = cli.sessions()[0]["env"], cli.sessions()[1]["env"]
+    assert "NODE_OPTIONS" not in first                                  # lần đầu: CLI như trước
+    assert second["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and second["FLOP_MAX_FEE_MULTIPLIER"] == "80"
+    assert r["opened"] == 1 and len(cli.sessions()) == 2 and any("SDK nâng trần" in x for x in logs)
     cmd = cli.sessions()[0]["cmd"]
     if cmd[0] == "docker":
         assert "NODE_OPTIONS" in cmd and "FLOP_MAX_FEE_MULTIPLIER" in cmd
+
+
+def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    cli = MultiCLI()
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
+    assert r["opened"] == 1 and len(cli.sessions()) == 1 and "NODE_OPTIONS" not in cli.sessions()[0]["env"]
 
 
 def test_fee_ceiling_off_and_clamped(monkeypatch, tmp_path):
@@ -4080,7 +4098,7 @@ def test_fee_multiplier_refusal_pauses_the_wallet_not_the_miner(monkeypatch, thr
     st = {}
     r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3))
     g = st[fd.KEY]
-    assert r["outcome"] == "fee_high" and len(cli.sessions()) == 1
+    assert r["outcome"] == "fee_high" and len(cli.sessions()) == 2          # CLI thường rồi SDK vá trần: cùng từ chối
     assert g["wait_why"] == "chain fee multiplier above ceiling" and g["wait_until"] == NOW + fd.FEE_HIGH_BACKOFF_SEC
     assert not any(int(v.get("wait_until") or 0) > NOW for v in g.get("miners", {}).values())
 
