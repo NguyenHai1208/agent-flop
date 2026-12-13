@@ -2888,6 +2888,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         low = msg.lower()
         log(f"[direct] phiên với miner {m['miner'][:8]}… thất bại (mã {rc}): {msg[:200]}"
             + (f" — kênh {ch[:12]}…" if has_ch else ""))
+        extra = {k: v for k, v in err.items() if k not in ("message", "channel", "diagnostics", "ok")}
+        if extra:
+            log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
+        tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
+                and "[turn-timeout]" not in x and "[fee-ceiling]" not in x]
+        if tail:
+            log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")
         if isinstance(diag, dict):
             # Giai đoạn lỗi + bước thu hồi (SDK getDirectSessionDiagnostics): chỉ mã/giai đoạn, không chứa bí mật.
