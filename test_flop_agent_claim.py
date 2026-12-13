@@ -262,7 +262,7 @@ def test_burst_retries_the_same_nonce_then_waits_from_the_start_of_the_burst():
     sent, naps = [], []
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY] * 15, sent), sleep=naps.append, log=lambda *_: None)
     assert len(sent) == 15 and len({b["nonce"] for _, b in sent}) == 1
-    assert naps == [25] * 14
+    assert naps == [20] * 14
     assert out == "retry:503:faucet_busy:burst15" and rec["nonce"] == sent[0][1]["nonce"]
     assert rec["next_ts"] == int(NOW) + fac.DEFAULT_BUSY_WAIT_SEC            # đợt sau bắt đầu 20 phút sau đầu đợt
     rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 600, _get(), _post([], sent), sleep=naps.append)
@@ -274,7 +274,7 @@ def test_burst_stops_when_granted_and_keeps_the_nonce_it_was_using():
     ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([BUSY, BUSY, ok], sent), sleep=naps.append,
                                log=lambda *_: None)
-    assert out == "claimed" and len(sent) == 3 and len({b["nonce"] for _, b in sent}) == 1 and naps == [25, 25]
+    assert out == "claimed" and len(sent) == 3 and len({b["nonce"] for _, b in sent}) == 1 and naps == [20, 20]
     assert rec["nonce"] is None and rec["next_ts"] == int(NOW) + fac.REFILL_POLL_SEC
 
 
@@ -485,7 +485,7 @@ def test_burst_keeps_going_through_a_short_retry_after():
     busy60 = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 60}, None)
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy60] * 15, sent), sleep=naps.append,
                                log=lambda *_: None)
-    assert len(sent) == 15 and naps == [25] * 14 and out.startswith("retry:503:faucet_busy:burst15")
+    assert len(sent) == 15 and naps == [20] * 14 and out.startswith("retry:503:faucet_busy:burst15")
 
 
 def test_slot_info_github_and_home_windows_never_overlap():
@@ -527,11 +527,11 @@ def test_github_burst_only_starts_in_its_slot_and_next_burst_is_the_next_slot(mo
     # Phút :05 (khung máy nhà vừa xong): KHÔNG gọi faucet, không đổi hẹn.
     rec, out, _ = fac.run_step({}, priv, "5Addr", base + 300, _get(calls=calls), _post([], sent), sleep=lambda s: None)
     assert out == "wait-slot" and not calls and not sent and "next_ts" not in rec
-    # Phút :14 (cuối cửa bắt đầu của GitHub): đợt bị cắt bớt để xong trước :20, đợt sau đúng :30.
+    # Phút :14 (cuối cửa bắt đầu của GitHub): đợt vẫn xong trước :20, đợt sau đúng :30.
     busy = (503, {"error": "busy", "reason": "faucet_busy", "queue": "busy"}, {})
     naps = []
     rec, out, _ = fac.run_step({}, priv, "5Addr", base + 840, _get(), _post([busy] * 30, sent), sleep=naps.append)
     assert out.startswith("retry:503:faucet_busy:burst")
     assert 840 + sum(naps) <= 1200 - fac.SLOT_END_MARGIN_SEC
-    assert len(sent) == len(naps) + 1 < fac.DEFAULT_BURST_TRIES
+    assert len(sent) == len(naps) + 1 <= fac.DEFAULT_BURST_TRIES
     assert rec["next_ts"] == base + 1800

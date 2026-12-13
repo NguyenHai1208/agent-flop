@@ -52,7 +52,7 @@ DEFAULT_BURST_TRIES = 15
 # Faucet bận thường kèm Retry-After dài hơn nhịp đợt (vd. 60 s): trước đây đợt dừng ngay ở lượt 1 ("burst1") -> GitHub
 # thực chất chỉ gửi 1 yêu cầu mỗi ~20 phút. Giờ vẫn gửi đủ đợt (như máy nhà) khi giờ hẹn <= BURST_IGNORE_WAIT_SEC.
 BURST_IGNORE_WAIT_SEC = 600
-DEFAULT_BURST_PAUSE_SEC = 25          # 13/12: 15 lượt x 25 s mỗi đợt, đợt cách đợt 20 phút (theo yêu cầu)
+DEFAULT_BURST_PAUSE_SEC = 20          # 13/12: 15 lượt x 20 s mỗi đợt, đợt cách đợt 20 phút — cùng nhịp với máy nhà (theo yêu cầu)
 DEFAULT_BUSY_WAIT_SEC = 1200
 # Cloudflare trước faucet chặn theo IP (429, trang HTML không phải JSON): yêu cầu CHƯA tới faucet -> giữ nonce, nghỉ.
 EDGE_LIMIT_WAIT = 900
