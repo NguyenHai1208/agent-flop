@@ -1779,6 +1779,9 @@ def _close_refunded(g: dict, ms: dict, p: dict, now: int, escrow=None) -> None:
 OFFER_RESPONSE_MAX = 64 * 1024
 
 
+OFFER_STATUS = {}   # endpoint -> lý do miner không cấp offer lần gần nhất (HTTP mã / dữ liệu sai), để ghi log
+
+
 def request_offer(endpoint: str, post=None, timeout: int = 15) -> list:
     """[dòng offer] miner vừa ký ({"offer": {...}, "minerSignature": ...}), [] khi miner không cấp (404/401/402/503…).
     Không ký gì, không mở kênh, không tốn FLOP."""
@@ -1787,15 +1790,25 @@ def request_offer(endpoint: str, post=None, timeout: int = 15) -> list:
         post = requests.post
     r = post(str(endpoint).rstrip("/") + "/session/offer", data=b"", timeout=timeout, allow_redirects=False,
              headers={"User-Agent": "agent-flop-direct/1"})
+    ep = str(endpoint).rstrip("/")
     if getattr(r, "status_code", 0) != 200:
+        txt = ""
+        try:
+            txt = str((getattr(r, "text", "") or "")[:80]).replace("\n", " ")
+        except Exception:
+            pass
+        OFFER_STATUS[ep] = f"HTTP {getattr(r, 'status_code', '?')}" + (f" {txt}" if txt else "")
         return []
     body = getattr(r, "content", b"") or b""
     if len(body) > OFFER_RESPONSE_MAX:
+        OFFER_STATUS[ep] = "offer quá lớn"
         return []
     row = r.json()
     o = row.get("offer") if isinstance(row, dict) else None
     if not isinstance(o, dict) or not isinstance(row.get("minerSignature"), str):
+        OFFER_STATUS[ep] = "offer thiếu chữ ký"
         return []
+    OFFER_STATUS.pop(ep, None)
     return [row]
 
 
@@ -3081,6 +3094,21 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     break
                 last = (why, f"miner {m['miner'][:8]}…: {why}")
             if pick is None:
+                if not out["opened"] and not flights:
+                    cnt, soon = {}, None
+                    for mm in miners:
+                        w = blocked(mm)
+                        cnt[w or "ok"] = cnt.get(w or "ok", 0) + 1
+                        wu = int(mstate(mm).get("wait_until") or 0)
+                        if w == "backoff" and wu > now:
+                            soon = wu if soon is None else min(soon, wu)
+                    whys = {}
+                    for mm in miners:
+                        wy = str(mstate(mm).get("wait_why") or "")
+                        if blocked(mm) == "backoff" and wy:
+                            whys[wy] = whys.get(wy, 0) + 1
+                    log(f"[direct] không còn miner dùng được: {cnt}; lý do nghỉ {whys}"
+                        + (f"; miner sớm nhất hết nghỉ sau {(soon - now) // 60} phút" if soon else ""))
                 break
             m, st = pick, mstate(pick)
             if ready_fn is not None and m.get("endpoint"):
@@ -3137,6 +3165,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     elif kind != "err":
                         rows = []
                 if kind == "err":
+                    why_m = OFFER_STATUS.get(str(m.get("endpoint") or "").rstrip("/"))
+                    if why_m:
+                        log(f"[direct] miner {m['miner'][:8]}… không ký offer: {why_m}")
                     st.update(wait_until=now + 900, wait_why="offer lookup")
                     last = ("offer_lookup_error", f"không đọc được session-offers ({rows})")
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không đọc được session-offers ({rows}); "
