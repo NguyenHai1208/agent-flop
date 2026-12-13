@@ -446,7 +446,7 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
-          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '2048' }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
           # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '1000' }}
