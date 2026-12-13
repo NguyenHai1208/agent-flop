@@ -4048,6 +4048,7 @@ def test_escrow_split_new_money_starts_a_new_round(monkeypatch, three_miners):
 
 
 def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PATCH", "fallback")
     monkeypatch.delenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", raising=False)
     monkeypatch.delenv("FLOP_DIRECT_CLI", raising=False)
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
@@ -4074,6 +4075,7 @@ def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, th
 
 
 def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PATCH", "fallback")
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
     cli = MultiCLI()
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
@@ -4082,7 +4084,19 @@ def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners
     assert env["FLOP_TURN_TIMEOUT_MS"] == "180000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 180 s
 
 
+def test_every_session_runs_the_patched_sdk_by_default(monkeypatch, three_miners):
+    monkeypatch.delenv("FLOP_DIRECT_FEE_PATCH", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    cli = MultiCLI()
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
+    env = cli.sessions()[0]["env"]
+    assert r["opened"] == 1 and len(cli.sessions()) == 1
+    assert env["FLOP_MAX_FEE_MULTIPLIER"] == "80" and env["FLOP_TURN_TIMEOUT_MS"] == "180000"
+    assert env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)
+
+
 def test_turn_timeout_off_keeps_the_plain_cli(monkeypatch, three_miners, tmp_path):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PATCH", "fallback")
     monkeypatch.setenv("FLOP_DIRECT_TURN_TIMEOUT_MS", "60000")
     assert fd.turn_timeout_ms() == 0 and fd.turn_timeout_env(str(tmp_path), "/work") == {}
     monkeypatch.setenv("FLOP_DIRECT_TURN_TIMEOUT_MS", "9999999")
@@ -4107,6 +4121,7 @@ def test_fee_ceiling_off_and_clamped(monkeypatch, tmp_path):
 
 
 def test_fee_multiplier_refusal_pauses_the_wallet_not_the_miner(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PATCH", "fallback")
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "4")
     msg = "direct session open refused: chain fee multiplier 51.3x exceeds ceiling 50x"
     bad = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": msg}))

@@ -1221,6 +1221,12 @@ def max_fee_multiplier() -> int:
     return 0 if n in (0, 50) else max(1, min(100, n))
 
 
+def fee_patch_always() -> bool:
+    """FLOP_DIRECT_FEE_PATCH (mặc định 'always'): 'always' = mọi phiên chạy SDK đã vá trần phí ngay lần đầu;
+    'fallback' = CLI trần 50x trước, chỉ khi CLI từ chối vì phí > 50x mới chạy lại với SDK vá."""
+    return (_env("FLOP_DIRECT_FEE_PATCH") or "always").strip().lower() != "fallback"
+
+
 def turn_timeout_ms() -> int:
     """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 180000): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
     (DEFAULT_TURN_TIMEOUT_MS, CLI không có tham số) -> miner bận nhận cọc lớn hay hỏng 'turn 0 timed out after 60000ms'.
@@ -3457,7 +3463,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
-            sess_runner = _fee_fallback_runner(_turn_check_runner(runner, turn_env, log), hook_env, log, keep=turn_env)
+            if fee_patch_always():   # mọi phiên chạy SDK đã vá (trần phí + chờ lượt) ngay từ lần đầu
+                sess_runner = _turn_check_runner(runner, turn_env, log)
+            else:                    # CLI trần 50x trước, chỉ chạy lại với SDK vá trần khi bị từ chối vì phí
+                sess_runner = _fee_fallback_runner(_turn_check_runner(runner, turn_env, log), hook_env, log,
+                                                   keep=turn_env)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:
                 g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1     # phiên song song kế tiếp: đề khác
