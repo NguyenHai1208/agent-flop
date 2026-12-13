@@ -554,6 +554,17 @@ def _is_preferred(miner: str, prefer) -> bool:
     return any(str(miner).startswith(p) for p in prefer)
 
 
+def offer_refusal_wait(why: str) -> tuple:
+    """(giây nghỉ, lý do) khi miner không ký offer. Từ chối vì PHÍ CHAIN vượt trần của miner hay vì HẾT CHỖ là tạm thời:
+    nghỉ ngắn rồi thử lại, trong lượt thì mở phiên với miner kế tiếp còn ký (13/12 22:25Z: phí 61x, nhiều miner trần 50x)."""
+    w = str(why or "").lower()
+    if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
+        return 300, "miner từ chối vì phí chain vượt trần phí của miner"
+    if "no free capacity" in w or "headroom" in w:
+        return 180, "miner hết chỗ nhận phiên"
+    return 900, "không đọc được session-offers"
+
+
 def priority_top() -> int:
     """FLOP_DIRECT_PRIORITY_TOP: số miner đầu danh sách được thử trước mọi miner khác (mặc định 10; 0 = tắt)."""
     try:
@@ -3311,10 +3322,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     why_m = OFFER_STATUS.get(str(m.get("endpoint") or "").rstrip("/"))
                     if why_m:
                         log(f"[direct] miner {m['miner'][:8]}… không ký offer: {why_m}")
-                    st.update(wait_until=now + 900, wait_why="offer lookup")
+                    wait_s, wait_why = offer_refusal_wait(why_m)
+                    st.update(wait_until=now + wait_s, wait_why=wait_why)
                     last = ("offer_lookup_error", f"không đọc được session-offers ({rows})")
-                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không đọc được session-offers ({rows}); "
-                        "kiểm lại sau 15 phút")
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {wait_why}; thử miner kế tiếp, "
+                        f"kiểm lại miner này sau {max(1, wait_s // 60)} phút")
                     continue
                 info, why = pick_offer(rows, m["miner"], m["model_hash"])
                 if info is None:

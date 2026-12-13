@@ -4326,3 +4326,11 @@ def test_session_info_check_reads_calibration_and_speed():
     def boom(url, t):
         raise TimeoutError("x")
     assert fd.miner_info_check("https://m", "", 1024, get=boom) == ""
+
+
+def test_offer_refusal_for_fee_or_capacity_is_a_short_skip():
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 61.57x exceeds offer ceiling 50x"}')[0] == 300
+    assert fd.offer_refusal_wait('HTTP 503 {"offer_min_escrow": 1.0, "fee_multiplier": 61.6}')[0] == 300
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"no free capacity for another offer"}')[0] == 180
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"offer headroom guard: 14 free slot(s)"}')[0] == 180
+    assert fd.offer_refusal_wait(None)[0] == 900
