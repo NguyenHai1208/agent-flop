@@ -1,0 +1,28 @@
+name: wallet-grants
+# Chạy tay, CHỈ ĐỌC: các lần faucet cấp FLOP vào ví agent trong N giờ qua (explorer testnet). Không cần secret.
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Số giờ nhìn lại'
+        default: '24'
+      addr:
+        description: 'Ví'
+        default: '5E6xFB3QebBvra2fjrgiDoPwhUfcYCCddpjq26Y7W2v4qS2z'
+permissions:
+  contents: read
+jobs:
+  grants:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q --require-hashes --no-deps -r requirements.lock
+      - name: Grants
+        env:
+          HOURS: ${{ inputs.hours }}
+          ADDR: ${{ inputs.addr }}
+        run: python tools/wallet_grants.py
