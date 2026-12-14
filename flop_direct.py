@@ -64,7 +64,8 @@ DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.651"
 # to the miner (D-0403), so the escrow is the cost, not a ceiling". Không đặt FLOP_DIRECT_MAX_FLOP -> escrow =
 # minEscrow của offer miner công bố (mức thấp nhất miner nhận), kẹp dưới FLOP_DIRECT_ESCROW_CAP.
 DEFAULT_ESCROW_CAP = Decimal("100")  # trần escrow MỘT phiên (FLOP_DIRECT_ESCROW_CAP)
-HARD_MAX_FLOP = Decimal("200")       # trần cứng mỗi phiên, kể cả khi cấu hình sai
+HARD_MAX_FLOP = Decimal("400")       # trần cứng mỗi phiên, kể cả khi cấu hình sai (14/12: 200 -> 400 theo yêu cầu)
+DEFAULT_MIN_SESSION_FLOP = Decimal("4")   # cọc tối thiểu một phiên khi "dồn số dư": dưới mức này thì chờ faucet
 # ĐỊNH CỠ PHIÊN (đo devnet 2026-11-13): mọi model trong registry giá 0.003 FLOP/GFLOP (epochPricePerGflop 3e15 raw),
 # kênh thật khớp 0.00288–0.00299; công suất miner hiệu chuẩn 10–130 GFLOP/s. Một miner chạy liên tục chi được
 # cap × giá × 86400 (10 GF/s ≈ 2600 FLOP/ngày) — nút thắt là CỠ phiên, không phải số phiên. Settle phải chờ tới
@@ -416,8 +417,9 @@ def config() -> tuple:
         except (InvalidOperation, ValueError):
             errs.append(f"FLOP_DIRECT_MAX_FLOP phải là số dương <= {HARD_MAX_FLOP} (nhận {raw!r})")
             max_flop = None
-    if max_flop is not None and escrow_split() > 1 and _env("FLOP_DIRECT_ESCROW_ALL").lower() in ("on", "1", "true", "yes"):
-        # Chia số dư: trần mỗi phiên là FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng), thay FLOP_DIRECT_MAX_FLOP.
+    if max_flop is not None and _env("FLOP_DIRECT_ESCROW_ALL").lower() in ("on", "1", "true", "yes"):
+        # Dồn / chia số dư: trần mỗi phiên là FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng), thay FLOP_DIRECT_MAX_FLOP —
+        # cả khi một phiên/lượt (14/12: một phiên = số dư - chừa 5 - phí mở + phí lấy lại cọc, tối đa 400).
         try:
             sc = Decimal(_env("FLOP_DIRECT_SPLIT_CAP") or HARD_MAX_FLOP)
             max_flop = min(HARD_MAX_FLOP, sc) if sc > 0 else max_flop
@@ -595,6 +597,15 @@ def priority_top() -> int:
         return max(0, int(_env("FLOP_DIRECT_PRIORITY_TOP") or 10))
     except ValueError:
         return 10
+
+
+def min_session_flop() -> Decimal:
+    """FLOP_DIRECT_MIN_SESSION_FLOP: cọc tối thiểu một phiên khi dồn số dư (mặc định 4). Sai/âm -> mặc định."""
+    try:
+        v = Decimal(_env("FLOP_DIRECT_MIN_SESSION_FLOP") or DEFAULT_MIN_SESSION_FLOP)
+        return v if v >= 0 else DEFAULT_MIN_SESSION_FLOP
+    except (InvalidOperation, ValueError):
+        return DEFAULT_MIN_SESSION_FLOP
 
 
 def escrow_split() -> int:
@@ -3535,9 +3546,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 share = split_share(split_base[0], n_split, Decimal(esc) if esc is not None else None)
                 if share is not None:
                     max_flop = _flop_str(min(Decimal(max_flop), share))
+                floor = max(min_session_flop(), Decimal(esc) if esc is not None else Decimal(0))
                 max_flop = size_escrow_all(Decimal(max_flop), avail(), (Decimal(str(limit)) - Decimal(str(ds["escrow"])))
-                                           if cfg["per_day"] > 0 else None, combined_left(),
-                                           Decimal(esc) if esc is not None else None)
+                                           if cfg["per_day"] > 0 else None, combined_left(), floor)
                 out["escrow"] = max_flop
                 log(f"[direct] dồn số dư: escrow phiên này {max_flop} FLOP (trần {cfg['max_flop']}, "
                     f"chia {cfg.get('split') or 1} phiên/lượt, "

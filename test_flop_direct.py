@@ -106,7 +106,7 @@ def test_off_by_default_makes_no_calls(monkeypatch):
     ("FLOP_DIRECT_MINER", "5notanaddress", "không phải địa chỉ SS58"),
     ("FLOP_DIRECT_ENDPOINT", "http://miner.example", "https://"),
     ("FLOP_DIRECT_MODEL", "qwen; rm -rf /", "ký tự lạ"),
-    ("FLOP_DIRECT_MAX_FLOP", "999", "<= 200"),
+    ("FLOP_DIRECT_MAX_FLOP", "999", "<= 400"),
     ("FLOP_DIRECT_MAX_FLOP", "-1", "số dương"),
     ("FLOP_DIRECT_VIA", "force", "FLOP_DIRECT_ALLOW_FORCE=on"),
     ("FLOP_DIRECT_VIA", "auto", "FLOP_DIRECT_ALLOW_FORCE=on"),
@@ -496,8 +496,8 @@ def test_offer_above_the_escrow_cap_is_not_bought(monkeypatch):
     assert r["outcome"] == "no_offer" and "FLOP_DIRECT_ESCROW_CAP" in r["reason"] and cli.calls == []
     monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "3")
     assert step({}, CLI(), offers=[offer(min_escrow=2 * 10 ** 18)])["outcome"] == "opened"
-    monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "5000")                 # trần cứng 200 vẫn áp
-    assert step({}, CLI(), offers=[offer(min_escrow=300 * 10 ** 18)])["outcome"] == "no_offer"
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "5000")                 # trần cứng 400 vẫn áp
+    assert step({}, CLI(), offers=[offer(min_escrow=500 * 10 ** 18)])["outcome"] == "no_offer"
 
 
 def test_no_offer_means_no_cli_call():
@@ -3869,6 +3869,7 @@ def _escrow_all(monkeypatch, per_day="10.5"):
 def test_escrow_all_puts_the_whole_balance_minus_fees_into_one_session(monkeypatch):
     _escrow_all(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "1")
+    monkeypatch.setenv("FLOP_DIRECT_SPLIT_CAP", "10")                   # trần mỗi phiên khi dồn số dư
     for bal, want in (("10.49", "10"), ("5.2", "5.05")):
         cli = CLI()
         r = step({}, cli, balance_fn=lambda a, b=bal: Decimal(b), offers=[offer(min_escrow=5 * 10 ** 17)])
@@ -4385,3 +4386,19 @@ def test_prefer_tiers_split_on_pipe(monkeypatch):
     assert fd.prefer_miners() == ("5AAAAAAA", "5BBBBBBB", "5CCCCCCC", "5DDDDDDD")
     tiers = fd.prefer_tiers()
     assert fd.prefer_tier("5CCCCCCCxyz", tiers) == 1 and fd.prefer_tier("5Zzzzzzz", tiers) == -1
+
+
+
+def test_one_session_takes_balance_minus_reserve_and_fees_between_4_and_400(monkeypatch):
+    _escrow_all(monkeypatch, per_day="5000")
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    for bal, want in (("57.3", "51.3"), ("900", "400")):
+        cli = CLI()
+        r = step({}, cli, balance_fn=lambda a, b=bal: Decimal(b), offers=[offer(min_escrow=5 * 10 ** 17)])
+        run = cli.sessions()[0]["cmd"]
+        assert r["outcome"] == "opened" and run[run.index("--max-flop") + 1] == want
+    cli = CLI()                                                        # 9.5 - 6 = 3.5 < tối thiểu 4: chờ faucet
+    r = step({}, cli, balance_fn=lambda a: Decimal("9.5"), offers=[offer(min_escrow=5 * 10 ** 17)])
+    assert r["outcome"] == "low_balance" and cli.sessions() == []

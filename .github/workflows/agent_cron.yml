@@ -429,8 +429,10 @@ jobs:
           # Miner ưu tiên theo BẬC (ngăn "|"): Qwen3-32B | QuantNode | H100 sslip | FLOPMesh — thử hết bậc trước rồi mới bậc sau.
           FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS || '5CAcLaYx 5CCzDv9k 5EbokHet 5EHjAPuB 5GdwqKze | 5Eeo7nKc 5Hh4nv6Z 5FgWgg1j 5GWQdnoL 5GE9fHKN 5GFDCKnc 5HNNYYvY 5Ge5Tsqb | 5HJxdxY2 5DCWpAi9 | 5FRyMB7L 5H1HqHo3 5CMV6XE1 5CXKxVea 5GcDw7J1 5D23D1wq 5GmYG1wN 5FRi2U7S 5FcTTpD8 5GecUN7f 5HEW99y1' }}
           FLOP_DIRECT_PRIORITY_TOP: ${{ vars.FLOP_DIRECT_PRIORITY_TOP || '12' }}
-          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '2' }}
-          FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '2' }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '1' }}
+          FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '1' }}
+          # 14/12: MỘT phiên/lượt, cọc = số dư - chừa 5 - phí dự kiến (mở kênh + lấy lại cọc), tối đa 400, tối thiểu 4.
+          FLOP_DIRECT_MIN_SESSION_FLOP: ${{ vars.FLOP_DIRECT_MIN_SESSION_FLOP || '4' }}
           FLOP_DIRECT_SPLIT_CAP: ${{ vars.FLOP_DIRECT_SPLIT_CAP }}
           # agent-flop: ví ~10 FLOP/ngày -> phiên ~1 FLOP. Khớp mặc định trong miner_scout.yml.
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '10' }}
