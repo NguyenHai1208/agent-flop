@@ -488,10 +488,10 @@ jobs:
           # RPC đọc nonce ví (gỡ sớm khoản giữ "không rõ kết quả"); trống = testnet.flop.network trên testnet.
           # 12/12: RPC chính thức tụt ~1 600 s so với chain, PublicNode ~3 s -> dùng PublicNode cho cả đọc (nonce, số dư, kiểm
           # độ mới) lẫn CLI (`--rpc`) và lấy lại escrow. Đặt Repo Variable để đổi; https/wss phải cùng một nhà cung cấp.
-          # 13/12 21:45Z: chuyển sang RPC cumulo (rpc_probe: đúng genesis, đồng bộ với RPC chính thức, wss OK). Quay lại
-          # PublicNode: đặt Repo Variable FLOP_DIRECT_RPC_URL / FLOP_DIRECT_CLI_RPC = https:// / wss://flop-testnet-rpc.publicnode.com
-          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop.rpc.testnet.cumulo.me' }}
-          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop.rpc.testnet.cumulo.me' }}
+          # 14/12 18:50Z: cumulo kẹt (block đứng yên, finalized chậm ~750 block) -> quay lại PublicNode. Thử cumulo lại:
+          # đặt Repo Variable FLOP_DIRECT_RPC_URL / FLOP_DIRECT_CLI_RPC = https:// / wss://flop.rpc.testnet.cumulo.me
+          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
+          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
           FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS || '120000' }}
