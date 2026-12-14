@@ -71,6 +71,10 @@ ASYNC_MAX_AGE = 6 * 3600           # biên nhận treo quá lâu -> bỏ, gửi 
 DEFAULT_MIN_REFILL_SPEND = 0.425
 REFILL_POLL_SEC = 120
 SPEND_MISSING_RETRY = 600
+# Chốt "chưa chi phần cấp trước thì chưa xin" chỉ giữ tối đa chừng này sau lần cấp ghi nhận: quá hạn thì cứ gửi, faucet
+# tự kiểm chi (từ chối agent_spend_missing là kết quả 4xx rẻ, có hẹn lại). 14/12 22:30Z: ghi nhận nhầm một khoản cấp
+# (claimed-onchain) khi ví đã hết tiền -> không chi được -> không bao giờ xin lại (kẹt).
+SPEND_GATE_MAX_SEC = 1800
 _CLAIMED = ("claimed", "claimed-async", "claimed-onchain", "claimed-queued")
 _TRANSFERS = {"transfer", "transferkeepalive", "transferallowdeath"}
 _BATCHES = {"batch", "batchall", "forcebatch"}
@@ -278,7 +282,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     min_spend = _num(rec.get("min_refill")) or DEFAULT_MIN_REFILL_SPEND
     spent_ok = spent_since is not None and float(spent_since) + 1e-12 >= min_spend
     after_grant = str(rec.get("last_outcome") or "") in _CLAIMED
-    if after_grant and spent_since is not None and not spent_ok and not rec.get("receipt"):
+    gate_fresh = now_i - int(rec.get("last_ok_ts") or 0) < SPEND_GATE_MAX_SEC
+    if after_grant and spent_since is not None and not spent_ok and not rec.get("receipt") and gate_fresh:
         return rec, "wait", None                       # chưa chi đủ phần cấp trước: faucet sẽ từ chối, khỏi gửi
     if now_i < int(rec.get("next_ts") or 0) and not (after_grant and spent_ok):
         return rec, "wait", None

@@ -60,7 +60,7 @@ def test_claim_signs_exact_official_message_and_waits_for_spend_before_reclaimin
     assert rec["at"] == int(NOW)
     # Chưa chi đủ phần vừa cấp (luật 11/12): không gọi mạng.
     calls = []
-    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 3600, _get(calls=calls), _post([], []), spent_since=0.3)
+    rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 1200, _get(calls=calls), _post([], []), spent_since=0.3)
     assert out2 == "wait" and calls == []
     # Đã chi đủ: xin lại ngay.
     sent2 = []
@@ -198,9 +198,15 @@ def test_502_but_paid_on_chain_is_recorded_and_waits_for_spend():
     assert out2 == "claimed-onchain" and "10 FLOP" in alert and calls == []
     assert rec2["nonce"] is None and rec2["last_ok_ts"] == int(paid_at)
     assert rec2["next_ts"] == int(NOW + 1000) + fac.REFILL_POLL_SEC and rec2["claims"][-1]["tx"] == "0xfeed"
-    rec3, out3, _ = fac.run_step(rec2, KEY, ADDR, NOW + 2000, _get(), _post([], []),
+    rec3, out3, _ = fac.run_step(rec2, KEY, ADDR, NOW + 1500, _get(), _post([], []),
                                  grants_fn=lambda a: [_batch(paid_at)], spent_since=0.0)
     assert out3 == "wait"
+    # Cổng "chưa chi" chỉ giữ tối đa 30 phút sau lần cấp: quá thì vẫn gửi, faucet tự quyết
+    # (ghi nhận cấp tiền nhầm từng làm agent ngừng xin cả tiếng khi ví không còn gì để chi).
+    sent4 = []
+    rec4, out4, _ = fac.run_step(rec2, KEY, ADDR, paid_at + fac.SPEND_GATE_MAX_SEC + 60, _get(), _post([_retry502()], sent4),
+                                 grants_fn=lambda a: [_batch(paid_at)], spent_since=0.0)
+    assert out4 != "wait" and len(sent4) == 1
 
 
 def test_grant_older_than_the_pending_nonce_or_already_known_is_ignored():
