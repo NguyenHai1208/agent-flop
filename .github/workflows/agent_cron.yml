@@ -493,6 +493,8 @@ jobs:
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
+          # RPC dự phòng (host, ngăn dấu cách): RPC chính chậm/kẹt thì lượt đó tự dùng host đầu tiên đủ mới; "off" = tắt.
+          FLOP_DIRECT_RPC_FALLBACKS: ${{ vars.FLOP_DIRECT_RPC_FALLBACKS }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
           FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS || '120000' }}
           # Chấm sức khoẻ miner qua explorer (mặc định bật; "off" = xoay vòng mù như cũ).

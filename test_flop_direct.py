@@ -632,6 +632,7 @@ def test_agent_step_wires_explorer_prompts_and_booking(monkeypatch):
 
 
 def test_agent_step_skips_sessions_while_the_rpc_is_stale(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_RPC_FALLBACKS", "off")              # RPC dự phòng có test riêng
     monkeypatch.setenv("FLOP_GATEWAY_PROMPTS", "q1|q2")
     cli = CLI()
     monkeypatch.setattr(fd, "_run", cli)

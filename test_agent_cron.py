@@ -4860,3 +4860,36 @@ def test_direct_day_counter_is_raised_to_the_escrow_the_chain_shows_today(monkey
     monkeypatch.setenv("FLOP_DIRECT_ENABLED", "off")
     monkeypatch.setattr(ac.requests, "get", lambda *a, **k: pytest.fail("mua trực tiếp tắt: không gọi explorer"))
     ac.direct_day_floor_from_chain({}, pk, now)
+
+
+def test_pick_direct_rpc_falls_back_to_a_fresh_host(monkeypatch):
+    import agent_cron as ac
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://stuck.example")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://stuck.example")
+    monkeypatch.setenv("FLOP_DIRECT_RPC_FALLBACKS", "fresh.example other.example")
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: call("x", []))
+    calls = []
+
+    def make_call(h):
+        def call(m, p):
+            calls.append(h)
+            return "" if h == "fresh.example" else "lệch 900s"
+        return call
+    logs = []
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "fresh.example"
+    assert calls == ["stuck.example", "fresh.example"]
+    import os
+    assert os.environ["FLOP_DIRECT_RPC_URL"] == "https://fresh.example"
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://fresh.example" and "dự phòng" in logs[0]
+
+
+def test_pick_direct_rpc_keeps_a_fresh_primary(monkeypatch):
+    import agent_cron as ac
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://good.example")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://good.example")
+    monkeypatch.delenv("FLOP_DIRECT_RPC_FALLBACKS", raising=False)
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: "")
+    assert ac.pick_direct_rpc("testnet", make_call=lambda h: None, log=lambda m: None) == "good.example"
+    import os
+    assert os.environ["FLOP_DIRECT_RPC_URL"] == "https://good.example"
+    assert ac.pick_direct_rpc("devnet", make_call=lambda h: None) == ""

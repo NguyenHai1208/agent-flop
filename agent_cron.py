@@ -6051,6 +6051,10 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
                 v = direct_rpc_free_balance(rpc_call, addr)
             return v
 
+        try:
+            pick_direct_rpc(network)
+        except Exception as e:
+            print(f"[direct] chọn RPC dự phòng lỗi ({type(e).__name__})")
         rpc_url = direct_rpc_url(network)
 
         def rpc_call(method, params):
@@ -6218,6 +6222,54 @@ def direct_rpc_not_ready(call) -> str:
     """'' nếu RPC mua trực tiếp đủ mới để SDK ký lệnh chi, ngược lại là lý do (flop_direct.rpc_not_ready_reason)."""
     import flop_direct
     return flop_direct.rpc_not_ready_reason(call, lambda: time.time() * 1000)
+
+
+DEFAULT_RPC_FALLBACKS = "flop-testnet-rpc.publicnode.com testnet.flop.network flop.rpc.testnet.cumulo.me"
+
+
+def _host_of(url: str) -> str:
+    return str(url or "").split("://", 1)[-1].split("/", 1)[0].strip()
+
+
+def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
+    """Chọn RPC cho lượt mua trực tiếp: RPC chính (FLOP_DIRECT_RPC_URL) nếu đủ mới để SDK ký; không thì RPC dự phòng đầu
+    tiên đủ mới trong FLOP_DIRECT_RPC_FALLBACKS (tên host, cùng host phục vụ https + wss) và đặt cả FLOP_DIRECT_RPC_URL lẫn
+    FLOP_DIRECT_CLI_RPC sang host đó cho lượt này. 14/12: cumulo đứng block (finalized chậm ~750 block) -> mọi lượt rpc_down
+    cả buổi dù PublicNode vẫn mới. Trả host đã chọn ('' = giữ nguyên)."""
+    if network != "testnet":
+        return ""
+    raw = os.environ.get("FLOP_DIRECT_RPC_FALLBACKS", "").strip()
+    if raw.lower() in ("off", "none", "0"):
+        return ""
+    primary = _host_of(direct_rpc_url(network))
+    hosts = [primary] + [h for h in (raw or DEFAULT_RPC_FALLBACKS).split() if h and h != primary]
+    if make_call is None:
+        def make_call(host):
+            def call(method, params):
+                r = requests.post(f"https://{host}/", json={"jsonrpc": "2.0", "id": 1, "method": method,
+                                                            "params": params},
+                                  headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
+                r.raise_for_status()
+                d = r.json() or {}
+                if "result" not in d:
+                    raise ValueError(str(d.get("error"))[:80])
+                return d["result"]
+            return call
+    why0 = ""
+    for i, h in enumerate(hosts):
+        try:
+            why = direct_rpc_not_ready(make_call(h))
+        except Exception as e:
+            why = type(e).__name__
+        if not why:
+            if i:
+                os.environ["FLOP_DIRECT_RPC_URL"] = f"https://{h}"
+                os.environ["FLOP_DIRECT_CLI_RPC"] = f"wss://{h}"
+                log(f"[direct] RPC chính {primary} chưa dùng được ({why0[:90]}) — lượt này dùng RPC dự phòng {h}")
+            return h
+        if not i:
+            why0 = why
+    return ""
 
 
 def direct_rpc_url(network: str) -> str:
