@@ -575,10 +575,30 @@ def prefer_tier(miner: str, tiers) -> int:
     return -1
 
 
+LOW_CEILING_WAIT_SEC = 6 * 3600
+
+
+def min_miner_fee_ceiling() -> float:
+    """FLOP_DIRECT_MIN_MINER_FEE_CEILING: chỉ mở phiên với miner có trần phí LỚN HƠN mức này (mặc định 50 = trần mặc
+    định của miner; 0 = không lọc). Miner báo "exceeds offer ceiling Nx" với N <= mức này bị bỏ 6 giờ."""
+    try:
+        return max(0.0, float(_env("FLOP_DIRECT_MIN_MINER_FEE_CEILING") or 50))
+    except ValueError:
+        return 50.0
+
+
 def offer_refusal_wait(why: str) -> tuple:
     """(giây nghỉ, lý do) khi miner không ký offer. Từ chối vì PHÍ CHAIN vượt trần của miner hay vì HẾT CHỖ là tạm thời:
     nghỉ ngắn rồi thử lại, trong lượt thì mở phiên với miner kế tiếp còn ký (13/12 22:25Z: phí 61x, nhiều miner trần 50x)."""
     w = str(why or "").lower()
+    m = re.search(r"offer ceiling\s*([0-9]+(?:\.[0-9]+)?)\s*x", w)
+    if m:
+        ceil, need = float(m.group(1)), min_miner_fee_ceiling()
+        if need > 0 and ceil <= need:
+            # 15/12: chỉ mở phiên với miner chấp nhận phí > 50x. Miner tự báo trần thấp -> bỏ lâu, kiểm lại sau 6 giờ
+            # (phòng miner nâng trần).
+            return LOW_CEILING_WAIT_SEC, (f"trần phí của miner chỉ {ceil:g}x (chỉ mở phiên với miner chấp nhận "
+                                          f"phí > {need:g}x)")
     if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
         return 300, "miner từ chối vì phí chain vượt trần phí của miner"
     if "no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w:

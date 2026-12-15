@@ -4331,7 +4331,8 @@ def test_session_info_check_reads_calibration_and_speed():
 
 
 def test_offer_refusal_for_fee_or_capacity_is_a_short_skip():
-    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 61.57x exceeds offer ceiling 50x"}')[0] == 300
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 61.57x exceeds offer ceiling 50x"}')[0] == 6 * 3600
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 161x exceeds offer ceiling 150x"}')[0] == 300
     assert fd.offer_refusal_wait('HTTP 503 {"offer_min_escrow": 1.0, "fee_multiplier": 61.6}')[0] == 300
     assert fd.offer_refusal_wait('HTTP 503 {"error":"no free capacity for another offer"}')[0] == 180
     assert fd.offer_refusal_wait('HTTP 503 {"error":"offer headroom guard: 14 free slot(s)"}')[0] == 180
@@ -4417,3 +4418,13 @@ def test_unlock_min_lets_a_small_session_spend_what_the_faucet_asks(monkeypatch)
     cli = CLI()                                                        # 6.3 - 6 = 0.3 < 0.43: vẫn chờ
     r = step({}, cli, balance_fn=lambda a: Decimal("6.3"), offers=[offer(min_escrow=1 * 10 ** 17)])
     assert r["outcome"] == "low_balance" and cli.sessions() == []
+
+
+def test_low_fee_ceiling_miner_is_dropped_for_6h_unless_filter_off(monkeypatch):
+    monkeypatch.delenv("FLOP_DIRECT_MIN_MINER_FEE_CEILING", raising=False)
+    wait, why = fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 99.98x exceeds offer ceiling 50x"}')
+    assert wait == 6 * 3600 and "50x" in why and "> 50x" in why
+    monkeypatch.setenv("FLOP_DIRECT_MIN_MINER_FEE_CEILING", "0")
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 99.98x exceeds offer ceiling 50x"}')[0] == 300
+    monkeypatch.setenv("FLOP_DIRECT_MIN_MINER_FEE_CEILING", "80")
+    assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 99x exceeds offer ceiling 75x"}')[0] == 6 * 3600
