@@ -34,7 +34,7 @@ WAIT_MAX = 2 * DAY                 # hẹn xa hơn 2 ngày = rác, kẹp lại
 SIG_FAIL_PAUSE = 7 * DAY
 REFUSE_MIN = 6 * 3600              # bị từ chối không kèm giờ chờ -> thử lại sau ≥ 6 giờ
 NETWORK_RETRY = 900                # lỗi mạng / 5xx -> 15 phút, GIỮ nonce (gửi lại an toàn)
-CLOSED_RETRY = 1800                # faucet đóng / hết tiền -> 30 phút
+CLOSED_RETRY = 600                 # faucet đóng / hết tiền -> kiểm lại sau 10 phút (chỉ đọc /limits, kể cả ngoài khung)
 MAX_AMOUNT = 1000.0                # làn agent cấp 10; số lớn hơn mức này là đơn vị sai -> không tin
 # Khoản người khác chuyển vào NHỎ hơn mức này không phải faucet (faucet cấp 10 / 25 FLOP). Testnet 29/11 08:32Z: một ví
 # lạ chuyển 0.001 FLOP vào ví agent -> bị đọc thành "đã nhận faucet", lịch xin tự hoãn 24 giờ dù chưa nhận gì.
@@ -388,7 +388,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
 
     slot = slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN) if sleep is not None else None
     slot_ok, slot_left, slot_next = slot_info(now_i, slot)
-    if not slot_ok:
+    was_closed = str(rec.get("last_outcome") or "").startswith("faucet-closed")
+    if not slot_ok and not was_closed:
         return rec, "wait-slot", None                  # ngoài khung của GitHub (khung kia là của máy nhà): không gửi
     try:
         cs, chain = http_get(f"{base}/chain")
@@ -406,6 +407,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     path = agent.get("claimPath")
     if ls != 200 or fau.get("status") != "open" or not isinstance(path, str) or not path.startswith("/"):
         return done(f"faucet-closed:{fau.get('status')}", retry=CLOSED_RETRY)
+    if not slot_ok:
+        # Faucet vừa mở lại nhưng đang ngoài khung của GitHub: chờ đúng đầu khung kế tiếp mới gửi.
+        rec["last_outcome"] = "faucet-open"
+        rec["next_ts"] = now_i + int(slot_next)
+        return _trim(rec), "wait-slot", None
 
     mr = _num(agent.get("minimumRefillSpendFlop"))
     if mr is not None and 0 < mr < 1000:

@@ -53,7 +53,7 @@ DEFAULT_FILE = Path(os.environ.get("USERPROFILE") or Path.home()) / ".flop-fauce
 EXPLORER = "https://testnet.flopscan.io"
 TRIES = 15                         # mỗi đợt 15 lượt (cách nhau PAUSE_SEC), các đợt cách nhau 20 phút
 PAUSE_SEC = 20
-CLOSED_WAIT = 1800
+CLOSED_WAIT = 600                     # faucet đóng / hết tiền: kiểm lại sau 10 phút
 TRANSIENT_WAIT = 900
 # Faucet vẫn bận sau một đợt TRIES x PAUSE_SEC (~5 phút): đợt sau bắt đầu 20 phút sau ĐẦU đợt này (theo yêu cầu: mỗi
 # 20 phút một đợt, mỗi đợt 15 lượt). Lưu ý đã đo: 02/12 gửi dày (32 POST/~15 phút) và 03/12 (22 POST/~18 phút) đều bị

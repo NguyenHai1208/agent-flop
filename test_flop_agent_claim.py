@@ -1,3 +1,4 @@
+import json
 import pytest
 """Làn agent của faucet testnet (flop_agent_claim): kiểm mạng trước khi ký, đúng chuỗi ký, giữ nonce khi chưa có
 kết quả cuối, thử bản <Bytes> đúng một lần, không gõ lặp khi bị từ chối."""
@@ -541,3 +542,29 @@ def test_github_burst_only_starts_in_its_slot_and_next_burst_is_the_next_slot(mo
     assert 840 + sum(naps) <= 1200 - fac.SLOT_END_MARGIN_SEC
     assert len(sent) == len(naps) + 1 <= fac.DEFAULT_BURST_TRIES
     assert rec["next_ts"] == base + 1800
+
+
+def test_closed_faucet_is_rechecked_every_10_minutes_even_outside_the_slot(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    base = 1_795_599_600
+    priv = Ed25519PrivateKey.generate()
+    closed = json.loads(json.dumps(LIMITS))
+    closed["faucet"]["status"] = "low_balance"
+    sent = []
+    rec, out, _ = fac.run_step({}, priv, "5Addr", base + 660, _get(limits=closed), _post([], sent), sleep=lambda s: None)
+    assert out == "faucet-closed:low_balance" and rec["next_ts"] == base + 660 + 600 and not sent
+    # Phút :21 (khung máy nhà): vẫn đọc /limits vì faucet đang đóng; còn đóng -> hẹn 10 phút nữa.
+    calls = []
+    rec, out, _ = fac.run_step(rec, priv, "5Addr", base + 1260, _get(limits=closed, calls=calls), _post([], sent),
+                               sleep=lambda s: None)
+    assert out == "faucet-closed:low_balance" and calls and rec["next_ts"] == base + 1860 and not sent
+    # Phút :31 faucet mở lại, đang trong khung GitHub -> gửi ngay.
+    # Còn nếu mở lại lúc ngoài khung (phút :21) -> không gửi, hẹn đúng đầu khung kế tiếp (:30).
+    rec = dict(rec, next_ts=base + 2400)
+    rec2, out2, _ = fac.run_step(rec, priv, "5Addr", base + 2460, _get(), _post([], sent), sleep=lambda s: None)
+    assert out2 == "wait-slot" and not sent and rec2["next_ts"] == base + 3000
+    # Lượt sau ngoài khung: trở lại im lặng, không đọc faucet.
+    calls = []
+    rec3, out3, _ = fac.run_step(dict(rec2, next_ts=0), priv, "5Addr", base + 2700, _get(calls=calls), _post([], sent),
+                                 sleep=lambda s: None)
+    assert out3 in ("wait", "wait-slot") and not calls
