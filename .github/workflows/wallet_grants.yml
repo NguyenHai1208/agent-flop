@@ -26,3 +26,5 @@ jobs:
           HOURS: ${{ inputs.hours }}
           ADDR: ${{ inputs.addr }}
         run: python tools/wallet_grants.py
+      - name: Faucet activity
+        run: python tools/faucet_activity.py
