@@ -138,6 +138,92 @@ def compare(hosts, rounds=3):
         time.sleep(10)
 
 
+def _ws_open(host, timeout=10.0):
+    raw = socket.create_connection((host, 443), timeout=timeout)
+    s = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    s.settimeout(timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall((f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {UA}\r\n\r\n").encode())
+    hdr = b""
+    while CRLF2 not in hdr:
+        c = s.recv(1024)
+        if not c:
+            raise ConnectionError("đóng khi upgrade")
+        hdr += c
+    head, rest = hdr.split(CRLF2, 1)
+    if b" 101 " not in head.split(b"\r\n", 1)[0] + b" ":
+        raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
+    return s, _Reader(s, rest)
+
+
+def _ws_call(s, rd, method, params, rid):
+    payload = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode()
+    mask = os.urandom(4)
+    frame = bytes([0x81, 0x80 | len(payload)]) if len(payload) < 126 else \
+        bytes([0x81, 0x80 | 126]) + struct.pack(">H", len(payload))
+    s.sendall(frame + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+    for _ in range(20):
+        h = rd.take(2)
+        n = h[1] & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", rd.take(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", rd.take(8))[0]
+        data = rd.take(n)
+        op = h[0] & 0x0F
+        if op == 8:
+            raise ConnectionError(f"server đóng websocket ({data[:2].hex()})")
+        if op == 1 and data:
+            d = json.loads(data.decode(errors="replace"))
+            if d.get("id") == rid:
+                return d.get("result")
+    raise ConnectionError("không có trả lời")
+
+
+def ws_hold(host, secs=240, every=10):
+    """Giữ MỘT websocket như CLI trong một phiên: mỗi `every` giây hỏi block đã chốt. Đếm lần đứt / chậm,
+    độ trễ trả lời và độ chậm của block đã chốt so với đồng hồ (SDK chỉ ký khi <= 16 s)."""
+    t0 = time.time()
+    drops, calls, slow, lat, lags, rid, s = 0, 0, 0, [], [], 0, None
+    while time.time() - t0 < secs:
+        try:
+            if s is None:
+                s, rd = _ws_open(host)
+            rid += 1
+            t = time.time()
+            fh = _ws_call(s, rd, "chain_getFinalizedHead", [], rid)
+            rid += 1
+            hd = _ws_call(s, rd, "chain_getHeader", [fh], rid)
+            dt = time.time() - t
+            calls += 1
+            lat.append(dt)
+            slow += dt > 5
+            # mốc thời gian block: extrinsic timestamp không có trong header -> dùng chênh số block với best
+            rid += 1
+            best = int(_ws_call(s, rd, "chain_getHeader", [], rid)["number"], 16)
+            lags.append(best - int(hd["number"], 16))
+        except Exception as e:
+            drops += 1
+            print(f"  {host}: đứt/lỗi sau {time.time() - t0:.0f}s: {str(e)[:120]}")
+            try:
+                s.close()
+            except Exception:
+                pass
+            s = None
+        time.sleep(every)
+    try:
+        s.close()
+    except Exception:
+        pass
+    lat.sort()
+    p50 = lat[len(lat) // 2] if lat else None
+    mx = lat[-1] if lat else None
+    print(f"[hold] {host}: {calls} lần hỏi trong {secs}s, đứt/lỗi {drops}, chậm >5s {slow}, "
+          f"trả lời p50={p50 and round(p50, 2)}s max={mx and round(mx, 2)}s, "
+          f"best-finalized {min(lags) if lags else '-'}..{max(lags) if lags else '-'} block")
+
+
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -146,6 +232,14 @@ def main():
     hosts = [h.strip() for h in os.environ.get("PROBE_COMPARE", "").split() if h.strip()]
     if hosts:
         compare(hosts)
+        hold = int(os.environ.get("PROBE_HOLD_SEC") or 0)
+        if hold > 0:
+            import threading
+            th = [threading.Thread(target=ws_hold, args=(h, hold)) for h in hosts]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join()
     print(trace())
     ok = 0
     for i in range(TRIES):
