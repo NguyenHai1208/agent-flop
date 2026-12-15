@@ -6265,7 +6265,7 @@ def direct_rpc_not_ready(call) -> str:
     return flop_direct.rpc_not_ready_reason(call, lambda: time.time() * 1000)
 
 
-DEFAULT_RPC_FALLBACKS = "flop-testnet-rpc.publicnode.com testnet.flop.network flop.rpc.testnet.cumulo.me"
+DEFAULT_RPC_FALLBACKS = "flop-testnet-rpc.publicnode.com testnet.flop.network"   # 15/12: cumulo chậm ~200 block đã chốt -> bỏ
 
 
 def _host_of(url: str) -> str:
