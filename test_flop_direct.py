@@ -4402,3 +4402,18 @@ def test_one_session_takes_balance_minus_reserve_and_fees_between_4_and_400(monk
     cli = CLI()                                                        # 9.5 - 6 = 3.5 < tối thiểu 4: chờ faucet
     r = step({}, cli, balance_fn=lambda a: Decimal("9.5"), offers=[offer(min_escrow=5 * 10 ** 17)])
     assert r["outcome"] == "low_balance" and cli.sessions() == []
+
+
+def test_unlock_min_lets_a_small_session_spend_what_the_faucet_asks(monkeypatch):
+    _escrow_all(monkeypatch, per_day="5000")
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_FLOP", "0.43")      # agent_cron đặt khi faucet báo agent_spend_missing
+    cli = CLI()                                                        # 6.88 - 6 = 0.88: phiên mở khoá, ví còn > 5
+    r = step({}, cli, balance_fn=lambda a: Decimal("6.88"), offers=[offer(min_escrow=5 * 10 ** 17)])
+    run = cli.sessions()[0]["cmd"]
+    assert r["outcome"] == "opened" and run[run.index("--max-flop") + 1] == "0.88"
+    cli = CLI()                                                        # 6.3 - 6 = 0.3 < 0.43: vẫn chờ
+    r = step({}, cli, balance_fn=lambda a: Decimal("6.3"), offers=[offer(min_escrow=1 * 10 ** 17)])
+    assert r["outcome"] == "low_balance" and cli.sessions() == []

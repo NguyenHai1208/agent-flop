@@ -3565,6 +3565,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             av = avail()
             if av is not None and Decimal(max_flop) > av:
                 last = ("low_balance", low_reason(max_flop))
+                if esc is not None and Decimal(esc) > av >= min_session_flop():
+                    # Chỉ MINER NÀY đòi cọc tối thiểu vượt số khả dụng: miner khác có thể nhận cọc nhỏ hơn.
+                    st.update(wait_until=now + 300, wait_why="đòi cọc tối thiểu vượt số khả dụng")
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — đòi cọc tối thiểu {esc} FLOP > khả dụng "
+                        f"{_flop_str(av)} FLOP; thử miner kế tiếp, kiểm lại miner này sau 5 phút")
+                    continue
                 break
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.

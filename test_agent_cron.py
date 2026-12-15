@@ -4893,3 +4893,32 @@ def test_pick_direct_rpc_keeps_a_fresh_primary(monkeypatch):
     import os
     assert os.environ["FLOP_DIRECT_RPC_URL"] == "https://good.example"
     assert ac.pick_direct_rpc("devnet", make_call=lambda h: None) == ""
+
+
+def test_spend_unlock_min_only_after_spend_missing_refusal(monkeypatch):
+    import flop_agent_claim as fac
+    import token_manager as tm
+    monkeypatch.delenv("FLOP_DIRECT_SPEND_UNLOCK", raising=False)
+    monkeypatch.setattr(tm, "ledger_mode", lambda: "testnet")
+    monkeypatch.setattr(tm, "direct_spent_since", lambda ts: 0.0)
+    assert ac.spend_unlock_min({}) is None
+    st = {fac.KEY: {"spend_missing_ts": 100, "last_ok_ts": 50}}
+    assert ac.spend_unlock_min(st) == "0.43"
+    monkeypatch.setattr(tm, "direct_spent_since", lambda ts: 0.5)    # đã chi đủ: không cần nữa
+    assert ac.spend_unlock_min(st) is None
+    monkeypatch.setattr(tm, "direct_spent_since", lambda ts: 0.0)
+    monkeypatch.setenv("FLOP_DIRECT_SPEND_UNLOCK", "off")
+    assert ac.spend_unlock_min(st) is None
+
+
+def test_direct_step_sets_and_restores_unlock_min(monkeypatch):
+    import os
+    import flop_agent_claim as fac
+    import token_manager as tm
+    monkeypatch.setattr(tm, "ledger_mode", lambda: "testnet")
+    monkeypatch.setattr(tm, "direct_spent_since", lambda ts: 0.0)
+    monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_FLOP", "4")
+    seen = []
+    monkeypatch.setattr(ac, "_direct_session_step", lambda s, k, n: seen.append(os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"]) or "ok")
+    assert ac.direct_session_step({fac.KEY: {"spend_missing_ts": 1}}, None, 0) == "ok"
+    assert seen == ["0.43"] and os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"] == "4"

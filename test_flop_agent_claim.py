@@ -568,3 +568,13 @@ def test_closed_faucet_is_rechecked_every_10_minutes_even_outside_the_slot(monke
     rec3, out3, _ = fac.run_step(dict(rec2, next_ts=0), priv, "5Addr", base + 2700, _get(calls=calls), _post([], sent),
                                  sleep=lambda s: None)
     assert out3 in ("wait", "wait-slot") and not calls
+
+
+def test_spend_missing_refusal_is_marked_and_cleared_by_a_grant():
+    sent = []
+    refused = (403, {"error": "spend first", "reason": "agent_spend_missing"}, {})
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([refused], sent))
+    assert out == "refused:403:agent_spend_missing" and rec["spend_missing_ts"] == int(NOW)
+    rec2, out2, _ = fac.run_step(dict(rec, next_ts=0), KEY, ADDR, NOW + 700, _get(),
+                                 _post([(200, {"success": True, "amount": 10, "txHash": "0x1"}, None)], sent), spent_since=1.0)
+    assert out2.startswith("claimed") and "spend_missing_ts" not in rec2

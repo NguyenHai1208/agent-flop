@@ -317,6 +317,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 rec["nonce"] = None
                 rec.pop("receipt", None)
                 rec["last_ok_ts"] = g["ts"]
+                rec.pop("spend_missing_ts", None)
                 rec.setdefault("claims", []).append({"ts": g["ts"], "amount": g["amount"], "tx": g["tx"],
                                                      "tier": "onchain"})
                 return done("claimed-onchain", retry=REFILL_POLL_SEC,
@@ -328,9 +329,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
 
     def ok(amt, tx, tier, how):
         rec["nonce"] = None
+        rec.pop("spend_missing_ts", None)
         rec.pop("receipt", None)
         rec.pop("receipt_at", None)
         rec["last_ok_ts"] = now_i
+        rec.pop("spend_missing_ts", None)
         good = amt is not None and amt <= MAX_AMOUNT
         rec.setdefault("claims", []).append({"ts": now_i, "amount": amt if good else None, "tx": tx, "tier": tier})
         return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
@@ -456,6 +459,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec["nonce"] = None
             rec["variant"] = "wrapped" if wrapped else "raw"
             rec["last_ok_ts"] = now_i
+            rec.pop("spend_missing_ts", None)
             rec.setdefault("claims", []).append({"ts": now_i, "amount": amt if amt is not None and amt <= MAX_AMOUNT
                                                  else None, "tx": tx, "tier": str(body.get("tier") or "")[:20]})
             shown = f"{amt:g}" if amt is not None and amt <= MAX_AMOUNT else "?"
@@ -507,6 +511,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             # 30/11 07:04Z: grant_pending rồi 429 -> 10 FLOP về ví 07:05Z; trước đây coi là bị từ chối, xin lại mỗi giờ.
             rec.pop("queued", None)
             rec["last_ok_ts"] = now_i
+            rec.pop("spend_missing_ts", None)
             rec.setdefault("claims", []).append({"ts": now_i, "amount": None, "tx": "", "tier": "queued"})
             return done("claimed-queued", retry=REFILL_POLL_SEC,
                         alert=f"✅ Faucet testnet: yêu cầu của ví {address[:8]}…{address[-4:]} đã vào hàng cấp "
@@ -516,6 +521,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if reason == "agent_spend_missing":
             # Chưa thấy chi finalized của phần cấp trước (explorer trễ vài phút): thử lại sớm, không chờ 6 giờ.
             wait = min(wait, SPEND_MISSING_RETRY) if wait is not None else SPEND_MISSING_RETRY
+            rec["spend_missing_ts"] = now_i                # mua trực tiếp đọc mốc này để mở "phiên mở khoá" nhỏ
         first = rec.get("refused_reason") != reason
         rec["refused_reason"] = reason
         msg = str(body.get("error") or "")[:160]

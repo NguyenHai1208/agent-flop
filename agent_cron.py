@@ -5869,7 +5869,48 @@ def direct_watchdog_step(state: dict, now: int) -> None:
         print(f"[real-spend] bộ canh mua trực tiếp bỏ qua ({str(e)[:80]})")
 
 
+UNLOCK_MIN_FLOP = "0.43"   # phiên mở khoá: đủ chi tối thiểu 0.425 FLOP mà faucet đòi trước lần cấp tiếp
+
+
+def spend_unlock_min(state: dict):
+    """Faucet từ chối agent_spend_missing (ví chưa chi gì từ lần cấp gần nhất) mà sổ cũng chưa thấy chi đủ:
+    trả mức cọc tối thiểu cho MỘT phiên nhỏ (dưới mức tối thiểu thường 4 FLOP) để ví chi được phần faucet đòi.
+    None = không cần. 15/12: ví còn ~6.9 FLOP, chừa 6 -> 0.88 khả dụng < 4 -> không mở phiên -> không chi ->
+    faucet không cấp: kẹt vĩnh viễn."""
+    from decimal import Decimal
+    import flop_agent_claim as fac
+    rec = state.get(fac.KEY) if isinstance(state.get(fac.KEY), dict) else {}
+    ts = int(rec.get("spend_missing_ts") or 0)
+    if not ts or str(os.environ.get("FLOP_DIRECT_SPEND_UNLOCK") or "").strip().lower() in ("0", "off", "false", "no"):
+        return None
+    need = float(rec.get("min_refill") or fac.DEFAULT_MIN_REFILL_SPEND)
+    try:
+        import token_manager as _tm
+        if _tm.ledger_mode() == "testnet" and float(_tm.direct_spent_since(int(rec.get("last_ok_ts") or 0))) >= need:
+            return None                                  # đã chi đủ, chờ faucet xác nhận
+    except Exception:
+        pass
+    return str(max(Decimal(UNLOCK_MIN_FLOP), Decimal(str(need)) + Decimal("0.005")))
+
+
 def direct_session_step(state: dict, private_key, now: int) -> str:
+    unlock = spend_unlock_min(state)
+    if unlock is None:
+        return _direct_session_step(state, private_key, now)
+    old = os.environ.get("FLOP_DIRECT_MIN_SESSION_FLOP")
+    os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"] = unlock
+    print(f"[direct] faucet báo ví chưa chi từ lần cấp gần nhất — cho phép phiên mở khoá nhỏ (cọc tối thiểu {unlock} "
+          "FLOP thay vì mức thường) để chi đủ phần faucet đòi; ví vẫn giữ mức chừa")
+    try:
+        return _direct_session_step(state, private_key, now)
+    finally:
+        if old is None:
+            os.environ.pop("FLOP_DIRECT_MIN_SESSION_FLOP", None)
+        else:
+            os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"] = old
+
+
+def _direct_session_step(state: dict, private_key, now: int) -> str:
     """Mua compute TRỰC TIẾP từ một miner (flop_direct): kênh đứng tên ví agent. Testnet tắt -> chạy tập trên
     devnet, KHÔNG ghi sổ. Không ném lỗi; trả trạng thái cho dòng [run]."""
     import flop_direct
