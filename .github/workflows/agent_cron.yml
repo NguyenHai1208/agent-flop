@@ -498,6 +498,8 @@ jobs:
           # 16/12: Dwellir làm RPC chính khi có Secret FLOP_DWELLIR_KEY (chỉ khoá API, không cả URL); PublicNode + RPC
           # Flop Labs là dự phòng. Không đặt Secret -> như cũ (PublicNode chính).
           FLOP_DWELLIR_KEY: ${{ secrets.FLOP_DWELLIR_KEY }}
+          # 16/12 10:28Z: Dwellir tự đóng websocket ~52 s một lần -> mặc định là dự phòng cuối; Repo Variable FLOP_DWELLIR_FIRST=on để làm RPC chính.
+          FLOP_DWELLIR_FIRST: ${{ vars.FLOP_DWELLIR_FIRST }}
           # RPC dự phòng (host, ngăn dấu cách): RPC chính chậm/kẹt thì lượt đó tự dùng host đầu tiên đủ mới; "off" = tắt.
           FLOP_DIRECT_RPC_FALLBACKS: ${{ vars.FLOP_DIRECT_RPC_FALLBACKS }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.

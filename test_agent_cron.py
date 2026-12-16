@@ -4924,8 +4924,37 @@ def test_direct_step_sets_and_restores_unlock_min(monkeypatch):
     assert seen == ["0.43"] and os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"] == "4"
 
 
-def test_pick_direct_rpc_prefers_dwellir_when_key_set(monkeypatch):
+def test_pick_direct_rpc_dwellir_is_last_fallback_by_default(monkeypatch):
     import agent_cron as ac, os
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "abcDEF123-key_x")
+    monkeypatch.delenv("FLOP_DWELLIR_FIRST", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
+    monkeypatch.delenv("FLOP_DIRECT_RPC_FALLBACKS", raising=False)
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: call("x", []))
+    calls = []
+
+    def make_call(h):
+        def call(m, p):
+            calls.append(h)
+            return "" if "dwellir" in h else "lệch 900s"
+        return call
+    logs = []
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "dwellir"
+    assert calls[0] == "flop-testnet-rpc.publicnode.com" and calls[-1].startswith("https://api-flop-testnet")
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"
+    assert "dự phòng dwellir" in logs[0] and "abcDEF123" not in " ".join(logs)
+    calls.clear()
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: "")
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "flop-testnet-rpc.publicnode.com"
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://flop-testnet-rpc.publicnode.com"
+
+
+def test_pick_direct_rpc_prefers_dwellir_when_first_on(monkeypatch):
+    import agent_cron as ac, os
+    monkeypatch.setenv("FLOP_DWELLIR_FIRST", "on")
     monkeypatch.setenv("FLOP_DWELLIR_KEY", "abcDEF123-key_x")
     monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
     monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
@@ -4948,6 +4977,7 @@ def test_pick_direct_rpc_prefers_dwellir_when_key_set(monkeypatch):
 
 def test_pick_direct_rpc_dwellir_stale_falls_back_without_leaking_key(monkeypatch):
     import agent_cron as ac, os
+    monkeypatch.setenv("FLOP_DWELLIR_FIRST", "on")
     monkeypatch.setenv("FLOP_DWELLIR_KEY", "secretKEY12345")
     monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
     monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")

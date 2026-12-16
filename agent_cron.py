@@ -6286,8 +6286,10 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
     hosts = [primary] + [h for h in (raw or DEFAULT_RPC_FALLBACKS).split() if h and h != primary]
     dw = dwellir_urls(network)
     if dw:
-        # 16/12: Dwellir (khoá API trong Secret FLOP_DWELLIR_KEY) đứng đầu; host cũ (PublicNode…) + dự phòng phía sau.
-        hosts = [dw[0]] + [h for h in hosts if h != DWELLIR_HOST]
+        # 16/12 10:28Z: đo 25 phút, Dwellir tự đóng websocket (1001) ~52 s một lần (28 lần/25 phút) trong khi PublicNode 0 lần
+        # -> CLI giữ WS cả phiên sẽ đứt. Dwellir chỉ là dự phòng CUỐI; FLOP_DWELLIR_FIRST=on để đưa lên đầu khi đã ổn.
+        hosts = [h for h in hosts if h != DWELLIR_HOST]
+        hosts = [dw[0]] + hosts if os.environ.get("FLOP_DWELLIR_FIRST", "").strip().lower() == "on" else hosts + [dw[0]]
     if make_call is None:
         def make_call(host):
             def call(method, params):
@@ -6302,7 +6304,7 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
                 return d["result"]
             return call
     why0 = ""
-    label0 = "dwellir" if dw else primary
+    label0 = "dwellir" if dw and hosts[0] == dw[0] else primary
     for i, h in enumerate(hosts):
         try:
             why = direct_rpc_not_ready(make_call(h))
@@ -6311,6 +6313,8 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
         if not why:
             if dw and h == dw[0]:
                 os.environ["FLOP_DIRECT_RPC_URL"], os.environ["FLOP_DIRECT_CLI_RPC"] = dw
+                if i:
+                    log(f"[direct] RPC chính {label0} chưa dùng được ({_redact_key(why0)[:90]}) — lượt này dùng RPC dự phòng dwellir")
                 return "dwellir"
             if i:
                 os.environ["FLOP_DIRECT_RPC_URL"] = f"https://{h}"
