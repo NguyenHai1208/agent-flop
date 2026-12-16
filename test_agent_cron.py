@@ -4972,7 +4972,7 @@ def test_pick_direct_rpc_prefers_dwellir_when_first_on(monkeypatch):
     assert calls == ["https://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"]
     assert os.environ["FLOP_DIRECT_RPC_URL"] == "https://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"
     assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"
-    assert logs == []
+    assert len(logs) == 1 and logs[0].startswith("[direct] kiểm RPC: dwellir ") and "abcDEF123" not in logs[0]
 
 
 def test_pick_direct_rpc_dwellir_stale_falls_back_without_leaking_key(monkeypatch):
@@ -5006,3 +5006,42 @@ def test_dwellir_urls_rejects_bad_or_missing_key(monkeypatch):
     monkeypatch.setenv("FLOP_DWELLIR_KEY", "goodkey123")
     assert ac.dwellir_urls("devnet") is None
     assert ac.dwellir_urls("testnet")[1] == "wss://api-flop-testnet.n.dwellir.com/goodkey123"
+
+
+
+import agent_cron as _ac_mod
+_REAL_GENESIS_BAD = _ac_mod.direct_rpc_genesis_bad      # lấy lúc import, trước khi conftest thay bằng lambda
+
+
+def test_direct_rpc_genesis_bad_checks_block_zero():
+    gen = _ac_mod.direct_genesis("testnet")
+    assert gen.startswith("0x918abd58") and _ac_mod.direct_genesis("devnet") == ""
+    assert _REAL_GENESIS_BAD(lambda m, p: gen.upper().replace("0X", "0x"), gen) == ""
+    assert "sai chain" in _REAL_GENESIS_BAD(lambda m, p: "0x" + "ab" * 32, gen)
+
+    def boom(m, p):
+        raise ConnectionError("x")
+    assert "không đọc được genesis" in _REAL_GENESIS_BAD(boom, gen)
+    assert _REAL_GENESIS_BAD(boom, "") == ""
+
+
+def test_pick_direct_rpc_skips_wrong_chain_and_logs_latency(monkeypatch):
+    import agent_cron as ac, os
+    monkeypatch.setattr(ac, "direct_rpc_genesis_bad", _REAL_GENESIS_BAD)
+    monkeypatch.delenv("FLOP_DWELLIR_KEY", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://wrong.example")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://wrong.example")
+    monkeypatch.setenv("FLOP_DIRECT_RPC_FALLBACKS", "good.example")
+    gen = ac.direct_genesis("testnet")
+
+    def make_call(h):
+        def call(m, p):
+            assert m == "chain_getBlockHash" and p == [0]
+            return gen if h == "good.example" else "0x" + "ab" * 32
+        return call
+    logs = []
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "good.example"
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://good.example"
+    assert "sai chain" in logs[0] and "dự phòng good.example" in logs[0]
+    assert logs[-1].startswith("[direct] kiểm RPC: wrong.example ") and "✗ (RPC sai chain" in logs[-1]
+    assert "| good.example " in logs[-1] and logs[-1].endswith("✓")

@@ -6109,7 +6109,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
 
         def rpc_ready():
             # RPC đồng bộ dở/chậm -> SDK từ chối ký (báo nhầm "outcome unknown"): kiểm trước khi mở phiên.
-            return direct_rpc_not_ready(rpc_call)
+            return direct_rpc_genesis_bad(rpc_call, direct_genesis(network)) or direct_rpc_not_ready(rpc_call)
 
         def nonce(addr):
             # Nonce TIẾP THEO của ví (system_accountNextIndex: tính cả giao dịch còn trong pool) — để gỡ sớm khoản giữ
@@ -6265,6 +6265,25 @@ def direct_rpc_not_ready(call) -> str:
     return flop_direct.rpc_not_ready_reason(call, lambda: time.time() * 1000)
 
 
+def direct_rpc_genesis_bad(call, genesis: str) -> str:
+    """'' nếu RPC đúng chain (block 0 = `genesis`), ngược lại là lý do. `genesis` trống -> không kiểm. 16/12: RPC dự phòng
+    trỏ nhầm chain thì SDK ký lệnh cho chain khác -> phải loại trước khi mở phiên."""
+    if not genesis:
+        return ""
+    try:
+        got = str(call("chain_getBlockHash", [0]) or "").lower()
+    except Exception as e:
+        return f"không đọc được genesis của RPC ({type(e).__name__})"
+    if got != genesis.lower():
+        return f"RPC sai chain (genesis {got[:12] or 'trống'}…, cần {genesis[:12]}…)"
+    return ""
+
+
+def direct_genesis(network: str) -> str:
+    import flop_agent_claim
+    return flop_agent_claim.DEFAULT_GENESIS if network == "testnet" else ""
+
+
 DEFAULT_RPC_FALLBACKS = "flop-testnet-rpc.publicnode.com testnet.flop.network"   # 15/12: cumulo chậm ~200 block đã chốt -> bỏ
 
 
@@ -6305,24 +6324,37 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
             return call
     why0 = ""
     label0 = "dwellir" if dw and hosts[0] == dw[0] else primary
+    gen = direct_genesis(network)
+    seen = []                                       # (nhãn, giây, lý do) — log độ trễ từng RPC đã kiểm trong lượt
+
+    def report():
+        log("[direct] kiểm RPC: " + " | ".join(
+            f"{lb} {dt:.2f}s " + ("✓" if not w else f"✗ ({_redact_key(w)[:70]})") for lb, dt, w in seen))
+
     for i, h in enumerate(hosts):
+        t0 = time.monotonic()
         try:
-            why = direct_rpc_not_ready(make_call(h))
+            c = make_call(h)
+            why = direct_rpc_genesis_bad(c, gen) or direct_rpc_not_ready(c)
         except Exception as e:
             why = type(e).__name__  # chỉ tên lỗi: thông điệp requests có thể chứa URL (khoá Dwellir)
+        seen.append(("dwellir" if dw and h == dw[0] else h, time.monotonic() - t0, why))
         if not why:
             if dw and h == dw[0]:
                 os.environ["FLOP_DIRECT_RPC_URL"], os.environ["FLOP_DIRECT_CLI_RPC"] = dw
                 if i:
                     log(f"[direct] RPC chính {label0} chưa dùng được ({_redact_key(why0)[:90]}) — lượt này dùng RPC dự phòng dwellir")
+                report()
                 return "dwellir"
             if i:
                 os.environ["FLOP_DIRECT_RPC_URL"] = f"https://{h}"
                 os.environ["FLOP_DIRECT_CLI_RPC"] = f"wss://{h}"
                 log(f"[direct] RPC chính {label0} chưa dùng được ({_redact_key(why0)[:90]}) — lượt này dùng RPC dự phòng {h}")
+            report()
             return h
         if not i:
             why0 = why
+    report()
     return ""
 
 
