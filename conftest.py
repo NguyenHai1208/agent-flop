@@ -62,3 +62,9 @@ def _quality_gate_off(monkeypatch):
     """Cổng chất lượng miner (50 kênh hoàn tất, >= 90% PAID…) cần dữ liệu explorer lớn mà fixture cũ không có: tắt mặc
     định trong test; test riêng của cổng tự bật lại (FLOP_DIRECT_QUALITY_GATE=on)."""
     monkeypatch.setenv("FLOP_DIRECT_QUALITY_GATE", "off")
+
+
+@pytest.fixture(autouse=True)
+def _short_prompts_by_default(monkeypatch):
+    """Đề dài ~3 000 từ (long_prompts) đổi số token/miner được chọn trong các test cũ: tắt mặc định; test riêng bật lại."""
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPTS", "off")

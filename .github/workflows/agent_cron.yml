@@ -421,8 +421,9 @@ jobs:
           # dồn phần lẻ vào phiên cuối). Phiên 2048 token qwen3-8b ~32k GFLOP: hoà vốn ở giá >= ~0.00006 FLOP/GFLOP.
           # Miner minEscrow > 2 (euinfer 4.39, gpupark m2/m1) bị bỏ qua không tốn phí.
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '5' }}
-          FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'on' }}
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '2' }}
+          # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 8192 token, 4 phiên song song.
+          FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}
           # Chia số dư: mỗi lượt N phiên, mỗi phiên 1/N số dư khả dụng (2 = nửa ví, 2 miner khác nhau); trần mỗi phiên là
           # FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng 200), thay cho FLOP_DIRECT_MAX_FLOP. 1 = dồn hết vào một phiên.
           # Thử N miner đầu FLOP_DIRECT_MINERS (top theo miner_rank) trước mọi miner khác; 0 = tắt.
@@ -432,7 +433,7 @@ jobs:
           # 16/12: cổng chất lượng — chỉ dùng miner có >= 90% PAID trong 50 kênh hoàn tất gần nhất (toàn mạng), 10 kênh gần
           # nhất không hết giờ, có PAID trong 60 phút, đang sẵn sàng; xếp theo tỉ lệ PAID. "off" = tắt.
           FLOP_DIRECT_QUALITY_GATE: ${{ vars.FLOP_DIRECT_QUALITY_GATE }}
-          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '1' }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '4' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '1' }}
           # 14/12: MỘT phiên/lượt, cọc = số dư - chừa 5 - phí dự kiến (mở kênh + lấy lại cọc), tối đa 400, tối thiểu 4.
           FLOP_DIRECT_MIN_SESSION_FLOP: ${{ vars.FLOP_DIRECT_MIN_SESSION_FLOP || '4' }}
@@ -452,7 +453,12 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
-          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '8192' }}
+          # Đề dài ~3 000 từ (long_prompts.py); "off" = đề ngắn như cũ. Độ dài đề tối đa đưa CLI (ký tự).
+          FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
+          FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS }}
+          FLOP_DIRECT_PROMPT_MAX_CHARS: ${{ vars.FLOP_DIRECT_PROMPT_MAX_CHARS }}
+          FLOP_DIRECT_FIT_LIFETIME: ${{ vars.FLOP_DIRECT_FIT_LIFETIME }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
           # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '1000' }}
@@ -466,7 +472,7 @@ jobs:
           # 09/12: 0.5 — phí mạng từng vọt lên 1.78-2.28 FLOP (05-06/12); chừa dư để giao dịch hoàn cọc (timeout) của phiên
           # ~10 FLOP vẫn trả được phí khi miner hỏng. Phiên dồn số dư còn ~9.65 FLOP thay vì ~9.99.
           FLOP_DIRECT_MAX_FEE_MULTIPLIER: ${{ vars.FLOP_DIRECT_MAX_FEE_MULTIPLIER || '100' }}
-          FLOP_DIRECT_TURN_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_TURN_TIMEOUT_MS || '180000' }}
+          FLOP_DIRECT_TURN_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_TURN_TIMEOUT_MS || '600000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '5' }}
           FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}

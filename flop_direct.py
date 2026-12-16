@@ -1362,15 +1362,35 @@ def fee_patch_always() -> bool:
     return (_env("FLOP_DIRECT_FEE_PATCH") or "always").strip().lower() != "fallback"
 
 
+def prompt_max_chars() -> int:
+    """FLOP_DIRECT_PROMPT_MAX_CHARS (mặc định 24000, kẹp 1000..60000): độ dài đề tối đa đưa CLI. Trước 16/12 cố định
+    4000 ký tự; voucher giờ tính theo compute thật nên đề dài (~3 000 từ ≈ 20 000 ký tự) mới có ích."""
+    try:
+        return max(1000, min(60000, int(_env("FLOP_DIRECT_PROMPT_MAX_CHARS") or 24000)))
+    except ValueError:
+        return 24000
+
+
+def fit_lifetime() -> bool:
+    """FLOP_DIRECT_FIT_LIFETIME (mặc định on): phiên cọc cố định thu số token theo THỜI HẠN KÊNH của offer (SDK chỉ hoàn
+    kênh khi việc vượt cap x thời hạn kênh), hệ số an toàn FIT_LIFETIME_SAFETY — thay vì mục tiêu settle 300 s x 0.5,
+    vốn cắt đề dài + 8192 token xuống vài chục token. off = như cũ."""
+    return _env("FLOP_DIRECT_FIT_LIFETIME").lower() not in ("off", "0", "false", "no")
+
+
+FIT_LIFETIME_SAFETY = 0.7
+LONG_MIN_TOKENS = 1024     # đề dài mà miner chỉ kịp ít hơn chừng này token trả lời -> bỏ miner (chậm), không mở phiên vụn
+
+
 def turn_timeout_ms() -> int:
-    """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 180000): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
+    """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 600000 từ 16/12: 8192 token trả lời có thể mất vài phút; trước là 180000): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
     (DEFAULT_TURN_TIMEOUT_MS, CLI không có tham số) -> miner bận nhận cọc lớn hay hỏng 'turn 0 timed out after 60000ms'.
     Vá ở MỌI phiên qua hook NODE_OPTIONS. 0 hoặc 60000 = để nguyên SDK. Kẹp 60000..600000."""
-    v = _env("FLOP_DIRECT_TURN_TIMEOUT_MS") or "180000"
+    v = _env("FLOP_DIRECT_TURN_TIMEOUT_MS") or "600000"
     try:
         n = int(float(v))
     except ValueError:
-        return 180000
+        return 600000
     return 0 if n in (0, 60000) else max(60000, min(600000, n))
 
 
@@ -3642,8 +3662,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     size = model_size_b(m["model"])
                     gnpt = float(learned) if isinstance(learned, (int, float)) and learned > 0 else (
                         2.0 * size if size else DEFAULT_GN_PER_TOKEN)
-                    secs = min(cfg["settle_target"], int(info["min_duration"] or cfg["settle_target"]))
-                    tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs)
+                    if fit_lifetime() and info["min_duration"]:
+                        # 16/12: đề dài + nhiều token — thu theo thời hạn kênh (giới hạn thật của SDK), an toàn 0.7.
+                        secs = int(info["min_duration"])
+                        tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs,
+                                            safety=FIT_LIFETIME_SAFETY)
+                        if len(prompt_i) >= 8000 and tokens < min(LONG_MIN_TOKENS, int(cfg["max_tokens"])):
+                            st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="too slow for long prompt")
+                            last = ("no_offer", f"miner {m['miner'][:8]}… công suất {float(cap or cfg['default_cap']):g} "
+                                                f"GFLOP/s chỉ kịp {tokens} token cho đề dài trong {secs}s")
+                            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]}")
+                            continue
+                    else:
+                        secs = min(cfg["settle_target"], int(info["min_duration"] or cfg["settle_target"]))
+                        tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs)
                 out["escrow"], out["escrow_src"] = max_flop, ("offer" if cfg["max_flop"] is None else "fixed")
             elif max_flop is None:
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
@@ -3758,7 +3790,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
-                          "--endpoint", m["endpoint"], "--prompt", prompt_i[:4000], "--max-flop", max_flop,
+                          "--endpoint", m["endpoint"], "--prompt", prompt_i[:prompt_max_chars()], "--max-flop", max_flop,
                           "--max-tokens", str(tokens)]
             if cfg.get("max_duration"):
                 cmd += ["--max-duration", str(int(cfg["max_duration"]))]
@@ -3777,7 +3809,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 g["split_round"]["left"] = max(0, int(g["split_round"].get("left") or 0) - 1)
             st["last_used"] = now
             if bal["avail"] is not None:
-                bal["avail"] -= Decimal(max_flop)
+                # Phí phiên ĐẦU đã nằm trong hold_back(); mỗi phiên thêm trong lượt (song song) giữ thêm phí của nó để ví
+                # không xuống dưới mức chừa khi nhiều phiên cùng trả phí mở kênh.
+                extra_fee = cfg.get("fee_session", Decimal(0)) if bal.get("started") else Decimal(0)
+                bal["avail"] -= Decimal(max_flop) + extra_fee
+                bal["started"] = int(bal.get("started") or 0) + 1
             # Mốc "phiên đang chạy" + trần ngày đã giữ XUỐNG ĐĨA trước khi CLI có thể khoá escrow on-chain.
             sess_start = now + max(0, int(clock() - t0))
             pre_nonce = None

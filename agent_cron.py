@@ -5946,6 +5946,11 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
         testnet = _tm.testnet_enabled()
         network = direct_network(testnet)
         prompts = _gateway_prompts(now, "")          # mỗi phiên một đề (flop_direct xoay theo prompt_idx)
+        import long_prompts
+        if long_prompts.enabled():
+            # 16/12: voucher tính theo compute thật -> đề ~3 000 từ (câu hỏi operator làm "trọng tâm thêm").
+            extras = [p.strip() for p in os.environ.get("FLOP_GATEWAY_PROMPTS", "").split("|") if p.strip()]
+            prompts = long_prompts.build_all(now, extras=extras)
         explorer = _explorer_base(network)
         direct_kv_hydrate(state, private_key)
         direct_day_floor_from_chain(state, private_key, now)

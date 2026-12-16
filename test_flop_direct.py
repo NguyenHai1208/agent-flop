@@ -44,6 +44,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
                  "FLOP_DIRECT_FEE_PER_SESSION": "0", "FLOP_DIRECT_QUALITY_GATE": "off",
+                 "FLOP_DIRECT_LONG_PROMPTS": "off",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -3800,9 +3801,17 @@ def test_fixed_escrow_fits_tokens_to_a_slow_miner(monkeypatch):
     cli = CLI()
     r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 3.0)
     run = cli.sessions()[0]["cmd"]
+    # 16/12: thu theo thời hạn kênh của offer (600 s), an toàn 0.7.
     assert r["outcome"] == "opened" and run[run.index("--max-tokens") + 1] == str(
+        fd.fit_tokens("What is 2+2?", 1024, 16.0, 3.0, 600, safety=fd.FIT_LIFETIME_SAFETY))
+    assert int(run[run.index("--max-tokens") + 1]) < 128
+    monkeypatch.setenv("FLOP_DIRECT_FIT_LIFETIME", "off")                       # cách cũ: mục tiêu settle 300 s x 0.5
+    cli = CLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 3.0)
+    run = cli.sessions()[0]["cmd"]
+    assert run[run.index("--max-tokens") + 1] == str(
         fd.fit_tokens("What is 2+2?", 1024, 16.0, 3.0, fd.DEFAULT_SETTLE_TARGET_SEC))
-    assert int(run[run.index("--max-tokens") + 1]) < 64
+    monkeypatch.delenv("FLOP_DIRECT_FIT_LIFETIME")
     cli = CLI()
     step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 50000.0)
     run = cli.sessions()[0]["cmd"]
@@ -4068,7 +4077,7 @@ def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, th
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
     first, second = cli.sessions()[0]["env"], cli.sessions()[1]["env"]
     assert "FLOP_MAX_FEE_MULTIPLIER" not in first                       # lần đầu: trần phí 50x như trước
-    assert first["FLOP_TURN_TIMEOUT_MS"] == "180000" and second["FLOP_TURN_TIMEOUT_MS"] == "180000"
+    assert first["FLOP_TURN_TIMEOUT_MS"] == "600000" and second["FLOP_TURN_TIMEOUT_MS"] == "600000"
     assert second["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and second["FLOP_MAX_FEE_MULTIPLIER"] == "80"
     assert r["opened"] == 1 and len(cli.sessions()) == 2 and any("SDK nâng trần" in x for x in logs)
     cmd = cli.sessions()[0]["cmd"]
@@ -4083,7 +4092,7 @@ def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
     env = cli.sessions()[0]["env"]
     assert r["opened"] == 1 and len(cli.sessions()) == 1 and "FLOP_MAX_FEE_MULTIPLIER" not in env
-    assert env["FLOP_TURN_TIMEOUT_MS"] == "180000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 180 s
+    assert env["FLOP_TURN_TIMEOUT_MS"] == "600000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 600 s
 
 
 def test_every_session_runs_the_patched_sdk_by_default(monkeypatch, three_miners):
@@ -4093,7 +4102,7 @@ def test_every_session_runs_the_patched_sdk_by_default(monkeypatch, three_miners
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
     env = cli.sessions()[0]["env"]
     assert r["opened"] == 1 and len(cli.sessions()) == 1
-    assert env["FLOP_MAX_FEE_MULTIPLIER"] == "80" and env["FLOP_TURN_TIMEOUT_MS"] == "180000"
+    assert env["FLOP_MAX_FEE_MULTIPLIER"] == "80" and env["FLOP_TURN_TIMEOUT_MS"] == "600000"
     assert env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)
 
 
@@ -4503,3 +4512,53 @@ def test_quality_gate_blocks_everyone_without_evidence(monkeypatch, three_miners
     cli = MultiCLI()
     step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=boom)
     assert cli.miners() == [M2]
+
+
+
+# --- đề dài / cọc nhỏ / nhiều token (16/12) -------------------------------------------------------------------------
+
+def test_long_prompts_are_about_3000_words_and_distinct():
+    import long_prompts as lp
+    ps = lp.build_all(NOW, extras=["Q one?", "Q two?"])
+    assert len(ps) == len(lp.TOPICS) and len(set(ps)) == len(ps)
+    assert all(2800 <= len(p.split()) <= 3300 for p in ps)
+    assert "Additional focus: Q one?" in ps[0] and "twelve numbered sections" in ps[0]
+
+
+def test_long_prompt_reaches_the_cli_and_slow_miners_are_skipped(monkeypatch):
+    import long_prompts as lp
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_TOKENS", "8192")
+    monkeypatch.setenv("FLOP_DIRECT_MODEL", "qwen/qwen3-14b")
+    long_p = lp.build(0, NOW)
+    cli = CLI()
+    r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 50000.0, prompts=[long_p])
+    run = cli.sessions()[0]["cmd"]
+    assert r["outcome"] == "opened" and run[run.index("--max-flop") + 1] == "2"
+    assert run[run.index("--prompt") + 1] == long_p[:fd.prompt_max_chars()] and len(long_p) > 4000
+    assert run[run.index("--max-tokens") + 1] == "8192"
+    logs, cli = [], CLI()
+    r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: 30.0, prompts=[long_p],
+             log=logs.append)
+    assert cli.sessions() == [] and any("chỉ kịp" in x and "đề dài" in x for x in logs)
+
+
+def test_prompt_max_chars_and_turn_timeout_defaults(monkeypatch):
+    assert fd.prompt_max_chars() == 24000 and fd.turn_timeout_ms() == 600000
+    monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "999999")
+    assert fd.prompt_max_chars() == 60000
+
+
+def test_parallel_small_fixed_escrow_holds_fee_for_every_session(monkeypatch, three_miners):
+    # Cọc cố định 2, phí 1/phiên, chừa 5: số dư 12.5 -> khả dụng 12.5-5-1 = 6.5 cho phiên 1 (2), còn 4.5; phiên 2 giữ
+    # thêm phí 1 -> 1.5 < 2 -> không mở phiên 3. Ví sau 2 phiên + 2 phí còn 12.5-4-2 = 6.5 >= mức chừa 5.
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "4")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "4")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    cli = MultiCLI()
+    r = step({}, cli, balance_fn=lambda a: Decimal("12.5"), offers_fn=_offers_for(MINER, M2, M3),
+             prompts=["Q one?", "Q two?", "Q three?"])
+    assert r["opened"] == 2 and len(cli.sessions()) == 2
