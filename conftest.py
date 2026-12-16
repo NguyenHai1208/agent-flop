@@ -54,3 +54,10 @@ def _fresh_direct_rpc(monkeypatch):
     monkeypatch.setattr(agent_cron, "direct_miner_ready", lambda m, testnet: "")    # miner luôn "sẵn sàng" trong test
     monkeypatch.setattr(agent_cron, "EXPLORER_RETRY_PAUSE", 0)          # thử lại explorer không ngủ trong test
     monkeypatch.setattr(agent_cron, "_EXPLORER_DOWN", {})               # explorer "đang lỗi" không rò sang test sau
+
+
+@pytest.fixture(autouse=True)
+def _quality_gate_off(monkeypatch):
+    """Cổng chất lượng miner (50 kênh hoàn tất, >= 90% PAID…) cần dữ liệu explorer lớn mà fixture cũ không có: tắt mặc
+    định trong test; test riêng của cổng tự bật lại (FLOP_DIRECT_QUALITY_GATE=on)."""
+    monkeypatch.setenv("FLOP_DIRECT_QUALITY_GATE", "off")

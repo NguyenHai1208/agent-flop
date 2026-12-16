@@ -1163,7 +1163,7 @@ _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", 
                 "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
-                  "own_fail", "rate", "own_hist")
+                  "own_fail", "rate", "own_hist", "gate")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
@@ -1203,7 +1203,7 @@ def durable_view(g: dict, level: int = 0) -> dict:
     (kênh lỗi luôn giữ — chúng chặn miner đang có thể khoá FLOP), mỗi mức bỏ thêm 5."""
     g = g if isinstance(g, dict) else {}
     out = {k: g[k] for k in _DURABLE_TOP if k in g and not (level >= 1 and k == "stats")}
-    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f in ("health", "rate", "own_hist"))}
+    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f in ("health", "rate", "own_hist", "gate"))}
                      for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
     out["miners"] = {k: v for k, v in out["miners"].items() if v}
     fields = _PENDING_CORE + (() if level >= 1 else _PENDING_LEARN)
@@ -1606,6 +1606,67 @@ def miner_recent_fails(rows, now: int) -> tuple:
         elif pay == "REFUNDED":
             bad += 1
     return bad, ok
+
+
+# --- Cổng chất lượng miner (16/12, theo yêu cầu): trước mỗi phiên, chỉ dùng miner mà trên TOÀN MẠNG (mọi agent, explorer)
+# >= GATE_RATE trong GATE_WINDOW kênh HOÀN TẤT gần nhất đã PAID, GATE_NO_TIMEOUT_N kênh hoàn tất gần nhất không có lần
+# hết giờ (timedout/expired), có kênh PAID trong GATE_PAID_SEC, và miner đang sẵn sàng (ready_fn + offer ký, như cũ).
+# Miner qua cổng xếp theo tỉ lệ PAID giảm dần. Tắt: FLOP_DIRECT_QUALITY_GATE=off.
+GATE_WINDOW = 50
+GATE_RATE = 0.90
+GATE_NO_TIMEOUT_N = 10
+GATE_PAID_SEC = 3600
+GATE_MIN_N = 20            # ít hơn chừng này kênh hoàn tất -> chưa đủ bằng chứng -> không dùng
+GATE_CACHE_SEC = 600       # explorer lỗi: dùng kết quả cổng đã lưu nếu chưa cũ hơn chừng này, không thì không dùng miner
+_GATE_TIMEOUT = {"timedout", "timed_out", "expired"}
+_GATE_DONE = _GATE_TIMEOUT | {"refunded", "settled", "closed", "finalized"}
+_GATE_TIME_KEYS = ("settledAt", "closedAt", "finalizedAt", "paidAt", "updatedAt")
+
+
+def _ts_sec(v):
+    try:
+        x = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return x // 1000 if x > 10 ** 11 else x
+
+
+def miner_gate(rows, now: int) -> tuple:
+    """(lý do không đạt | '', PAID, số kênh hoàn tất xét) của MỘT miner từ các kênh explorer (mọi agent).
+    Hoàn tất = PAID, REFUNDED, hoặc status timedout/expired/refunded/settled/closed; còn mở/LOCKED -> chưa tính."""
+    done = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        t = _ts_sec(r.get("openedAt"))
+        if t is None:
+            continue
+        pay = str(r.get("paymentStatus") or "").upper()
+        status = str(r.get("status") or "").lower()
+        if pay not in ("PAID", "REFUNDED") and status not in _GATE_DONE:
+            continue
+        paid = pay == "PAID"
+        tp = next((x for x in (_ts_sec(r.get(k)) for k in _GATE_TIME_KEYS) if x), None) or t
+        done.append((t, paid, status in _GATE_TIMEOUT, tp))
+    done.sort(key=lambda x: -x[0])
+    win = done[:GATE_WINDOW]
+    n, p = len(win), sum(1 for x in win if x[1])
+    if n < GATE_MIN_N:
+        return f"mới {n} kênh hoàn tất (cần ≥ {GATE_MIN_N})", p, n
+    if p < GATE_RATE * n:
+        return f"PAID {p}/{n} kênh hoàn tất gần nhất ({100 * p / n:.0f}% < {GATE_RATE:.0%})", p, n
+    to = sum(1 for x in done[:GATE_NO_TIMEOUT_N] if x[2])
+    if to:
+        return f"{to} lần hết giờ trong {GATE_NO_TIMEOUT_N} kênh hoàn tất gần nhất", p, n
+    last_paid = max((x[3] for x in done if x[1]), default=None)
+    if last_paid is None or now - last_paid > GATE_PAID_SEC:
+        ago = "chưa có" if last_paid is None else f"{(now - last_paid) // 60} phút trước"
+        return f"PAID gần nhất {ago} (cần trong {GATE_PAID_SEC // 60} phút)", p, n
+    return "", p, n
+
+
+def quality_gate_on() -> bool:
+    return _env("FLOP_DIRECT_QUALITY_GATE").lower() not in ("off", "0", "false", "no")
 
 
 def recent_fail_check() -> bool:
@@ -2774,6 +2835,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                        "— không mở thêm"))
 
     _health = {}
+    _gate, _gate_logged = {}, set()
     _explorer = {"down": False}
 
     _big = []
@@ -2808,6 +2870,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         err = type(e).__name__
                         _explorer["down"] = True
                 if rows is not None:
+                    _gate[k] = miner_gate(rows, now)
+                    mstate(m)["gate"] = list(_gate[k]) + [int(now)]
                     _health[k] = miner_health(rows, now) + (latest_outcome_paid(rows, now),)
                     mstate(m)["health"] = list(_health[k]) + [int(now)]
                     cap = cfg.get("max_flop") or cfg.get("escrow_cap")
@@ -2821,6 +2885,34 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                            else "không có sức khoẻ đã lưu, không chấm"))
         return _health[k]
 
+    def gate(m):
+        """(lý do không qua cổng chất lượng | '', PAID, số kênh hoàn tất). Đọc explorer qua health(); explorer lỗi ->
+        kết quả đã lưu nếu chưa cũ hơn GATE_CACHE_SEC, không thì coi như không đạt (không đủ bằng chứng)."""
+        k = _mkey(m["miner"])
+        if k not in _gate:
+            if miner_channels_fn is None:
+                _gate[k] = ("", 0, 0)
+                return _gate[k]
+            if _health_on():
+                health(m)
+            elif not _explorer["down"]:
+                try:
+                    rows = miner_channels_fn(m["miner"])
+                    _gate[k] = miner_gate(rows, now)
+                    mstate(m)["gate"] = list(_gate[k]) + [int(now)]
+                except Exception:
+                    _explorer["down"] = True
+            if k not in _gate:
+                sv = mstate(m).get("gate")
+                try:
+                    if 0 <= now - int(sv[3]) <= GATE_CACHE_SEC:
+                        _gate[k] = (str(sv[0]), int(sv[1]), int(sv[2]))
+                except (TypeError, ValueError, IndexError):
+                    pass
+                if k not in _gate:
+                    _gate[k] = ("explorer lỗi, không chấm được chất lượng", 0, 0)
+        return _gate[k]
+
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
         st = mstate(m)
@@ -2830,6 +2922,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "pending"
         if int(st.get("wait_until") or 0) > now:
             return "backoff"
+        if quality_gate_on() and miner_channels_fn is not None:
+            gw = gate(m)[0]
+            if gw:
+                if _mkey(m["miner"]) not in _gate_logged:
+                    _gate_logged.add(_mkey(m["miner"]))
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không qua cổng chất lượng: {gw}")
+                return "quality"
         h = health(m)
         if h[0] == "stale" and now - int(st.get("probe_at") or 0) < STALE_PROBE_SEC:
             return "stale"
@@ -3007,6 +3106,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         n_top = priority_top()
         pos = {_mkey(x["miner"]): i for i, x in enumerate(miners)}
         rr.sort(key=lambda m: 0 if pos.get(_mkey(m["miner"]), n_top) < n_top else 1)      # giữ vòng xoay trong mỗi nhóm
+    if quality_gate_on() and miner_channels_fn is not None and len(rr) > 1:
+        # Cổng chất lượng: miner qua cổng trước, xếp theo tỉ lệ PAID toàn mạng (50 kênh hoàn tất gần nhất) giảm dần;
+        # cùng tỉ lệ thì giữ thứ tự cũ (nhóm ưu tiên, sức khoẻ, vòng xoay) vì sort ổn định.
+        def _gate_key(m):
+            gw, p, n = gate(m)
+            return (1 if gw else 0, -round(p / n, 3) if n else 0)
+        rr.sort(key=_gate_key)
+        ok_g = [m for m in rr if not gate(m)[0]]
+        log(f"[direct] cổng chất lượng: {len(ok_g)}/{len(rr)} miner đạt"
+            + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
     def save():

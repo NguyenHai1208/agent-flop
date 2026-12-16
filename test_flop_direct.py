@@ -43,7 +43,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_DIRECT_ENDPOINT": "https://miner.example", "FLOP_DIRECT_MODEL": "qwen/qwen2.5-0.5b-instruct",
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
-                 "FLOP_DIRECT_FEE_PER_SESSION": "0",
+                 "FLOP_DIRECT_FEE_PER_SESSION": "0", "FLOP_DIRECT_QUALITY_GATE": "off",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -4428,3 +4428,78 @@ def test_low_fee_ceiling_miner_is_dropped_for_6h_unless_filter_off(monkeypatch):
     assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 99.98x exceeds offer ceiling 50x"}')[0] == 300
     monkeypatch.setenv("FLOP_DIRECT_MIN_MINER_FEE_CEILING", "80")
     assert fd.offer_refusal_wait('HTTP 503 {"error":"fee multiplier 99x exceeds offer ceiling 75x"}')[0] == 6 * 3600
+
+
+# --- cổng chất lượng miner -------------------------------------------------------------------------------------------
+
+def _gc(ago, pay="PAID", status=None):
+    r = _hch(ago, pay)
+    r["status"] = status or ("settled" if pay == "PAID" else "refunded")
+    return r
+
+
+def _good_rows(n=50, paid_every=1, first_ago=600):
+    return [_gc(first_ago + 120 * i) for i in range(n)]
+
+
+def test_miner_gate_passes_a_reliable_miner():
+    assert fd.miner_gate(_good_rows(), NOW) == ("", 50, 50)
+    # Kênh còn mở / LOCKED không tính là hoàn tất.
+    rows = _good_rows() + [_hch(60, "LOCKED")]
+    assert fd.miner_gate(rows, NOW)[0] == ""
+
+
+def test_miner_gate_rejects_low_rate_timeouts_stale_and_thin_history():
+    rows = _good_rows(44) + [_gc(6000 + 60 * i, "REFUNDED") for i in range(6)]       # 44/50 PAID = 88%
+    why, p, n = fd.miner_gate(rows, NOW)
+    assert "PAID 44/50" in why and (p, n) == (44, 50)
+    rows = [_gc(300, "REFUNDED", "timedout")] + _good_rows(55, first_ago=900)       # 49/50 nhưng 1 timeout gần nhất
+    assert "hết giờ" in fd.miner_gate(rows, NOW)[0]
+    rows = [_gc(200, "LOCKED", "expired")] + _good_rows(55, first_ago=900)
+    assert "hết giờ" in fd.miner_gate(rows, NOW)[0]
+    rows = [_gc(4000 + 60 * i) for i in range(50)]                                   # PAID cũ hơn 60 phút
+    assert "PAID gần nhất" in fd.miner_gate(rows, NOW)[0]
+    rows = [dict(_gc(4000 + 60 * i), settledAt=(NOW - 300) * 1000) for i in range(50)]  # mở lâu nhưng mới thanh toán
+    assert fd.miner_gate(rows, NOW)[0] == ""
+    assert "mới 10 kênh" in fd.miner_gate(_good_rows(10), NOW)[0]
+    # Timeout cũ hơn 10 kênh hoàn tất gần nhất không chặn.
+    rows = _good_rows(12) + [_gc(5000, "REFUNDED", "timedout")] + _good_rows(40, first_ago=6000)
+    assert fd.miner_gate(rows, NOW)[0] == ""
+
+
+def test_quality_gate_skips_failing_miners_and_ranks_by_network_rate(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_QUALITY_GATE", "on")
+    best = _good_rows()                                                              # 50/50
+    ok96 = _good_rows(48) + [_gc(9000, "REFUNDED"), _gc(9100, "REFUNDED")]         # 48/50
+    bad = [_gc(300, "REFUNDED", "timedout")] + _good_rows(55, first_ago=900)
+    table = {MINER: ok96, M2: bad, M3: best}
+    cli, logs = MultiCLI(), []
+    step({}, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table), log=logs.append)
+    assert cli.miners()[0] == M3
+    st = {}
+    for k in range(3):
+        cli = MultiCLI()
+        step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table), now=NOW + 600 * k,
+             log=logs.append)
+        assert M2 not in cli.miners()
+    assert any("cổng chất lượng: 2/3 miner đạt" in x and M2[:8] not in x for x in logs)
+    # Chỉ còn miner không đạt -> không mở phiên, log lý do.
+    cli, logs = MultiCLI(), []
+    step({}, cli, offers_fn=_offers_for(M2), miner_channels_fn=_health_fn(table), log=logs.append)
+    assert cli.miners() == []
+    assert any("không qua cổng chất lượng" in x and "hết giờ" in x for x in logs)
+
+
+def test_quality_gate_blocks_everyone_without_evidence(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_QUALITY_GATE", "on")
+
+    def boom(m):
+        raise RuntimeError("explorer down")
+    cli = MultiCLI()
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=boom)
+    assert cli.miners() == [] and r["outcome"] != "opened"
+    # Kết quả cổng đã lưu còn hạn -> vẫn dùng được khi explorer lỗi.
+    st = {fd.KEY: {"miners": {fd._mkey(M2): {"gate": ["", 50, 50, NOW - 300]}}}}
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=boom)
+    assert cli.miners() == [M2]

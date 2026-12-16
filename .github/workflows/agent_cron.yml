@@ -429,6 +429,9 @@ jobs:
           # Miner ưu tiên theo BẬC (ngăn "|"): QuantNode | H100 sslip | FLOPMesh (16/12: bỏ hết miner Qwen3-32B) — thử hết bậc trước rồi mới bậc sau.
           FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS || '5Eeo7nKc 5Hh4nv6Z 5FgWgg1j 5GWQdnoL 5GE9fHKN 5GFDCKnc 5HNNYYvY 5Ge5Tsqb | 5HJxdxY2 5DCWpAi9 | 5FRyMB7L 5H1HqHo3 5CMV6XE1 5CXKxVea 5GcDw7J1 5D23D1wq 5GmYG1wN 5FRi2U7S 5FcTTpD8 5GecUN7f 5HEW99y1' }}
           FLOP_DIRECT_PRIORITY_TOP: ${{ vars.FLOP_DIRECT_PRIORITY_TOP || '12' }}
+          # 16/12: cổng chất lượng — chỉ dùng miner có >= 90% PAID trong 50 kênh hoàn tất gần nhất (toàn mạng), 10 kênh gần
+          # nhất không hết giờ, có PAID trong 60 phút, đang sẵn sàng; xếp theo tỉ lệ PAID. "off" = tắt.
+          FLOP_DIRECT_QUALITY_GATE: ${{ vars.FLOP_DIRECT_QUALITY_GATE }}
           FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '1' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '1' }}
           # 14/12: MỘT phiên/lượt, cọc = số dư - chừa 5 - phí dự kiến (mở kênh + lấy lại cọc), tối đa 400, tối thiểu 4.
