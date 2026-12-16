@@ -103,8 +103,28 @@ def trace():
         return f"trace lỗi: {e!r}"[:200]
 
 
+DWELLIR_HOST = "api-flop-testnet.n.dwellir.com"
+
+
+def _target(host):
+    """Nhãn "dwellir" -> (host Dwellir, "/<khoá>") từ biến FLOP_DWELLIR_KEY (Secret); host thường -> (host, "/").
+    Nhãn giữ nguyên trong mọi dòng in ra, khoá không bao giờ được in."""
+    if host == "dwellir":
+        key = os.environ.get("FLOP_DWELLIR_KEY", "").strip()
+        if not key:
+            raise ValueError("chưa có Secret FLOP_DWELLIR_KEY")
+        return DWELLIR_HOST, f"/{key}"
+    return host, "/"
+
+
+def _redact(text):
+    key = os.environ.get("FLOP_DWELLIR_KEY", "").strip()
+    return str(text).replace(key, "***") if key else str(text)
+
+
 def rpc_call(host, method, params=None):
-    req = urllib.request.Request(f"https://{host}/", data=json.dumps(
+    hn, path = _target(host)
+    req = urllib.request.Request(f"https://{hn}{path}", data=json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode(),
         headers={"User-Agent": UA, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -120,7 +140,7 @@ def chain_report(host):
         fin = int(rpc_call(host, "chain_getHeader", [rpc_call(host, "chain_getFinalizedHead")])["number"], 16)
         return {"host": host, "genesis": gen, "best": best, "fin": fin, "sec": round(time.time() - t, 2)}
     except Exception as e:
-        return {"host": host, "error": repr(e)[:200], "sec": round(time.time() - t, 2)}
+        return {"host": host, "error": _redact(repr(e))[:200], "sec": round(time.time() - t, 2)}
 
 
 def compare(hosts, rounds=3):
@@ -139,11 +159,12 @@ def compare(hosts, rounds=3):
 
 
 def _ws_open(host, timeout=10.0):
+    host, path = _target(host)
     raw = socket.create_connection((host, 443), timeout=timeout)
     s = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
     s.settimeout(timeout)
     key = base64.b64encode(os.urandom(16)).decode()
-    s.sendall((f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    s.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {UA}\r\n\r\n").encode())
     hdr = b""
     while CRLF2 not in hdr:
@@ -205,7 +226,7 @@ def ws_hold(host, secs=240, every=10):
             lags.append(best - int(hd["number"], 16))
         except Exception as e:
             drops += 1
-            print(f"  {host}: đứt/lỗi sau {time.time() - t0:.0f}s: {str(e)[:120]}")
+            print(f"  {host}: đứt/lỗi sau {time.time() - t0:.0f}s: {_redact(e)[:120]}")
             try:
                 s.close()
             except Exception:

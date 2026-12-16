@@ -4922,3 +4922,57 @@ def test_direct_step_sets_and_restores_unlock_min(monkeypatch):
     monkeypatch.setattr(ac, "_direct_session_step", lambda s, k, n: seen.append(os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"]) or "ok")
     assert ac.direct_session_step({fac.KEY: {"spend_missing_ts": 1}}, None, 0) == "ok"
     assert seen == ["0.43"] and os.environ["FLOP_DIRECT_MIN_SESSION_FLOP"] == "4"
+
+
+def test_pick_direct_rpc_prefers_dwellir_when_key_set(monkeypatch):
+    import agent_cron as ac, os
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "abcDEF123-key_x")
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
+    monkeypatch.delenv("FLOP_DIRECT_RPC_FALLBACKS", raising=False)
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: call("x", []))
+    calls = []
+
+    def make_call(h):
+        def call(m, p):
+            calls.append(h)
+            return ""
+        return call
+    logs = []
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "dwellir"
+    assert calls == ["https://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"]
+    assert os.environ["FLOP_DIRECT_RPC_URL"] == "https://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://api-flop-testnet.n.dwellir.com/abcDEF123-key_x"
+    assert logs == []
+
+
+def test_pick_direct_rpc_dwellir_stale_falls_back_without_leaking_key(monkeypatch):
+    import agent_cron as ac, os
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "secretKEY12345")
+    monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://flop-testnet-rpc.publicnode.com")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://flop-testnet-rpc.publicnode.com")
+    monkeypatch.delenv("FLOP_DIRECT_RPC_FALLBACKS", raising=False)
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: call("x", []))
+    calls = []
+
+    def make_call(h):
+        def call(m, p):
+            calls.append(h)
+            return "429 at https://api-flop-testnet.n.dwellir.com/secretKEY12345" if "dwellir" in h else ""
+        return call
+    logs = []
+    assert ac.pick_direct_rpc("testnet", make_call=make_call, log=logs.append) == "flop-testnet-rpc.publicnode.com"
+    assert len(calls) == 2 and calls[1] == "flop-testnet-rpc.publicnode.com"
+    assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://flop-testnet-rpc.publicnode.com"
+    assert "dwellir" in logs[0] and "secretKEY12345" not in " ".join(logs)
+
+
+def test_dwellir_urls_rejects_bad_or_missing_key(monkeypatch):
+    import agent_cron as ac
+    monkeypatch.delenv("FLOP_DWELLIR_KEY", raising=False)
+    assert ac.dwellir_urls("testnet") is None
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "bad/key?x=1")
+    assert ac.dwellir_urls("testnet") is None
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "goodkey123")
+    assert ac.dwellir_urls("devnet") is None
+    assert ac.dwellir_urls("testnet")[1] == "wss://api-flop-testnet.n.dwellir.com/goodkey123"

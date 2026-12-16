@@ -495,6 +495,9 @@ jobs:
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
+          # 16/12: Dwellir làm RPC chính khi có Secret FLOP_DWELLIR_KEY (chỉ khoá API, không cả URL); PublicNode + RPC
+          # Flop Labs là dự phòng. Không đặt Secret -> như cũ (PublicNode chính).
+          FLOP_DWELLIR_KEY: ${{ secrets.FLOP_DWELLIR_KEY }}
           # RPC dự phòng (host, ngăn dấu cách): RPC chính chậm/kẹt thì lượt đó tự dùng host đầu tiên đủ mới; "off" = tắt.
           FLOP_DIRECT_RPC_FALLBACKS: ${{ vars.FLOP_DIRECT_RPC_FALLBACKS }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.

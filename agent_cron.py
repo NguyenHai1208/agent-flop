@@ -6284,11 +6284,16 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
         return ""
     primary = _host_of(direct_rpc_url(network))
     hosts = [primary] + [h for h in (raw or DEFAULT_RPC_FALLBACKS).split() if h and h != primary]
+    dw = dwellir_urls(network)
+    if dw:
+        # 16/12: Dwellir (khoá API trong Secret FLOP_DWELLIR_KEY) đứng đầu; host cũ (PublicNode…) + dự phòng phía sau.
+        hosts = [dw[0]] + [h for h in hosts if h != DWELLIR_HOST]
     if make_call is None:
         def make_call(host):
             def call(method, params):
-                r = requests.post(f"https://{host}/", json={"jsonrpc": "2.0", "id": 1, "method": method,
-                                                            "params": params},
+                url = host if "://" in host else f"https://{host}/"
+                r = requests.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method,
+                                             "params": params},
                                   headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
                 r.raise_for_status()
                 d = r.json() or {}
@@ -6297,20 +6302,43 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
                 return d["result"]
             return call
     why0 = ""
+    label0 = "dwellir" if dw else primary
     for i, h in enumerate(hosts):
         try:
             why = direct_rpc_not_ready(make_call(h))
         except Exception as e:
-            why = type(e).__name__
+            why = type(e).__name__  # chỉ tên lỗi: thông điệp requests có thể chứa URL (khoá Dwellir)
         if not why:
+            if dw and h == dw[0]:
+                os.environ["FLOP_DIRECT_RPC_URL"], os.environ["FLOP_DIRECT_CLI_RPC"] = dw
+                return "dwellir"
             if i:
                 os.environ["FLOP_DIRECT_RPC_URL"] = f"https://{h}"
                 os.environ["FLOP_DIRECT_CLI_RPC"] = f"wss://{h}"
-                log(f"[direct] RPC chính {primary} chưa dùng được ({why0[:90]}) — lượt này dùng RPC dự phòng {h}")
+                log(f"[direct] RPC chính {label0} chưa dùng được ({_redact_key(why0)[:90]}) — lượt này dùng RPC dự phòng {h}")
             return h
         if not i:
             why0 = why
     return ""
+
+
+DWELLIR_HOST = "api-flop-testnet.n.dwellir.com"
+
+
+def dwellir_urls(network: str):
+    """(https, wss) của Dwellir FLOP Testnet khi Secret FLOP_DWELLIR_KEY có khoá hợp lệ; không thì None. Khoá chỉ đi qua
+    biến môi trường (GitHub che giá trị Secret trong log); code KHÔNG in URL này, chỉ in nhãn "dwellir"."""
+    if network != "testnet":
+        return None
+    key = os.environ.get("FLOP_DWELLIR_KEY", "").strip()
+    if not key or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key):
+        return None
+    return f"https://{DWELLIR_HOST}/{key}", f"wss://{DWELLIR_HOST}/{key}"
+
+
+def _redact_key(text: str) -> str:
+    key = os.environ.get("FLOP_DWELLIR_KEY", "").strip()
+    return str(text or "").replace(key, "***") if key else str(text or "")
 
 
 def direct_rpc_url(network: str) -> str:

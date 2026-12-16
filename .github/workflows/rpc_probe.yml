@@ -32,4 +32,6 @@ jobs:
           PROBE_COMPARE: ${{ inputs.compare }}
           PROBE_TRIES: '2'
           PROBE_HOLD_SEC: ${{ inputs.hold }}
+          # Ghi "dwellir" trong compare để thử Dwellir (khoá lấy từ Secret, không in ra).
+          FLOP_DWELLIR_KEY: ${{ secrets.FLOP_DWELLIR_KEY }}
         run: python3 tools/rpc_probe.py
