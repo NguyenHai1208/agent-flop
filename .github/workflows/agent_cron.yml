@@ -422,7 +422,8 @@ jobs:
           # Miner minEscrow > 2 (euinfer 4.39, gpupark m2/m1) bị bỏ qua không tốn phí.
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '2' }}
-          # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 8192 token, 4 phiên song song.
+          # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
+          # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}
           # Chia số dư: mỗi lượt N phiên, mỗi phiên 1/N số dư khả dụng (2 = nửa ví, 2 miner khác nhau); trần mỗi phiên là
           # FLOP_DIRECT_SPLIT_CAP (mặc định trần cứng 200), thay cho FLOP_DIRECT_MAX_FLOP. 1 = dồn hết vào một phiên.
@@ -453,7 +454,7 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
-          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '8192' }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '4096' }}
           # Đề dài ~3 000 từ (long_prompts.py); "off" = đề ngắn như cũ. Độ dài đề tối đa đưa CLI (ký tự).
           FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
           FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS }}
