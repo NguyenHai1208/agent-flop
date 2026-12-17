@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// "Agent" giả cho `flop launch claude --pay wallet`: CLI mở MỘT kênh trực tiếp (LongSession của SDK) tới miner đã
+// chọn, dựng proxy cục bộ rồi chạy lệnh `claude` với ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN trỏ vào proxy đó.
+// Script này đứng tên `claude` trên PATH: gửi N lượt /v1/chat/completions nối tiếp (ngữ cảnh liên tục) qua proxy,
+// rồi thoát để CLI đóng kênh và settle. Không đọc bí mật nào ngoài token proxy cục bộ CLI cấp cho tiến trình con.
+import fs from "node:fs";
+
+const base = (process.env.ANTHROPIC_BASE_URL || "").replace(/\/$/, "");
+const token = process.env.ANTHROPIC_AUTH_TOKEN || "";
+const model = process.env.ANTHROPIC_MODEL || "";
+const turns = Math.max(1, Math.min(200, parseInt(process.env.FLOP_MT_TURNS || "15", 10) || 15));
+const maxTokens = Math.max(16, Math.min(8192, parseInt(process.env.FLOP_MT_MAX_TOKENS || "2048", 10) || 2048));
+const ctxChars = Math.max(4000, Math.min(200000, parseInt(process.env.FLOP_MT_CTX_CHARS || "40000", 10) || 40000));
+const turnMs = Math.max(30000, Math.min(900000, parseInt(process.env.FLOP_MT_TURN_MS || "600000", 10) || 600000));
+const promptsFile = process.env.FLOP_MT_PROMPTS || "";
+
+function out(obj) {
+  process.stdout.write(JSON.stringify({ mt: 1, ...obj }) + "\n");
+}
+
+let prompts = [];
+try {
+  if (promptsFile) prompts = JSON.parse(fs.readFileSync(promptsFile, "utf8"));
+} catch (e) {
+  out({ ev: "warn", msg: `prompts file: ${e.message}` });
+}
+if (!Array.isArray(prompts) || prompts.length === 0) {
+  prompts = ["Write a detailed technical report on distributed inference networks: architecture, verification, payments, and failure modes."];
+}
+
+const FOLLOW = [
+  "Continue the report. Expand the next section in much more depth, with concrete examples, numbers and edge cases.",
+  "Go deeper on the weakest part of your previous answer. Add a worked example step by step.",
+  "Now write the next section. Include a comparison table in prose form and discuss trade-offs carefully.",
+  "Critique your own analysis so far, list its gaps, then fill each gap with a thorough explanation.",
+  "Continue with the following section. Add implementation details, pseudo-code described in words, and testing strategy.",
+  "Summarize everything so far in a long structured recap, then extend it with three new detailed scenarios.",
+];
+
+function trim(history) {
+  // Giữ tin đầu (đề bài) + các lượt gần nhất sao cho tổng ký tự <= ctxChars.
+  if (history.length <= 2) return history;
+  const first = history[0];
+  const rest = history.slice(1);
+  let total = first.content.length;
+  const keep = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    total += rest[i].content.length;
+    if (total > ctxChars) break;
+    keep.unshift(rest[i]);
+  }
+  // Tin đầu là user nên phần giữ lại phải bắt đầu bằng assistant (xen kẽ user/assistant).
+  while (keep.length && keep[0].role !== "assistant") keep.shift();
+  return [first, ...keep];
+}
+
+async function main() {
+  if (!base || !token) {
+    out({ ev: "done", turns: 0, error: "missing proxy env" });
+    return;
+  }
+  const history = [{ role: "user", content: prompts[0] }];
+  let ok = 0;
+  let error = null;
+  for (let i = 0; i < turns; i++) {
+    if (i > 0) {
+      const extra = prompts.length > i ? `\n\nAlso address: ${prompts[i].slice(0, 600)}` : "";
+      history.push({ role: "user", content: FOLLOW[(i - 1) % FOLLOW.length] + extra });
+    }
+    const msgs = trim(history);
+    const inChars = msgs.reduce((n, m) => n + m.content.length, 0);
+    const t0 = Date.now();
+    let res, body;
+    try {
+      res = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model, messages: msgs, max_tokens: maxTokens, stream: false }),
+        signal: AbortSignal.timeout(turnMs),
+      });
+      body = await res.text();
+    } catch (e) {
+      error = `turn ${i + 1}: ${e.name}: ${e.message}`;
+      break;
+    }
+    const secs = Math.round((Date.now() - t0) / 100) / 10;
+    if (!res.ok) {
+      error = `turn ${i + 1}: HTTP ${res.status} ${body.slice(0, 300)}`;
+      break;
+    }
+    let text = "";
+    let usage = null;
+    try {
+      const j = JSON.parse(body);
+      text = j.choices?.[0]?.message?.content ?? "";
+      usage = j.usage ?? null;
+    } catch {
+      error = `turn ${i + 1}: bad JSON ${body.slice(0, 200)}`;
+      break;
+    }
+    history.push({ role: "assistant", content: text || "(empty)" });
+    ok += 1;
+    out({ ev: "turn", i: i + 1, in_chars: inChars, out_chars: text.length, secs,
+          prompt_tokens: usage?.prompt_tokens ?? null, completion_tokens: usage?.completion_tokens ?? null });
+  }
+  out({ ev: "done", turns: ok, error });
+}
+
+main().catch((e) => {
+  out({ ev: "done", turns: 0, error: `${e.name}: ${e.message}` });
+});

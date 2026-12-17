@@ -1,0 +1,64 @@
+name: multiturn-try
+
+# Chạy tay: MỘT kênh trực tiếp, nhiều lượt nối tiếp ngữ cảnh (flop launch --pay wallet + tools/mt_agent.mjs).
+# Hàng đợi riêng: dùng chung nhóm với agent thì lượt cron mới (5 phút/lần) sẽ huỷ lượt thử đang chờ.
+on:
+  workflow_dispatch:
+    inputs:
+      miner:
+        description: 'Miner SS58'
+        required: true
+      endpoint:
+        description: 'Miner session endpoint (https://...)'
+        required: true
+      model:
+        description: 'Model'
+        default: 'qwen/qwen3-14b'
+      turns:
+        description: 'Số lượt'
+        default: '15'
+      max_tokens:
+        description: 'Token đầu ra mỗi lượt'
+        default: '2048'
+      escrow:
+        description: 'Escrow FLOP (kể cả nạp thêm)'
+        default: '1'
+      words:
+        description: 'Số từ đề bài đầu'
+        default: '1500'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multiturn-try
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA)
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install --require-hashes --no-deps -r requirements.lock
+      - name: Multi-turn session
+        env:
+          AGENT_PRIVATE_KEY: ${{ secrets.AGENT_PRIVATE_KEY }}
+          FLOP_WALLET_SEED_HEX: ${{ secrets.FLOP_WALLET_SEED_HEX }}
+          FLOP_WALLET_USE_DID: ${{ vars.FLOP_WALLET_USE_DID || 'on' }}
+          MT_MINER: ${{ inputs.miner }}
+          MT_ENDPOINT: ${{ inputs.endpoint }}
+          MT_MODEL: ${{ inputs.model }}
+          MT_TURNS: ${{ inputs.turns }}
+          MT_MAX_TOKENS: ${{ inputs.max_tokens }}
+          MT_ESCROW: ${{ inputs.escrow }}
+          MT_WORDS: ${{ inputs.words }}
+          MT_TIMEOUT_SEC: '3000'
+        run: python tools/multiturn_try.py

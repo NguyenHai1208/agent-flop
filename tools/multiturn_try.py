@@ -1,0 +1,112 @@
+"""Chạy thử MỘT kênh nhiều lượt (ngữ cảnh nối tiếp) tới một miner, qua `flop launch claude --pay wallet` của CLI:
+CLI mở kênh bằng LongSession (offer ký bởi miner, không force), dựng proxy cục bộ, chạy `claude` = tools/mt_agent.mjs
+(gửi N lượt), rồi đóng kênh hợp tác. Escrow = MT_ESCROW (mặc định 1 FLOP, kể cả nạp thêm).
+
+Bí mật: seed chỉ đi vào `keys import` qua biến môi trường (không nằm trên dòng lệnh), keystore + mật khẩu tạm,
+thư mục tạm bị xoá trừ thư mục journal (in đường dẫn để --recover). Không in seed/mật khẩu.
+
+Biến: MT_MINER, MT_ENDPOINT, MT_MODEL (mặc định qwen/qwen3-14b), MT_TURNS (15), MT_MAX_TOKENS (2048), MT_ESCROW (1),
+MT_WORDS (1500), MT_CTX_CHARS (40000), MT_TIMEOUT_SEC (3000), MT_RPC (wss://testnet.flop.network), MT_JOURNAL_DIR.
+"""
+import json
+import os
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import flop_direct as fd  # noqa: E402
+import flop_gateway as fg  # noqa: E402
+
+
+def _e(name, default=""):
+    return (os.environ.get(name) or "").strip() or default
+
+
+def main() -> int:
+    for name in ("AGENT_PRIVATE_KEY", "FLOP_WALLET_SEED_HEX"):
+        fd.actions_mask(*fd.seed_variants(os.environ.get(name, "")))
+    import agent_cron
+    wkey = fg.wallet_key(agent_cron.load_private_key())
+    if wkey is None:
+        print("[mt] thiếu khoá ví")
+        return 1
+    addr = fg.wallet_address(wkey)
+    miner, endpoint = _e("MT_MINER"), _e("MT_ENDPOINT")
+    model = _e("MT_MODEL", "qwen/qwen3-14b")
+    if not miner or not endpoint:
+        print("[mt] cần MT_MINER và MT_ENDPOINT")
+        return 1
+    escrow = _e("MT_ESCROW", "1")
+    timeout = int(_e("MT_TIMEOUT_SEC", "3000"))
+    work = tempfile.mkdtemp(prefix="flop-mt-")
+    os.chmod(work, 0o777)
+    try:
+        password = secrets.token_hex(24)
+        fd.actions_mask(password)
+        base, ks = fd.cli_command(work, [fd.SECRET_ENV, fd.PASSWORD_ENV], name=f"flop-mt-{secrets.token_hex(6)}")
+        rc, so, se = fd._run(base + ["--output", "agent", "keys", "import", "--secret-env", fd.SECRET_ENV, "--out", ks,
+                                     "--password-env", fd.PASSWORD_ENV, "--type", "ed25519"],
+                             {fd.SECRET_ENV: "0x" + fg._raw_priv(wkey).hex(), fd.PASSWORD_ENV: password}, 120)
+        imported = fd.last_json(so) or {}
+        if rc != 0 or not fg.same_account(imported.get("address") or "", addr):
+            print(f"[mt] keys import thất bại rc={rc}")
+            return 1
+        # Agent giả + đề bài
+        os.makedirs(os.path.join(work, "bin"), exist_ok=True)
+        os.makedirs(os.path.join(work, "home"), exist_ok=True)
+        dst = os.path.join(work, "bin", "claude")
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mt_agent.mjs"), dst)
+        os.chmod(dst, 0o755)
+        os.environ["FLOP_DIRECT_LONG_PROMPTS"] = "on"
+        os.environ["FLOP_DIRECT_LONG_PROMPT_WORDS"] = _e("MT_WORDS", "1500")
+        import long_prompts
+        prompts = long_prompts.build_all(time.time())
+        with open(os.path.join(work, "prompts.json"), "w") as f:
+            json.dump(prompts, f)
+        os.system(f"chmod -R a+rwX {work}")
+        env = {
+            fd.PASSWORD_ENV: password,
+            "PATH": "/work/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/work/home",
+            "FLOP_MT_TURNS": _e("MT_TURNS", "15"),
+            "FLOP_MT_MAX_TOKENS": _e("MT_MAX_TOKENS", "2048"),
+            "FLOP_MT_CTX_CHARS": _e("MT_CTX_CHARS", "40000"),
+            "FLOP_MT_PROMPTS": "/work/prompts.json",
+        }
+        name = f"mt-{int(time.time())}"
+        base, ks = fd.cli_command(work, list(env), name=f"flop-mt-{secrets.token_hex(6)}")
+        cmd = base + ["--network", "testnet", "--rpc", _e("MT_RPC", "wss://testnet.flop.network"),
+                      "--keystore", ks, "--password-env", fd.PASSWORD_ENV,
+                      "launch", "claude", "--pay", "wallet", "--agent-name", name,
+                      "--miner", miner, "--endpoint", endpoint, "--model", model,
+                      "--budget-flop", escrow, "--max-channel-flop", escrow, "--top-up-flop", escrow,
+                      "--max-tokens", _e("MT_MAX_TOKENS", "2048")]
+        print(f"[mt] ví {addr[:8]}… miner {miner[:8]}… model {model} escrow {escrow} lượt {env['FLOP_MT_TURNS']}")
+        t0 = time.time()
+        rc, so, se = fd._run(cmd, env, timeout)
+        print(f"[mt] CLI thoát rc={rc} sau {int(time.time() - t0)} s")
+        for line in (so + "\n" + se).splitlines():
+            line = line.strip()
+            if line and password not in line:
+                print("[mt] " + line[:600])
+        jd = os.path.join(work, "home", ".flop", "agents", "wallet", name)
+        keep = _e("MT_JOURNAL_DIR")
+        if keep and os.path.isdir(jd):
+            os.makedirs(keep, exist_ok=True)
+            shutil.copytree(jd, os.path.join(keep, name))
+            print(f"[mt] journal lưu ở {os.path.join(keep, name)}")
+        return 0
+    finally:
+        try:
+            os.remove(os.path.join(work, "keystore.json"))
+        except OSError:
+            pass
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
