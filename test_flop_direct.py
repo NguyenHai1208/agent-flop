@@ -4562,3 +4562,31 @@ def test_parallel_small_fixed_escrow_holds_fee_for_every_session(monkeypatch, th
     r = step({}, cli, balance_fn=lambda a: Decimal("12.5"), offers_fn=_offers_for(MINER, M2, M3),
              prompts=["Q one?", "Q two?", "Q three?"])
     assert r["opened"] == 2 and len(cli.sessions()) == 2
+
+
+def test_fee_multiplier_read_over_https_stops_the_run_before_the_cli(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FEE_MULTIPLIER", "100")
+    logs, cli, st = [], CLI(), {}
+    r = step(st, cli, rpc_ready_fn=lambda: "", fee_mult_fn=lambda: 120.4, log=logs.append)
+    assert r["outcome"] == "fee_high" and cli.sessions() == []
+    assert any("120.4x > trần 100x" in x for x in logs)
+    assert st[fd.KEY]["wait_why"] == "fee multiplier high"
+    logs, cli = [], CLI()
+    r = step({}, cli, rpc_ready_fn=lambda: "", fee_mult_fn=lambda: 87.25, log=logs.append)
+    assert r["outcome"] == "opened" and any("hệ số phí chain (HTTPS): 87.2x, trần 100x" in x for x in logs)
+    cli = CLI()                                                          # đọc lỗi -> không chặn (SDK vẫn tự kiểm)
+    r = step({}, cli, rpc_ready_fn=lambda: "", fee_mult_fn=lambda: (_ for _ in ()).throw(RuntimeError("x")))
+    assert r["outcome"] == "opened"
+
+
+def test_agent_reads_fee_multiplier_and_balance_from_chain():
+    import agent_cron as ac
+    raw = (int(87.5 * 10 ** 18)).to_bytes(16, "little").hex()
+    seen = []
+
+    def call(m, p):
+        seen.append((m, p))
+        return "0x" + raw
+    assert ac.direct_rpc_fee_multiplier(call) == 87.5
+    assert seen == [("state_getStorage", [ac._NEXT_FEE_MULT_KEY])]
+    assert ac.direct_rpc_fee_multiplier(lambda m, p: None) is None

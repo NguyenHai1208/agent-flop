@@ -1343,6 +1343,9 @@ export async function load(url, context, nextLoad) {
 """
 
 
+FEE_HIGH_BACKOFF_SEC = 300      # hệ số phí chain vượt trần: nghỉ chung chừng này rồi đọc lại (HTTPS)
+
+
 def max_fee_multiplier() -> int:
     """FLOP_DIRECT_MAX_FEE_MULTIPLIER (mặc định 80): trần hệ số phí của chain mà CLI chấp nhận khi MỞ phiên. SDK mặc định
     50x (từ runtime 1014049) và CLI không có tham số đổi; 12/12 11:11Z testnet ở 51–54x nên mọi phiên bị từ chối
@@ -2319,7 +2322,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
-             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None,
+             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, fee_mult_fn=None,
              tick_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
@@ -3753,6 +3756,21 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         "(thử lại lượt kế tiếp)")
                     last = ("rpc_down", why)
                     break
+                if fee_mult_fn is not None:
+                    # 17/12: đọc hệ số phí (TransactionPayment.NextFeeMultiplier) qua HTTPS TRƯỚC khi gọi CLI: vượt trần
+                    # thì SDK cũng từ chối mở phiên — dừng sớm, khỏi nạp keystore / xin offer / mở websocket.
+                    try:
+                        fm = fee_mult_fn()
+                    except Exception:
+                        fm = None
+                    ceil = max_fee_multiplier() or 50
+                    if fm is not None:
+                        log(f"[direct] hệ số phí chain (HTTPS): {fm:.1f}x, trần {ceil}x")
+                        if fm > ceil:
+                            g.update(wait_until=now + FEE_HIGH_BACKOFF_SEC, wait_why="fee multiplier high")
+                            last = ("fee_high", f"hệ số phí chain {fm:.1f}x > trần {ceil}x — chờ phí hạ")
+                            log(f"[direct] {last[1]}; nghỉ chung {FEE_HIGH_BACKOFF_SEC // 60} phút")
+                            break
             # Keystore tạm: nạp MỘT lần cho cả lượt.
             if work is None:
                 work = tempfile.mkdtemp(prefix="flop-direct-")

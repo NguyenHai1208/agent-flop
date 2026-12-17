@@ -6086,16 +6086,19 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
                 return None
 
         def balance(addr):
-            # Số dư khả dụng của ví (FLOP): explorer đúng mạng; explorer lỗi/không biết -> đọc THẲNG chain qua RPC
-            # (System.Account: free - frozen). Cả hai không đọc được -> None (không thu theo số dư). Testnet 30/11:
-            # FLOPScan sập cả ngày -> lượt nào cũng "đọc số dư ví lỗi", mất chốt "ví không đủ tiền thì dừng".
-            try:
-                v = balance_explorer(addr)
-            except Exception:
-                v = None
-            if v is None and rpc_url:
-                v = direct_rpc_free_balance(rpc_call, addr)
+            # Số dư khả dụng của ví (FLOP): 17/12 đọc THẲNG chain qua RPC HTTPS trước (System.Account: free - frozen) —
+            # nguồn gốc, không trễ như indexer; RPC lỗi -> explorer. Cả hai không đọc được -> None (không thu theo số dư).
+            v = direct_rpc_free_balance(rpc_call, addr) if rpc_url else None
+            if v is None:
+                try:
+                    v = balance_explorer(addr)
+                except Exception:
+                    v = None
             return v
+
+        def fee_mult():
+            # Hệ số phí chain (HTTPS) — CLI/SDK chỉ mở phiên khi <= trần; giao dịch + phiên vẫn đi websocket của CLI.
+            return direct_rpc_fee_multiplier(rpc_call) if rpc_url else None
 
         try:
             pick_direct_rpc(network)
@@ -6167,7 +6170,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
-            ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim)
+            ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult)
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST
@@ -6262,6 +6265,22 @@ def direct_rpc_free_balance(call, addr):
         return None
     free, frozen = int.from_bytes(b[16:32], "little"), int.from_bytes(b[48:64], "little")
     return _D(max(0, free - frozen)) / _D(10) ** 18
+
+
+_NEXT_FEE_MULT_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"  # TransactionPayment::NextFeeMultiplier
+
+
+def direct_rpc_fee_multiplier(call):
+    """Hệ số phí chain (float, 1.0 = 1x) đọc qua RPC: FixedU128 (u128 LE, 1x = 10^18), như SDK readNextFeeMultiplier.
+    Lỗi / trống -> None."""
+    try:
+        raw = call("state_getStorage", [_NEXT_FEE_MULT_KEY])
+        b = bytes.fromhex(str(raw or "")[2:])
+    except Exception:
+        return None
+    if len(b) < 16:
+        return None
+    return int.from_bytes(b[:16], "little") / 10 ** 18
 
 
 def direct_rpc_not_ready(call) -> str:
