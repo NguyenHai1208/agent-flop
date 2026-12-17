@@ -78,6 +78,7 @@ def main() -> int:
         time.sleep(15)
     print(f"[mt] đọc catalog {n} lần")
     print(f"[mt] catalog {model}: {len(admitted)} miner có giá: " + ", ".join(a[:8] + "…" for a in admitted[:40]))
+    chosen = None                           # offer đã xin lúc chọn miner (miner chỉ cấp một offer mỗi lần)
     if miner in ("", "auto"):
         known = {}
         lst = _e("FLOP_DIRECT_MINERS")
@@ -99,7 +100,7 @@ def main() -> int:
         if not pick:
             return 1
         miner, endpoint = pick[0], known[pick[0]]
-        found = False
+        found, chosen = False, None
         t_off = time.time() + int(_e("MT_OFFER_WAIT_SEC", "1200"))
         rnd = 0
         while not found:
@@ -112,7 +113,7 @@ def main() -> int:
                 if rows:
                     me = int(str((rows[0].get("offer") or {}).get("minEscrow") or 0))
                     if me <= int(float(escrow) * 10**18):
-                        miner, endpoint, found = cand, known[cand], True
+                        miner, endpoint, found, chosen = cand, known[cand], True, rows
                         break
                     if rnd == 1:
                         print(f"[mt] {cand[:8]}… cọc tối thiểu {me / 1e18:g} FLOP > {escrow}")
@@ -171,11 +172,13 @@ def main() -> int:
         # phục vụ offer miner vừa tự ký (POST /session/offer); rỗng thì SDK tự xin offer từ miner.
         os.environ["FLOP_DIRECT_DOCKER_NETWORK"] = "host"
         relay = fd.OfferRelay()
-        try:
-            rows = fd.request_offer(endpoint)
-        except Exception as e:  # noqa: BLE001
-            rows = []
-            print(f"[mt] xin offer lỗi: {type(e).__name__}")
+        rows = chosen
+        if rows is None:
+            try:
+                rows = fd.request_offer(endpoint)
+            except Exception as e:  # noqa: BLE001
+                rows = []
+                print(f"[mt] xin offer lỗi: {type(e).__name__}")
         relay.put(miner, rows)
         o = (rows[0].get("offer") or {}) if rows else {}
         print(f"[mt] offer miner tự ký: {len(rows)} {fd.OFFER_STATUS.get(endpoint.rstrip('/'), '')} "
