@@ -26,7 +26,7 @@ def _e(name, default=""):
     return (os.environ.get(name) or "").strip() or default
 
 
-def catalog_miners(model: str) -> list:
+def catalog_miners(model: str, quiet: bool = False) -> list:
     """Miner có giá (price_sources) cho model trong catalog gateway — launch --pay wallet chỉ nhận các miner này."""
     import urllib.request
     url = _e("MT_GATEWAY", "https://gateway.testnet.flop.network").rstrip("/") + "/v1/models"
@@ -40,7 +40,8 @@ def catalog_miners(model: str) -> list:
         if str(entry.get("id", "")).lower() == model.lower():
             xf = entry.get("x-flop") or {}
             tools = "tools" in (entry.get("supported_parameters") or [])
-            print(f"[mt] catalog {entry.get('id')}: tools={tools} max_out={(entry.get('top_provider') or {}).get('max_completion_tokens')}"
+            if not quiet:
+                print(f"[mt] catalog {entry.get('id')}: tools={tools} max_out={(entry.get('top_provider') or {}).get('max_completion_tokens')}"
                   f" ctx={(xf.get('serving_profile') or {}).get('max_model_len') or entry.get('context_length')}")
             ps = xf.get("price_sources") or []
             if ps and not getattr(catalog_miners, "shown", False):
@@ -48,7 +49,8 @@ def catalog_miners(model: str) -> list:
                 print("[mt] price_sources[0]: " + json.dumps(ps[0])[:600])
                 print("[mt] x-flop keys: " + ",".join(sorted(xf.keys())))
             return [str(r.get("miner_address")) for r in ps if r.get("miner_address")]
-    print(f"[mt] catalog không có model {model}: " + ", ".join(str(e.get("id")) for e in data[:20]))
+    if not quiet:
+        print(f"[mt] catalog không có model {model}: {len(data)} model " + ", ".join(str(e.get("id")) for e in data[:20]))
     return []
 
 
@@ -65,11 +67,16 @@ def main() -> int:
     model = _e("MT_MODEL", "qwen/qwen3-14b")
     escrow = _e("MT_ESCROW", "1")
     admitted = []
-    for _ in range(6):                      # catalog dao động (lúc 321 miner, lúc 10): đọc lại vài lần, gộp
-        admitted = list(dict.fromkeys(admitted + catalog_miners(model)))
-        if len(admitted) > 50:
+    t_end = time.time() + int(_e("MT_CATALOG_WAIT_SEC", "900"))
+    n = 0
+    while True:                             # catalog dao động (lúc 321 miner, lúc 0): đọc lại, gộp
+        got = catalog_miners(model, quiet=n > 0)
+        admitted = list(dict.fromkeys(admitted + got))
+        n += 1
+        if len(admitted) > 50 or time.time() > t_end:
             break
-        time.sleep(5)
+        time.sleep(15)
+    print(f"[mt] đọc catalog {n} lần")
     print(f"[mt] catalog {model}: {len(admitted)} miner có giá: " + ", ".join(a[:8] + "…" for a in admitted[:40]))
     if miner in ("", "auto"):
         known = {}
