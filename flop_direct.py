@@ -2201,14 +2201,14 @@ def _int_env(name: str, default: int, lo: int, hi: int) -> int:
 
 
 def mt_turns() -> int:
-    """FLOP_DIRECT_MT_TURNS: số lượt tối đa trong một kênh (mặc định 15)."""
-    return _int_env("FLOP_DIRECT_MT_TURNS", 15, 1, 100)
+    """FLOP_DIRECT_MT_TURNS: số lượt tối đa trong một kênh (mặc định 10)."""
+    return _int_env("FLOP_DIRECT_MT_TURNS", 10, 1, 100)
 
 
 def mt_max_sec() -> int:
-    """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 600 = 10 phút). Kênh càng dài càng dễ
+    """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 1200 = 20 phút, đủ cho 10 lượt ~1–2 phút). Kênh càng dài càng dễ
     gặp WS RPC đứt (17/12: đứt sau ~11 và ~38 phút) — CLI chết thì kênh không đóng hợp tác, miner không được trả."""
-    return _int_env("FLOP_DIRECT_MT_MAX_SEC", 600, 120, 3000)
+    return _int_env("FLOP_DIRECT_MT_MAX_SEC", 1200, 120, 3000)
 
 
 def mt_session_timeout(rpc_s: int) -> int:
