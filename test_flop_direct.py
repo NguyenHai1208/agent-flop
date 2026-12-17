@@ -4608,7 +4608,7 @@ class LaunchCLI(CLI):
             return 1, "", f"Error: {msg}"
         work = cmd[cmd.index("-v") + 1].split(":")[0]
         name = cmd[cmd.index("--agent-name") + 1]
-        jd = os.path.join(work, "home", ".flop", "agents", "wallet", name)
+        jd = os.path.join(work, "home", name, ".flop", "agents", "wallet", name)
         os.makedirs(jd, exist_ok=True)
         with open(os.path.join(jd, "spend-x.json"), "w") as f:
             json.dump({"version": 1, "channels": [{"channel": c, "state": self.state, "escrow": "500000000000000000",
@@ -4637,7 +4637,7 @@ def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
         assert cmd[cmd.index(opt) + 1] == "1"
     assert cmd[cmd.index("--max-tokens") + 1] == "2048" and cmd[cmd.index("--indexer") + 1].startswith("http://127.0.0.1:")
     assert "--network" in cmd and cmd[cmd.index("--network", cmd.index("--network") + 1) + 1] == "testnet"
-    assert env["FLOP_MT_TURNS"] == "10" and env["FLOP_MT_MAX_TOKENS"] == "2048" and env["PATH"].startswith("/work/bin:") and env["HOME"] == "/work/home"
+    assert env["FLOP_MT_TURNS"] == "10" and env["FLOP_MT_MAX_TOKENS"] == "2048" and env["PATH"].startswith("/work/bin:") and env["HOME"].startswith("/work/home/mt-")
     assert env["FLOP_MT_GUARD"] == "1" and "--import=/work/flop_fee_ceiling.mjs" in env["NODE_OPTIONS"]
     assert env["FLOP_MT_MAX_SEC"] == "1200" and "MT_NODE_IMPORT" not in env
     assert not any("chmod" in c["cmd"] for c in cli.calls)                # SDK đòi thư mục ví 0700
@@ -4732,3 +4732,26 @@ def test_own_select_reuses_paid_miner_skips_failed_and_caps_channels(monkeypatch
     cli3 = MultiCLI()
     r = step(st, cli3, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_down, now=NOW + 1200)
     assert r["outcome"] == "daily_cap" and not cli3.miners()
+
+
+class _ParLaunchCLI(LaunchCLI):
+    """Mỗi lần `launch` một kênh khác nhau (phiên song song)."""
+
+    def __call__(self, cmd, env, timeout):
+        if "launch" in cmd:
+            self.channels = ["0x" + f"{len(self.sessions()) + 1:x}" * 64]
+        return super().__call__(cmd, env, timeout)
+
+
+def test_parallel_multiturn_sessions_use_separate_homes(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "3")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    st, cli = {}, _ParLaunchCLI(turns=2)
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), prompts=["a?", "b?", "c?"])
+    runs = cli.sessions()
+    homes = {c["env"]["HOME"] for c in runs}
+    assert len(runs) == 3 and len(homes) == 3, homes                       # khoá ví của SDK: mỗi phiên một HOME
+    assert r["opened"] == 3 and len(st[fd.KEY]["pending"]) == 3

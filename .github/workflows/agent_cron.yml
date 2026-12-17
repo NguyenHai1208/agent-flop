@@ -437,7 +437,7 @@ jobs:
           FLOP_DIRECT_SELECT: ${{ vars.FLOP_DIRECT_SELECT || 'own' }}
           FLOP_DIRECT_MAX_CHANNELS_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_CHANNELS_PER_DAY || '0' }}
           FLOP_DIRECT_RECENT_FAIL_CHECK: ${{ vars.FLOP_DIRECT_RECENT_FAIL_CHECK }}
-          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '1' }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '4' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '1' }}
           # 14/12: MỘT phiên/lượt, cọc = số dư - chừa 5 - phí dự kiến (mở kênh + lấy lại cọc), tối đa 400, tối thiểu 4.
           FLOP_DIRECT_MIN_SESSION_FLOP: ${{ vars.FLOP_DIRECT_MIN_SESSION_FLOP || '4' }}

@@ -2316,7 +2316,9 @@ def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int,
 def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
-    os.makedirs(os.path.join(work, "home"), exist_ok=True)
+    # HOME RIÊNG mỗi phiên: SDK giữ khoá "một tiến trình chi tiêu cho mỗi ví" trong $HOME/.flop/payers — các phiên chạy
+    # song song (FLOP_DIRECT_PARALLEL) dùng chung HOME sẽ bị từ chối "another process holds the spend journal lock".
+    os.makedirs(os.path.join(work, "home", name), exist_ok=True)
     dst = os.path.join(work, "bin", "claude")
     if not os.path.exists(dst):
         shutil.copy(MT_AGENT_JS, dst)
@@ -2343,7 +2345,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
         pass
     _write_sdk_hook(work)
     return {"FLOP_MT_GUARD": "1", "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
-            "HOME": f"{cli_dir}/home",
+            "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
             "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
@@ -2354,7 +2356,7 @@ def mt_journal_channels(work: str, name: str) -> list:
     """Kênh trong journal SDK của lượt `name`: [{channel, state, escrow, turns, miner}] (KHÔNG lấy sessionSeed/claim)."""
     import glob
     out = []
-    for path in glob.glob(os.path.join(work, "home", ".flop", "agents", "wallet", name, "spend-*.json")):
+    for path in glob.glob(os.path.join(work, "home", name, ".flop", "agents", "wallet", name, "spend-*.json")):
         try:
             with open(path) as f:
                 st = json.load(f)
@@ -2420,7 +2422,7 @@ def _mt_read_journal(runner, work: str, name: str) -> list:
     try:
         base, _ks = cli_command(work, [], name=f"flop-direct-{secrets.token_hex(6)}")
         rc, so, _se = runner(base[:-1] + ["--entrypoint", "sh", base[-1], "-c",
-                                          f"cat /work/home/.flop/agents/wallet/{name}/spend-*.json"], {}, 60)
+                                          f"cat /work/home/{name}/.flop/agents/wallet/{name}/spend-*.json"], {}, 60)
     except Exception:
         return []
     return _journal_channels_from_text(so if rc == 0 else "")
