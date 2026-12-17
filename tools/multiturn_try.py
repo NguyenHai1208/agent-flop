@@ -120,6 +120,19 @@ def main() -> int:
             "FLOP_MT_CTX_CHARS": _e("MT_CTX_CHARS", "40000"),
             "FLOP_MT_PROMPTS": "/work/prompts.json",
         }
+        # Indexer: FLOPScan không có /api/session-offers (404). Dùng OfferRelay cục bộ (loopback, docker mạng host):
+        # phục vụ offer miner vừa tự ký (POST /session/offer); rỗng thì SDK tự xin offer từ miner.
+        os.environ["FLOP_DIRECT_DOCKER_NETWORK"] = "host"
+        relay = fd.OfferRelay()
+        try:
+            rows = fd.request_offer(endpoint)
+        except Exception as e:  # noqa: BLE001
+            rows = []
+            print(f"[mt] xin offer lỗi: {type(e).__name__}")
+        relay.put(miner, rows)
+        o = (rows[0].get("offer") or {}) if rows else {}
+        print(f"[mt] offer miner tự ký: {len(rows)} {fd.OFFER_STATUS.get(endpoint.rstrip('/'), '')} "
+              + " ".join(f"{k}={o.get(k)}" for k in ("minEscrow", "maxDuration", "minDuration", "expiresAt") if k in o))
         name = f"mt-{int(time.time())}"
         base, ks = fd.cli_command(work, list(env), name=f"flop-mt-{secrets.token_hex(6)}")
         cmd = base + ["--network", "testnet", "--rpc", _e("MT_RPC", "wss://testnet.flop.network"),
@@ -127,7 +140,7 @@ def main() -> int:
                       "launch", "claude", "--pay", "wallet", "--agent-name", name,
                       "--miner", miner, "--endpoint", endpoint, "--model", model,
                       "--budget-flop", escrow, "--max-channel-flop", escrow, "--top-up-flop", escrow,
-                      "--max-tokens", _e("MT_MAX_TOKENS", "2048"), "--indexer", _e("MT_INDEXER", "https://testnet.flopscan.io")]
+                      "--max-tokens", _e("MT_MAX_TOKENS", "2048"), "--indexer", _e("MT_INDEXER") or relay.url()]
         print(f"[mt] ví {addr[:8]}… miner {miner[:8]}… model {model} escrow {escrow} lượt {env['FLOP_MT_TURNS']}")
         t0 = time.time()
         rc, so, se = fd._run(cmd, env, timeout)
