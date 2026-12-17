@@ -83,6 +83,14 @@ def main() -> int:
         if not pick:
             return 1
         miner, endpoint = pick[0], known[pick[0]]
+        for cand in pick:                   # miner đầu tiên chịu ký offer (POST /session/offer)
+            try:
+                if fd.request_offer(known[cand]):
+                    miner, endpoint = cand, known[cand]
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"[mt] {cand[:8]}… không cấp offer: {fd.OFFER_STATUS.get(known[cand].rstrip('/'), '?')}")
     elif admitted and miner not in admitted:
         print("[mt] miner này KHÔNG có giá trong catalog — CLI sẽ từ chối")
     if not miner or not endpoint:
