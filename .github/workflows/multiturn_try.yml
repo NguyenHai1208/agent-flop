@@ -26,6 +26,9 @@ on:
       words:
         description: 'Số từ đề bài đầu'
         default: '1500'
+      exclude:
+        description: 'Bỏ qua miner (tiền tố SS58, cách nhau dấu phẩy)'
+        default: ''
 
 permissions:
   contents: read
@@ -61,5 +64,6 @@ jobs:
           MT_MAX_TOKENS: ${{ inputs.max_tokens }}
           MT_ESCROW: ${{ inputs.escrow }}
           MT_WORDS: ${{ inputs.words }}
+          MT_EXCLUDE: ${{ inputs.exclude }}
           MT_TIMEOUT_SEC: '3000'
         run: python tools/multiturn_try.py

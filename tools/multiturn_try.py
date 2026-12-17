@@ -91,7 +91,8 @@ def main() -> int:
             f = part.split()
             if len(f) >= 3 and f[2].lower() == model.lower():
                 known[f[0]] = f[1]
-        pick = [a for a in admitted if a in known]
+        excl = [x.strip() for x in _e("MT_EXCLUDE").split(",") if x.strip()]
+        pick = [a for a in admitted if a in known and not any(a.startswith(x) for x in excl)]
         print(f"[mt] miner vừa có giá trong catalog vừa có trong danh sách: {len(pick)}")
         if not pick:
             return 1
