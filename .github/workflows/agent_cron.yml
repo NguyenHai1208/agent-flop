@@ -502,8 +502,10 @@ jobs:
           # độ mới) lẫn CLI (`--rpc`) và lấy lại escrow. Đặt Repo Variable để đổi; https/wss phải cùng một nhà cung cấp.
           # 14/12 18:50Z: cumulo kẹt (block đứng yên, finalized chậm ~750 block) -> quay lại PublicNode. Thử cumulo lại:
           # đặt Repo Variable FLOP_DIRECT_RPC_URL / FLOP_DIRECT_CLI_RPC = https:// / wss://flop.rpc.testnet.cumulo.me
-          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
-          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
+          # 17/12: sau nâng cấp 1.14.57, 6/7 phiên đề dài hỏng vì websocket PublicNode đứt (1006) giữa phiên; đo 25 phút 07:00Z
+          # cả hai 0 lần đứt -> chuyển RPC chính sang RPC chính thức Flop Labs, PublicNode làm dự phòng (FLOP_DIRECT_RPC_FALLBACKS).
+          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://testnet.flop.network' }}
+          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://testnet.flop.network' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
           # 16/12: Dwellir làm RPC chính khi có Secret FLOP_DWELLIR_KEY (chỉ khoá API, không cả URL); PublicNode + RPC
           # Flop Labs là dự phòng. Không đặt Secret -> như cũ (PublicNode chính).
