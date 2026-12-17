@@ -42,7 +42,12 @@ def catalog_miners(model: str) -> list:
             tools = "tools" in (entry.get("supported_parameters") or [])
             print(f"[mt] catalog {entry.get('id')}: tools={tools} max_out={(entry.get('top_provider') or {}).get('max_completion_tokens')}"
                   f" ctx={(xf.get('serving_profile') or {}).get('max_model_len') or entry.get('context_length')}")
-            return [str(r.get("miner_address")) for r in (xf.get("price_sources") or []) if r.get("miner_address")]
+            ps = xf.get("price_sources") or []
+            if ps and not getattr(catalog_miners, "shown", False):
+                catalog_miners.shown = True
+                print("[mt] price_sources[0]: " + json.dumps(ps[0])[:600])
+                print("[mt] x-flop keys: " + ",".join(sorted(xf.keys())))
+            return [str(r.get("miner_address")) for r in ps if r.get("miner_address")]
     print(f"[mt] catalog không có model {model}: " + ", ".join(str(e.get("id")) for e in data[:20]))
     return []
 
