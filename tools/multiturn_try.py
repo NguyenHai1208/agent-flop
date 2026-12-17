@@ -84,7 +84,7 @@ def main() -> int:
                       "launch", "claude", "--pay", "wallet", "--agent-name", name,
                       "--miner", miner, "--endpoint", endpoint, "--model", model,
                       "--budget-flop", escrow, "--max-channel-flop", escrow, "--top-up-flop", escrow,
-                      "--max-tokens", _e("MT_MAX_TOKENS", "2048")]
+                      "--max-tokens", _e("MT_MAX_TOKENS", "2048"), "--indexer", _e("MT_INDEXER", "https://testnet.flopscan.io")]
         print(f"[mt] ví {addr[:8]}… miner {miner[:8]}… model {model} escrow {escrow} lượt {env['FLOP_MT_TURNS']}")
         t0 = time.time()
         rc, so, se = fd._run(cmd, env, timeout)
