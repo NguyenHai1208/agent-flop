@@ -2321,16 +2321,38 @@ def mt_result(rc, so: str, se: str, chans: list) -> tuple:
     return (rc if rc not in (0, None) else 1), so, json.dumps({"ok": False, "message": msg[:400]})
 
 
-def _mt_open_journal(runner, work: str) -> None:
-    """Journal SDK do container tạo (thường là root, thư mục 0700) -> cho tiến trình agent đọc được. Chỉ đọc id/trạng
-    thái kênh; thư mục tạm bị xoá cuối lượt."""
-    if _env("FLOP_DIRECT_CLI"):
-        return
+def _mt_read_journal(runner, work: str, name: str) -> list:
+    """Journal SDK do container tạo (root, thư mục 0700 — SDK đòi đúng như vậy, đổi quyền là CLI từ chối chạy tiếp):
+    đọc bằng `cat` trong container rồi lấy id/trạng thái kênh (không giữ sessionSeed/claim)."""
+    chans = mt_journal_channels(work, name)
+    if chans or _env("FLOP_DIRECT_CLI") or not re.match(r"^[A-Za-z0-9._-]+$", name or ""):
+        return chans
     try:
         base, _ks = cli_command(work, [], name=f"flop-direct-{secrets.token_hex(6)}")
-        runner(base[:-1] + ["--entrypoint", "chmod", base[-1], "-R", "a+rX", "/work/home"], {}, 60)
+        rc, so, _se = runner(base[:-1] + ["--entrypoint", "sh", base[-1], "-c",
+                                          f"cat /work/home/.flop/agents/wallet/{name}/spend-*.json"], {}, 60)
     except Exception:
-        pass
+        return []
+    return _journal_channels_from_text(so if rc == 0 else "")
+
+
+def _journal_channels_from_text(text: str) -> list:
+    out, dec, i = [], json.JSONDecoder(), 0
+    text = text or ""
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            break
+        try:
+            st, end = dec.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        i = end
+        for c in (st.get("channels") or []) if isinstance(st, dict) else []:
+            if isinstance(c, dict) and _CHANNEL_RE.match(str(c.get("channel") or "")):
+                out.append({k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")})
+    return out
 
 
 def _multiturn_runner(runner, work: str, name: str, log):
@@ -2340,8 +2362,7 @@ def _multiturn_runner(runner, work: str, name: str, log):
         for i in range(4):
             left = int(timeout - (time.monotonic() - t0))
             rc, so, se = runner(cmd, env, max(60, left))
-            _mt_open_journal(runner, work)
-            chans = mt_journal_channels(work, name)
+            chans = _mt_read_journal(runner, work, name)
             txt = f"{so}\n{se}"
             if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i == 3 or left < 600:
                 break

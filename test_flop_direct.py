@@ -4640,7 +4640,7 @@ def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
     assert env["FLOP_MT_TURNS"] == "15" and env["PATH"].startswith("/work/bin:") and env["HOME"] == "/work/home"
     assert env["FLOP_MT_GUARD"] == "1" and "--import=/work/flop_fee_ceiling.mjs" in env["NODE_OPTIONS"]
     assert env["FLOP_MT_MAX_SEC"] == "600" and "MT_NODE_IMPORT" not in env
-    assert any("chmod" in c["cmd"] for c in cli.calls)                    # journal của container mở cho agent đọc
+    assert not any("chmod" in c["cmd"] for c in cli.calls)                # SDK đòi thư mục ví 0700
     assert "host" == cmd[cmd.index("--network") + 1]                       # docker mạng host (relay loopback)
     pend = [p["channel"] for p in st[fd.KEY]["pending"]]
     assert pend == [CH, ch2]
@@ -4668,3 +4668,10 @@ def test_mt_result_maps_states():
     assert rc == 0 and d["channel"] == CH and d["cooperative"] is False and d["turns"] == 2 and "fetch" in d["turn_error"]
     rc, so, se = fd.mt_result(1, "", "boom\nError: miner endpoint must be HTTPS", [])
     assert rc == 1 and json.loads(se) == {"ok": False, "message": "miner endpoint must be HTTPS"}
+
+
+def test_journal_channels_from_cat_output_skips_secrets():
+    txt = json.dumps({"version": 1, "channels": [{"channel": CH, "state": "orphaned", "turns": 2, "sessionSeed": "ff" * 32,
+                                                  "claim": {"x": 1}}]})
+    chans = fd._journal_channels_from_text("noise\n" + txt + "\n" + txt.replace(CH, CH2))
+    assert [c["channel"] for c in chans] == [CH, CH2] and all("sessionSeed" not in c and "claim" not in c for c in chans)
