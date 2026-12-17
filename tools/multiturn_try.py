@@ -58,7 +58,12 @@ def main() -> int:
     addr = fg.wallet_address(wkey)
     miner, endpoint = _e("MT_MINER"), _e("MT_ENDPOINT")
     model = _e("MT_MODEL", "qwen/qwen3-14b")
-    admitted = catalog_miners(model)
+    admitted = []
+    for _ in range(6):                      # catalog dao động (lúc 321 miner, lúc 10): đọc lại vài lần, gộp
+        admitted = list(dict.fromkeys(admitted + catalog_miners(model)))
+        if len(admitted) > 50:
+            break
+        time.sleep(5)
     print(f"[mt] catalog {model}: {len(admitted)} miner có giá: " + ", ".join(a[:8] + "…" for a in admitted[:40]))
     if miner in ("", "auto"):
         known = {}
@@ -143,7 +148,12 @@ def main() -> int:
                       "--max-tokens", _e("MT_MAX_TOKENS", "2048"), "--indexer", _e("MT_INDEXER") or relay.url()]
         print(f"[mt] ví {addr[:8]}… miner {miner[:8]}… model {model} escrow {escrow} lượt {env['FLOP_MT_TURNS']}")
         t0 = time.time()
-        rc, so, se = fd._run(cmd, env, timeout)
+        for _try in range(5):
+            rc, so, se = fd._run(cmd, env, timeout)
+            if "no unique price for miner" not in (so + se):
+                break
+            print("[mt] catalog lúc CLI đọc thiếu miner — thử lại sau 10 s")
+            time.sleep(10)
         print(f"[mt] CLI thoát rc={rc} sau {int(time.time() - t0)} s")
         for line in (so + "\n" + se).splitlines():
             line = line.strip()
