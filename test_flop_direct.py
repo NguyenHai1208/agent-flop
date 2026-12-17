@@ -4711,7 +4711,7 @@ def test_own_select_helpers(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MAX_CHANNELS_PER_DAY", "0")
     assert fd.own_day_channels() == 0
     monkeypatch.delenv("FLOP_DIRECT_MAX_CHANNELS_PER_DAY")
-    assert fd.own_day_channels() == 35
+    assert fd.own_day_channels() == 0
 
 
 def test_own_select_reuses_paid_miner_skips_failed_and_caps_channels(monkeypatch, three_miners):

@@ -1821,13 +1821,13 @@ def own_rate(st: dict, now: int) -> tuple:
 #   - miner mà kết cục gần nhất của ví là PAID -> thử trước (tỉ lệ PAID của ví cao trước, PAID gần hơn trước);
 #   - miner chưa có kết cục với ví -> sau đó, giữ thứ tự cấu hình (nhóm ưu tiên, vòng xoay);
 #   - miner đã chiếm >= OWN_SHARE_MAX số kênh của ví trong 24 giờ (khi đã có >= OWN_SHARE_MIN_N kênh) -> xếp cuối;
-#   - tối đa FLOP_DIRECT_MAX_CHANNELS_PER_DAY kênh trong 24 giờ (mặc định 35, 0 = không giới hạn).
+#   - FLOP_DIRECT_MAX_CHANNELS_PER_DAY: trần số kênh trong 24 giờ (mặc định 0 = không giới hạn).
 # Cổng chất lượng toàn mạng và luật "đang quá tải" (toàn mạng) mặc định TẮT ở chế độ này; đặt biến của chúng = on để bật.
 OWN_COOLDOWN_SEC = 3 * 3600
 OWN_SHARE_MAX = 0.20
 OWN_SHARE_MIN_N = 5
 OWN_OPENS_KEEP = 40
-OWN_DAY_CHANNELS_DEFAULT = 35
+OWN_DAY_CHANNELS_DEFAULT = 0          # 0 = không giới hạn số kênh mỗi 24 giờ
 
 
 def own_select_on() -> bool:
