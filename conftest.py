@@ -68,3 +68,9 @@ def _quality_gate_off(monkeypatch):
 def _short_prompts_by_default(monkeypatch):
     """Đề dài ~3 000 từ (long_prompts) đổi số token/miner được chọn trong các test cũ: tắt mặc định; test riêng bật lại."""
     monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPTS", "off")
+
+
+@pytest.fixture(autouse=True)
+def _single_turn_by_default(monkeypatch):
+    """Kênh nhiều lượt (flop launch) đổi lệnh CLI mà các test cũ kiểm: tắt mặc định; test riêng bật lại."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "off")

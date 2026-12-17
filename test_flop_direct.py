@@ -44,7 +44,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
                  "FLOP_DIRECT_FEE_PER_SESSION": "0", "FLOP_DIRECT_QUALITY_GATE": "off",
-                 "FLOP_DIRECT_LONG_PROMPTS": "off",
+                 "FLOP_DIRECT_LONG_PROMPTS": "off", "FLOP_DIRECT_MULTITURN": "off",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -4590,3 +4590,78 @@ def test_agent_reads_fee_multiplier_and_balance_from_chain():
     assert ac.direct_rpc_fee_multiplier(call) == 87.5
     assert seen == [("state_getStorage", [ac._NEXT_FEE_MULT_KEY])]
     assert ac.direct_rpc_fee_multiplier(lambda m, p: None) is None
+
+
+class LaunchCLI(CLI):
+    """CLI giả cho kênh nhiều lượt: `launch` ghi journal (như SDK) vào HOME của thư mục tạm và in dòng của mt_agent."""
+
+    def __init__(self, channels=(CH,), turns=3, state="closed", fail_first=None, rc=0):
+        super().__init__()
+        self.channels, self.turns, self.state, self.fail_first, self.rc = list(channels), turns, state, fail_first, rc
+
+    def __call__(self, cmd, env, timeout):
+        if "launch" not in cmd:
+            return super().__call__(cmd, env, timeout)
+        self.calls.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+        if self.fail_first:
+            msg, self.fail_first = self.fail_first, None
+            return 1, "", f"Error: {msg}"
+        work = cmd[cmd.index("-v") + 1].split(":")[0]
+        name = cmd[cmd.index("--agent-name") + 1]
+        jd = os.path.join(work, "home", ".flop", "agents", "wallet", name)
+        os.makedirs(jd, exist_ok=True)
+        with open(os.path.join(jd, "spend-x.json"), "w") as f:
+            json.dump({"version": 1, "channels": [{"channel": c, "state": self.state, "escrow": "500000000000000000",
+                                                   "turns": self.turns, "miner": MINER, "sessionSeed": "ab" * 32}
+                                                  for c in self.channels]}, f)
+        lines = [json.dumps({"mt": 1, "ev": "turn", "i": i + 1, "completion_tokens": 2048}) for i in range(self.turns)]
+        lines.append(json.dumps({"mt": 1, "ev": "done", "turns": self.turns, "error": None}))
+        return self.rc, "\n".join(lines) + "\nFLOP session closed: lifetime debit 1 atoms", ""
+
+    def sessions(self):
+        return [c for c in self.calls if "launch" in c["cmd"]]
+
+
+def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_TOKENS", "2048")
+    ch2 = "0x" + "c" * 64
+    logs, st, cli = [], {}, LaunchCLI(channels=(CH, ch2), turns=9)
+    r = step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], log=logs.append, prompts=["Q one?", "Q two?"])
+    run = cli.sessions()[0]
+    cmd, env = run["cmd"], run["env"]
+    assert r["outcome"] == "opened" and r["channel"] == CH
+    assert cmd[cmd.index("launch") + 1] == "claude" and "--pay" in cmd and "session" not in cmd
+    for opt in ("--budget-flop", "--max-channel-flop", "--top-up-flop"):
+        assert cmd[cmd.index(opt) + 1] == "1"
+    assert cmd[cmd.index("--max-tokens") + 1] == "2048" and cmd[cmd.index("--indexer") + 1].startswith("http://127.0.0.1:")
+    assert "--network" in cmd and cmd[cmd.index("--network", cmd.index("--network") + 1) + 1] == "testnet"
+    assert env["FLOP_MT_TURNS"] == "15" and env["PATH"].startswith("/work/bin:") and env["HOME"] == "/work/home"
+    assert "host" == cmd[cmd.index("--network") + 1]                       # docker mạng host (relay loopback)
+    pend = [p["channel"] for p in st[fd.KEY]["pending"]]
+    assert pend == [CH, ch2]
+    assert any("9 lượt" in x and "18432 token" in x for x in logs), logs
+    assert not any("ab" * 32 in x for x in logs)                           # không in sessionSeed
+
+
+def test_multiturn_no_channel_is_a_clean_refusal_and_catalog_flake_retries(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    cli = LaunchCLI(fail_first="model qwen/qwen3-14b is not in https://gateway.testnet.flop.network/v1/models right now")
+    r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)])
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 2
+    cli = LaunchCLI(channels=())
+    st = {}
+    r = step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)])
+    assert r["outcome"] != "opened" and not st[fd.KEY].get("pending")
+
+
+def test_mt_result_maps_states():
+    rc, so, se = fd.mt_result(1, '{"mt":1,"ev":"done","turns":2,"error":"turn 3: fetch failed"}', "",
+                              [{"channel": CH, "state": "open"}])
+    d = json.loads(so)
+    assert rc == 0 and d["channel"] == CH and d["cooperative"] is False and d["turns"] == 2 and "fetch" in d["turn_error"]
+    rc, so, se = fd.mt_result(1, "", "boom\nError: miner endpoint must be HTTPS", [])
+    assert rc == 1 and json.loads(se) == {"ok": False, "message": "miner endpoint must be HTTPS"}

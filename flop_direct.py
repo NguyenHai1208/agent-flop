@@ -836,6 +836,8 @@ def docker_network() -> str:
     """Mạng của container CLI: `bridge` (mặc định — tách khỏi mạng và dịch vụ localhost của máy chạy) hoặc `host`
     (FLOP_DIRECT_DOCKER_NETWORK=host, như trước — chỉ khi CLI cần dịch vụ chạy trên chính máy đó). Giá trị lạ -> bridge."""
     v = _env("FLOP_DIRECT_DOCKER_NETWORK").lower()
+    if not v and multiturn_on():
+        return "host"             # `flop launch` chỉ nhận indexer HTTPS hoặc HTTP loopback (OfferRelay chạy trên máy)
     return v if v in DOCKER_NETWORKS else "bridge"
 
 
@@ -2167,6 +2169,173 @@ def _fee_refused(rc, so, se) -> bool:
     return rc not in (0, None) and "fee multiplier" in txt and "exceeds ceiling" in txt
 
 
+# ---- Kênh nhiều lượt (17/12): voucher tính theo tính toán thật, nên MỘT kênh cọc nhỏ chạy nhiều lượt nối tiếp ngữ
+# cảnh. `session run` chỉ chạy 1 lượt rồi đóng; `flop launch claude --pay wallet` mở kênh bằng LongSession của SDK
+# (offer miner ký, không force), dựng proxy cục bộ rồi chạy lệnh `claude` — ở đây là tools/mt_agent.mjs (gửi N lượt
+# /v1/chat/completions), xong thì CLI đóng kênh hợp tác. Id kênh đọc từ journal của SDK trong thư mục tạm.
+MT_AGENT_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "mt_agent.mjs")
+MT_CLOSE_MARGIN_SEC = 600            # đóng kênh + settle sau lượt cuối
+_MT_CATALOG_FLAKY = ("no unique price for miner", "/v1/models right now", "could not read the live model catalog")
+
+
+def multiturn_on() -> bool:
+    """FLOP_DIRECT_MULTITURN: on (mặc định) = một kênh nhiều lượt; off = `session run` một lượt như cũ."""
+    return _env("FLOP_DIRECT_MULTITURN").lower() not in ("off", "0", "false", "no")
+
+
+def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(_env(name) or default)))
+    except ValueError:
+        return default
+
+
+def mt_turns() -> int:
+    """FLOP_DIRECT_MT_TURNS: số lượt tối đa trong một kênh (mặc định 15)."""
+    return _int_env("FLOP_DIRECT_MT_TURNS", 15, 1, 100)
+
+
+def mt_max_sec() -> int:
+    """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 1500 = 25 phút; offer 1200 block
+    ~40 phút — quá hạn kênh thì SDK tự mở kênh MỚI để chạy tiếp)."""
+    return _int_env("FLOP_DIRECT_MT_MAX_SEC", 1500, 120, 3000)
+
+
+def mt_session_timeout(rpc_s: int) -> int:
+    return mt_max_sec() + 600 + MT_CLOSE_MARGIN_SEC + rpc_s   # lượt cuối (<= 600 s) + đóng kênh
+
+
+def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int, indexer: str, name: str) -> list:
+    return base + ["--network", network, *cli_rpc_args(), "--keystore", ks, "--password-env", PASSWORD_ENV,
+                   "launch", "claude", "--pay", "wallet", "--agent-name", name, "--miner", m["miner"],
+                   "--endpoint", m["endpoint"], "--model", m["model"], "--budget-flop", max_flop,
+                   "--max-channel-flop", max_flop, "--top-up-flop", max_flop, "--max-tokens", str(tokens),
+                   "--indexer", indexer]
+
+
+def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -> dict:
+    """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
+    os.makedirs(os.path.join(work, "bin"), exist_ok=True)
+    os.makedirs(os.path.join(work, "home"), exist_ok=True)
+    dst = os.path.join(work, "bin", "claude")
+    if not os.path.exists(dst):
+        shutil.copy(MT_AGENT_JS, dst)
+    os.chmod(dst, 0o755)
+    pf = f"prompts-{name}.json"
+    with open(os.path.join(work, pf), "w") as f:
+        json.dump([str(x) for x in prompts], f)
+    for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
+        for d in dirs:
+            try:
+                os.chmod(os.path.join(root, d), 0o777)
+            except OSError:
+                pass
+        for fn in files:
+            if fn == "keystore.json":
+                continue
+            try:
+                os.chmod(os.path.join(root, fn), 0o755 if fn == "claude" else 0o644)
+            except OSError:
+                pass
+    try:
+        os.chmod(work, 0o777)
+    except OSError:
+        pass
+    return {"HOME": f"{cli_dir}/home",
+            "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
+            "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
+            "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "40000"}
+
+
+def mt_journal_channels(work: str, name: str) -> list:
+    """Kênh trong journal SDK của lượt `name`: [{channel, state, escrow, turns, miner}] (KHÔNG lấy sessionSeed/claim)."""
+    import glob
+    out = []
+    for path in glob.glob(os.path.join(work, "home", ".flop", "agents", "wallet", name, "spend-*.json")):
+        try:
+            with open(path) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            continue
+        for c in st.get("channels") or []:
+            if isinstance(c, dict) and _CHANNEL_RE.match(str(c.get("channel") or "")):
+                out.append({k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")})
+    return out
+
+
+def _mt_lines(text: str) -> list:
+    """Các dòng JSON mà tools/mt_agent.mjs in ra ({"mt": 1, "ev": ...})."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{") or '"mt"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("mt") == 1:
+            out.append(d)
+    return out
+
+
+def mt_result(rc, so: str, se: str, chans: list) -> tuple:
+    """Quy kết quả `launch` + journal về dạng `session run` mà step() đã biết xử lý:
+    - có kênh -> rc 0, JSON {channel (kênh đầu), extra_channels, completion_tokens, turns, cooperative};
+    - không kênh -> rc 1, JSON ok:false (từ chối rõ ràng: journal ghi kênh TRƯỚC khi gửi giao dịch mở)."""
+    turns, tok, err = 0, 0, None
+    for d in _mt_lines(f"{so or ''}\n{se or ''}"):
+        if d.get("ev") == "turn":
+            tok += int(d.get("completion_tokens") or 0)
+        elif d.get("ev") == "done":
+            turns, err = int(d.get("turns") or 0), d.get("error")
+    if chans:
+        closed = all(str(c.get("state")) == "closed" for c in chans)
+        res = {"ok": True, "channel": chans[0]["channel"], "extra_channels": [c["channel"] for c in chans[1:]],
+               "completion_tokens": tok, "turns": turns, "cooperative": closed, "multiturn": True,
+               "states": [str(c.get("state")) for c in chans]}
+        if turns:
+            res["reply"] = f"{turns} turns"
+        if err:
+            res["turn_error"] = str(err)[:300]
+        return 0, json.dumps(res), se
+    tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
+            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x)]
+    msg = str(err or "") or (tail[-1] if tail else f"launch exit {rc}")
+    cli_err = next((x for x in reversed(tail) if x.startswith("Error:")), "")
+    if cli_err:
+        msg = cli_err[6:].strip()
+    return (rc if rc not in (0, None) else 1), so, json.dumps({"ok": False, "message": msg[:400]})
+
+
+def _multiturn_runner(runner, work: str, name: str, log):
+    """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần."""
+    def run(cmd, env, timeout):
+        t0 = time.monotonic()
+        for i in range(4):
+            left = int(timeout - (time.monotonic() - t0))
+            rc, so, se = runner(cmd, env, max(60, left))
+            chans = mt_journal_channels(work, name)
+            txt = f"{so}\n{se}"
+            if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i == 3 or left < 600:
+                break
+            log("[direct] catalog gateway chập chờn (thiếu model/giá miner) — thử lại sau 10 s")
+            _sleep(10)
+        for line in f"{so or ''}\n{se or ''}".splitlines():
+            x = line.strip()
+            if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
+                log(f"[direct] kênh nhiều lượt: {x[:300]}")
+        if rc is None:
+            if chans:
+                log(f"[direct] kênh nhiều lượt bị ngắt khi quá giờ; journal: "
+                    + ", ".join(f"{c['channel'][:12]}… {c.get('state')} {c.get('turns')} lượt" for c in chans))
+                return mt_result(0, so, se, chans)
+            return rc, so, se
+        return mt_result(rc, so, se, chans)
+    return run
+
+
 def _turn_check_runner(runner, turn_env: dict, log):
     """Ghi vào log bản vá chờ lượt có thật sự khớp mã SDK trong image CLI không (hook in '[turn-timeout]' ra stderr)."""
     if not turn_env:
@@ -3216,6 +3385,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             else:
                 st.pop("empty_streak", None)
             g["pending"] = g["pending"] + [rec]
+            for xc in res.get("extra_channels") or []:   # kênh nhiều lượt: SDK mở thêm kênh khi kênh đầu hết hạn
+                if _CHANNEL_RE.match(str(xc)):
+                    g["pending"] = g["pending"] + [{"channel": str(xc), "ts": now, "network": network, "miner": m["miner"],
+                                                    "model": m["model"], "max_flop": max_flop}]
+            if res.get("multiturn"):
+                log(f"[direct] kênh nhiều lượt với miner {m['miner'][:8]}…: {res.get('turns')} lượt, "
+                    f"{res.get('completion_tokens')} token, trạng thái {','.join(res.get('states') or [])}"
+                    + (f" — lượt hỏng: {res['turn_error'][:160]}" if res.get("turn_error") else ""))
             out["opened"] += 1
             out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
             st["sessions"] = int(st.get("sessions") or 0) + 1
@@ -3736,6 +3913,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         f"{_flop_str(av)} FLOP; thử miner kế tiếp, kiểm lại miner này sau 5 phút")
                     continue
                 break
+            if multiturn_on():
+                sess_timeout = mt_session_timeout(rpc_s)  # N lượt (tới FLOP_DIRECT_MT_MAX_SEC) + lượt cuối + đóng kênh
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.
             if deadline is not None and clock() + sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30 > deadline:
@@ -3805,14 +3984,30 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             hook_env = fee_ceiling_env(work, cli_dir)    # trần phí: chỉ khi CLI từ chối vì phí > 50x
             env_run.update(turn_env)
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
+            mt_name = None
+            if multiturn_on():
+                # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, rỗng thì SDK tự xin.
+                if relay is None:
+                    relay = OfferRelay()
+                relay.put(m["miner"], asked.get(_mkey(m["miner"])) or [])
+                env_run.pop("FLOP_INDEXER_URL", None)
+                dargs = ()
+                mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
+                pi0 = int(g.get("prompt_idx") or 0)
+                env_run.update(mt_prepare(work, cli_dir, mt_name,
+                                          [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))],
+                                          tokens))
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
-            cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
-                          "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
-                          "--endpoint", m["endpoint"], "--prompt", prompt_i[:prompt_max_chars()], "--max-flop", max_flop,
-                          "--max-tokens", str(tokens)]
-            if cfg.get("max_duration"):
-                cmd += ["--max-duration", str(int(cfg["max_duration"]))]
-            cmd += ["--via", cfg["via"]]
+            if mt_name:
+                cmd = mt_command(base, ks, network, m, max_flop, tokens, relay.url(), mt_name)
+            else:
+                cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
+                              "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
+                              "--endpoint", m["endpoint"], "--prompt", prompt_i[:prompt_max_chars()], "--max-flop", max_flop,
+                              "--max-tokens", str(tokens)]
+                if cfg.get("max_duration"):
+                    cmd += ["--max-duration", str(int(cfg["max_duration"]))]
+                cmd += ["--via", cfg["via"]]
             hp = health(m)
             if hp[0] == "stale":
                 # Chỉ tính là đã thăm dò khi THẬT SỰ gọi CLI mở phiên: dừng ở chốt trước (RPC chưa sẵn sàng, trần ngày,
@@ -3846,10 +4041,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
+            base_runner = _multiturn_runner(runner, work, mt_name, log) if mt_name else runner
             if fee_patch_always():   # mọi phiên chạy SDK đã vá (trần phí + chờ lượt) ngay từ lần đầu
-                sess_runner = _turn_check_runner(runner, turn_env, log)
+                sess_runner = _turn_check_runner(base_runner, turn_env, log)
             else:                    # CLI trần 50x trước, chỉ chạy lại với SDK vá trần khi bị từ chối vì phí
-                sess_runner = _fee_fallback_runner(_turn_check_runner(runner, turn_env, log), hook_env, log,
+                sess_runner = _fee_fallback_runner(_turn_check_runner(base_runner, turn_env, log), hook_env, log,
                                                    keep=turn_env)
             n_par = cfg.get("parallel") or 1
             if n_par > 1:

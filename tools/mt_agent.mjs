@@ -13,6 +13,9 @@ const maxTokens = Math.max(16, Math.min(8192, parseInt(process.env.FLOP_MT_MAX_T
 const ctxChars = Math.max(4000, Math.min(200000, parseInt(process.env.FLOP_MT_CTX_CHARS || "40000", 10) || 40000));
 const turnMs = Math.max(30000, Math.min(900000, parseInt(process.env.FLOP_MT_TURN_MS || "600000", 10) || 600000));
 const promptsFile = process.env.FLOP_MT_PROMPTS || "";
+// Không bắt đầu lượt mới sau chừng này giây: quá hạn kênh (offer ~1200 block) thì SDK mở kênh MỚI để chạy tiếp.
+const maxSec = Math.max(60, Math.min(7200, parseInt(process.env.FLOP_MT_MAX_SEC || "1500", 10) || 1500));
+const started = Date.now();
 
 function out(obj) {
   process.stdout.write(JSON.stringify({ mt: 1, ...obj }) + "\n");
@@ -63,6 +66,10 @@ async function main() {
   let ok = 0;
   let error = null;
   for (let i = 0; i < turns; i++) {
+    if (i > 0 && (Date.now() - started) / 1000 > maxSec) {
+      out({ ev: "stop", reason: `time ${maxSec}s` });
+      break;
+    }
     if (i > 0) {
       const extra = prompts.length > i ? `\n\nAlso address: ${prompts[i].slice(0, 600)}` : "";
       history.push({ role: "user", content: FOLLOW[(i - 1) % FOLLOW.length] + extra });
