@@ -29,6 +29,9 @@ on:
       exclude:
         description: 'Bỏ qua miner (tiền tố SS58, cách nhau dấu phẩy)'
         default: ''
+      only:
+        description: 'Chỉ miner có endpoint chứa chuỗi này (vd quantnode)'
+        default: ''
 
 permissions:
   contents: read
@@ -65,5 +68,6 @@ jobs:
           MT_ESCROW: ${{ inputs.escrow }}
           MT_WORDS: ${{ inputs.words }}
           MT_EXCLUDE: ${{ inputs.exclude }}
+          MT_ONLY: ${{ inputs.only }}
           MT_TIMEOUT_SEC: '3000'
         run: python tools/multiturn_try.py

@@ -92,7 +92,9 @@ def main() -> int:
             if len(f) >= 3 and f[2].lower() == model.lower():
                 known[f[0]] = f[1]
         excl = [x.strip() for x in _e("MT_EXCLUDE").split(",") if x.strip()]
-        pick = [a for a in admitted if a in known and not any(a.startswith(x) for x in excl)]
+        only = _e("MT_ONLY").lower()          # chỉ miner có endpoint chứa chuỗi này (vd quantnode)
+        pick = [a for a in admitted if a in known and not any(a.startswith(x) for x in excl)
+                and (not only or only in known[a].lower())]
         print(f"[mt] miner vừa có giá trong catalog vừa có trong danh sách: {len(pick)}")
         if not pick:
             return 1
