@@ -99,20 +99,31 @@ def main() -> int:
         if not pick:
             return 1
         miner, endpoint = pick[0], known[pick[0]]
-        for cand in pick:                   # miner đầu tiên chịu ký offer (POST /session/offer)
-            try:
-                rows = fd.request_offer(known[cand])
-            except Exception:  # noqa: BLE001
-                rows = []
-            if rows:
-                me = int(str((rows[0].get("offer") or {}).get("minEscrow") or 0))
-                if me <= int(float(escrow) * 10**18):
-                    miner, endpoint = cand, known[cand]
-                    break
-                print(f"[mt] {cand[:8]}… cọc tối thiểu {me / 1e18:g} FLOP > {escrow}")
-                continue
-            print(f"[mt] {cand[:8]}… không cấp offer: {fd.OFFER_STATUS.get(known[cand].rstrip('/'), '?')}")
-        else:
+        found = False
+        t_off = time.time() + int(_e("MT_OFFER_WAIT_SEC", "1200"))
+        rnd = 0
+        while not found:
+            rnd += 1
+            for cand in pick:               # miner đầu tiên chịu ký offer (POST /session/offer) với cọc <= escrow
+                try:
+                    rows = fd.request_offer(known[cand])
+                except Exception:  # noqa: BLE001
+                    rows = []
+                if rows:
+                    me = int(str((rows[0].get("offer") or {}).get("minEscrow") or 0))
+                    if me <= int(float(escrow) * 10**18):
+                        miner, endpoint, found = cand, known[cand], True
+                        break
+                    if rnd == 1:
+                        print(f"[mt] {cand[:8]}… cọc tối thiểu {me / 1e18:g} FLOP > {escrow}")
+                    continue
+                if rnd == 1:
+                    print(f"[mt] {cand[:8]}… không cấp offer: {fd.OFFER_STATUS.get(known[cand].rstrip('/'), '?')}")
+            if found or time.time() > t_off:
+                break
+            time.sleep(30)
+        print(f"[mt] xin offer {rnd} vòng")
+        if not found:
             print("[mt] không miner nào nhận được mức cọc này")
             return 1
     elif admitted and miner not in admitted:
