@@ -2257,7 +2257,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
             "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
-            "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "40000"}
+            "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "16000"}  # ~3 500 token vào: miner hết hạn ở ~8 000
 
 
 def mt_journal_channels(work: str, name: str) -> list:
