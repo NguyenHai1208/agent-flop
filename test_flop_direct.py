@@ -44,7 +44,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
                  "FLOP_DIRECT_FEE_PER_SESSION": "0", "FLOP_DIRECT_QUALITY_GATE": "off",
-                 "FLOP_DIRECT_LONG_PROMPTS": "off", "FLOP_DIRECT_MULTITURN": "off",
+                 "FLOP_DIRECT_LONG_PROMPTS": "off", "FLOP_DIRECT_MULTITURN": "off", "FLOP_DIRECT_SELECT": "network",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -4675,3 +4675,60 @@ def test_journal_channels_from_cat_output_skips_secrets():
                                                   "claim": {"x": 1}}]})
     chans = fd._journal_channels_from_text("noise\n" + txt + "\n" + txt.replace(CH, CH2))
     assert [c["channel"] for c in chans] == [CH, CH2] and all("sessionSeed" not in c and "claim" not in c for c in chans)
+
+
+# ---- chọn miner theo kết quả của chính ví (FLOP_DIRECT_SELECT=own) ----
+
+def test_own_select_helpers(monkeypatch):
+    now = 1_000_000
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    monkeypatch.delenv("FLOP_DIRECT_QUALITY_GATE", raising=False)
+    monkeypatch.delenv("FLOP_DIRECT_RECENT_FAIL_CHECK", raising=False)
+    assert fd.own_select_on() and not fd.quality_gate_on() and not fd.recent_fail_check()
+    monkeypatch.setenv("FLOP_DIRECT_QUALITY_GATE", "on")
+    assert fd.quality_gate_on()
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "network")
+    monkeypatch.delenv("FLOP_DIRECT_QUALITY_GATE")
+    assert fd.quality_gate_on() and fd.recent_fail_check()
+    # tạm bỏ sau khi hỏng, hết hạn sau OWN_COOLDOWN_SEC
+    st = {"own_fail": now - 600}
+    assert fd.own_cooldown(st, now) and not fd.own_cooldown(st, now + fd.OWN_COOLDOWN_SEC)
+    assert fd.own_cooldown({"own_hist": [[now - 100, 1], [now - 50, 0]]}, now)
+    assert not fd.own_cooldown({"own_hist": [[now - 50, 1]]}, now)
+    # thứ tự: vừa trả < chưa thử < từng hỏng < đủ phần
+    paid = {"own_hist": [[now - 4 * 3600, 0], [now - 300, 1]]}
+    fresh = {}
+    old_bad = {"own_hist": [[now - 5 * 3600, 0]]}
+    hog = {"own_hist": [[now - 300, 1]], "own_opens": [now - 900, now - 600, now - 300]}
+    keys = [fd.own_select_key(x, now, 10) for x in (paid, fresh, old_bad, hog)]
+    assert [k[0] for k in keys] == [0, 1, 2, 3]
+    # ít kênh thì chưa xét phần
+    assert fd.own_select_key(hog, now, 3)[0] == 0
+    # ghi giờ mở, bỏ mốc ngoài 24 giờ
+    st = {"own_opens": [now - 25 * 3600, now - 60]}
+    fd.own_note_open(st, now)
+    assert st["own_opens"] == [now - 60, now]
+    monkeypatch.setenv("FLOP_DIRECT_MAX_CHANNELS_PER_DAY", "0")
+    assert fd.own_day_channels() == 0
+    monkeypatch.delenv("FLOP_DIRECT_MAX_CHANNELS_PER_DAY")
+    assert fd.own_day_channels() == 35
+
+
+def test_own_select_reuses_paid_miner_skips_failed_and_caps_channels(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    # MINER vừa hỏng với ví (tạm bỏ), M2 chưa thử, M3 vừa được trả -> M3 trước dù vòng xoay bắt đầu ở MINER.
+    st = {fd.KEY: {"miner_idx": 0, "miners": {fd._mkey(MINER): {"own_fail": NOW - 1800},
+                                              fd._mkey(M3): {"own_hist": [[NOW - 600, 1]]}}}}
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_down)
+    assert cli.miners() == [M3]
+    assert mst(st, M3)["own_opens"] == [NOW]
+    # M3 vừa có kênh đang chờ, MINER vẫn tạm bỏ -> chỉ còn M2 (hoặc M3) — không bao giờ MINER.
+    cli2 = MultiCLI()
+    step(st, cli2, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_down, now=NOW + 600)
+    assert MINER not in cli2.miners()
+    # Đủ trần kênh/24 giờ -> không mở.
+    monkeypatch.setenv("FLOP_DIRECT_MAX_CHANNELS_PER_DAY", "1")
+    cli3 = MultiCLI()
+    r = step(st, cli3, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_down, now=NOW + 1200)
+    assert r["outcome"] == "daily_cap" and not cli3.miners()

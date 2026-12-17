@@ -1165,7 +1165,7 @@ _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", 
                 "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
-                  "own_fail", "rate", "own_hist", "gate")
+                  "own_fail", "rate", "own_hist", "gate", "own_opens")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
@@ -1174,7 +1174,7 @@ _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 # Trường của miner gắn với VÍ (kênh/nonce/lỗi của chính ví) — đổi ví thì bỏ; còn lại (cap, health, rate, probe_at...) là
 # hiểu biết về miner, giữ.
 _WALLET_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
-                 "unknown_day", "fail_streak", "own_ok", "own_fail", "own_hist", "sessions", "last_used")
+                 "unknown_day", "fail_streak", "own_ok", "own_fail", "own_hist", "sessions", "last_used", "own_opens")
 # Trường cấp trên KHÔNG gắn với ví — giữ khi đổi ví.
 _WALLET_KEEP = ("rev", "image", "breaker_reset_seen", "gnpt", "prompt_idx", "miner_idx")
 
@@ -1700,12 +1700,22 @@ def miner_gate(rows, now: int) -> tuple:
     return "", p, n
 
 
+def _on_default(name: str, default: bool) -> bool:
+    v = _env(name).lower()
+    if v in ("off", "0", "false", "no"):
+        return False
+    if v in ("on", "1", "true", "yes"):
+        return True
+    return default
+
+
 def quality_gate_on() -> bool:
-    return _env("FLOP_DIRECT_QUALITY_GATE").lower() not in ("off", "0", "false", "no")
+    # Chọn theo kết quả của chính ví (mặc định) -> cổng toàn mạng tắt trừ khi đặt FLOP_DIRECT_QUALITY_GATE=on.
+    return _on_default("FLOP_DIRECT_QUALITY_GATE", not own_select_on())
 
 
 def recent_fail_check() -> bool:
-    return _env("FLOP_DIRECT_RECENT_FAIL_CHECK").lower() not in ("off", "0", "false", "no")
+    return _on_default("FLOP_DIRECT_RECENT_FAIL_CHECK", not own_select_on())
 
 
 def cached_health(saved, now: int) -> tuple:
@@ -1801,6 +1811,86 @@ def own_rate(st: dict, now: int) -> tuple:
     hist = [h for h in ((st or {}).get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
     recent = [h for h in hist if 0 <= now - int(h[0] or 0) <= OWN_HISTORY_SEC]
     return sum(1 for h in recent if h[1]), len(recent)
+
+
+# CHỌN MINER THEO KẾT QUẢ CỦA CHÍNH VÍ (FLOP_DIRECT_SELECT, mặc định "own"; "network" = cách cũ theo số liệu toàn
+# mạng). Mẫu của các agent được trả 70-93% (17/12, trung bình mạng ~50%): 20-35 kênh/ngày, 13-25 miner, không miner nào
+# quá ~15-20% số kênh; kênh hỏng -> kênh sau gần như không dùng lại miner đó; kênh được trả -> 20-43% kênh sau quay
+# lại đúng miner đó; cọc theo offer. Cụ thể:
+#   - miner có lần HỎNG của ví (mở/lượt lỗi, kênh bị hoàn) trong OWN_COOLDOWN_SEC -> tạm bỏ;
+#   - miner mà kết cục gần nhất của ví là PAID -> thử trước (tỉ lệ PAID của ví cao trước, PAID gần hơn trước);
+#   - miner chưa có kết cục với ví -> sau đó, giữ thứ tự cấu hình (nhóm ưu tiên, vòng xoay);
+#   - miner đã chiếm >= OWN_SHARE_MAX số kênh của ví trong 24 giờ (khi đã có >= OWN_SHARE_MIN_N kênh) -> xếp cuối;
+#   - tối đa FLOP_DIRECT_MAX_CHANNELS_PER_DAY kênh trong 24 giờ (mặc định 35, 0 = không giới hạn).
+# Cổng chất lượng toàn mạng và luật "đang quá tải" (toàn mạng) mặc định TẮT ở chế độ này; đặt biến của chúng = on để bật.
+OWN_COOLDOWN_SEC = 3 * 3600
+OWN_SHARE_MAX = 0.20
+OWN_SHARE_MIN_N = 5
+OWN_OPENS_KEEP = 40
+OWN_DAY_CHANNELS_DEFAULT = 35
+
+
+def own_select_on() -> bool:
+    return _env("FLOP_DIRECT_SELECT").lower() not in ("network", "off", "0", "false", "no")
+
+
+def own_day_channels() -> int:
+    v = _env("FLOP_DIRECT_MAX_CHANNELS_PER_DAY")
+    try:
+        return max(0, int(v)) if v else OWN_DAY_CHANNELS_DEFAULT
+    except ValueError:
+        return OWN_DAY_CHANNELS_DEFAULT
+
+
+def own_last_fail(st: dict, now: int):
+    """Giờ lần HỎNG gần nhất của ví với miner (lỗi mở/lượt, hoặc kênh bị hoàn), hoặc None."""
+    st = st if isinstance(st, dict) else {}
+    ts = [int(h[0] or 0) for h in (st.get("own_hist") or []) if isinstance(h, list) and len(h) == 2 and not h[1]]
+    try:
+        ts.append(int(st.get("own_fail") or 0))
+    except (TypeError, ValueError):
+        pass
+    ts = [t for t in ts if t and t <= now]
+    return max(ts) if ts else None
+
+
+def own_cooldown(st: dict, now: int) -> bool:
+    t = own_last_fail(st, now)
+    return t is not None and now - t < OWN_COOLDOWN_SEC
+
+
+def own_opens(st: dict, now: int) -> list:
+    """Giờ mở các kênh của ví với miner trong 24 giờ qua."""
+    out = []
+    for t in ((st or {}).get("own_opens") or []):
+        try:
+            t = int(t)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= now - t <= 24 * 3600:
+            out.append(t)
+    return out
+
+
+def own_note_open(st: dict, now: int) -> None:
+    if isinstance(st, dict):
+        st["own_opens"] = (own_opens(st, now) + [int(now)])[-OWN_OPENS_KEEP:]
+
+
+def own_select_key(st: dict, now: int, total_opens: int) -> tuple:
+    """Khoá xếp (nhỏ = thử trước) theo kết quả của chính ví. Sort ổn định: cùng khoá thì giữ thứ tự cũ."""
+    st = st if isinstance(st, dict) else {}
+    n = len(own_opens(st, now))
+    if total_opens >= OWN_SHARE_MIN_N and n >= max(2, OWN_SHARE_MAX * total_opens):
+        return (3, n, 0)                                    # đã chiếm quá phần: để miner khác trước
+    hist = sorted(([int(h[0] or 0), h[1]] for h in (st.get("own_hist") or []) if isinstance(h, list) and len(h) == 2
+                   and 0 <= now - int(h[0] or 0) <= OWN_HISTORY_SEC), key=lambda h: h[0])
+    p, d = own_rate(st, now)
+    if hist and hist[-1][1]:
+        return (0, -rate_tier((p, d)), -hist[-1][0])        # vừa được trả với ví: dùng lại
+    if not d:
+        return (1, 0, 0)                                    # chưa có kết cục với ví
+    return (2, -rate_tier((p, d)), 0)                       # có kết cục, gần nhất hỏng (đã qua thời gian tạm bỏ)
 
 
 def miner_status_bad(info) -> str:
@@ -3160,6 +3250,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "pending"
         if int(st.get("wait_until") or 0) > now:
             return "backoff"
+        if own_select_on() and own_cooldown(st, now):
+            return "own_cooldown"
         if quality_gate_on() and miner_channels_fn is not None:
             gw = gate(m)[0]
             if gw:
@@ -3257,6 +3349,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         room = float(limit) - float(ds["escrow"])
         if room <= 0 or room + 1e-9 < need:
             return done(cap_kind, reason=cap_reason())
+    own_on = own_select_on()
+    own_total = sum(len(own_opens(v, now)) for v in ms.values()) if own_on else 0
+    if own_on and own_day_channels() and own_total >= own_day_channels():
+        return done("daily_cap", reason=(f"đã mở {own_total} kênh trong 24 giờ qua, tối đa {own_day_channels()} "
+                                         "(FLOP_DIRECT_MAX_CHANNELS_PER_DAY) — mở ít mà chắc"))
 
     # Thứ tự thử: xoay vòng như cũ, rồi xếp ỔN ĐỊNH theo sức khoẻ — đang trả > chưa rõ/mới > ngừng trả; trong nhóm "đang
     # trả", miner có kênh PAID GẦN NHẤT đứng trước. Xếp theo SỐ kênh PAID trong 3 giờ (trước đây) để miner chạy nhiều mà
@@ -3354,6 +3451,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         ok_g = [m for m in rr if not gate(m)[0]]
         log(f"[direct] cổng chất lượng: {len(ok_g)}/{len(rr)} miner đạt"
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
+    if own_on and len(rr) > 1:
+        # Xếp CUỐI theo kết quả của chính ví (sort ổn định: cùng khoá giữ thứ tự nhóm ưu tiên / vòng xoay ở trên).
+        rr.sort(key=lambda m: own_select_key(mstate(m), now, own_total))
+        tags = {0: "vừa trả", 1: "chưa thử", 2: "từng hỏng", 3: "đủ phần"}
+        log(f"[direct] chọn theo kết quả của ví ({own_total} kênh/24h): "
+            + ", ".join(f"{m['miner'][:8]}… "
+                        + ("tạm bỏ" if own_cooldown(mstate(m), now)
+                           else tags[own_select_key(mstate(m), now, own_total)[0]]
+                           + (lambda r: f" {r[0]}/{r[1]}" if r[1] else "")(own_rate(mstate(m), now)))
+                        for m in rr[:10]))
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
     def save():
@@ -3444,6 +3551,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             st["sessions"] = int(st.get("sessions") or 0) + 1
             st.pop("fail_streak", None)
             st["own_ok"] = now
+            own_note_open(st, now)
             breaker_ok(g)
             log(f"[direct] phiên với miner {m['miner'][:8]}… xong, kênh {ch[:12]}… "
                 f"({res.get('completion_tokens') or '?'} token, escrow {max_flop}) — chờ explorer finalized để ghi sổ")
