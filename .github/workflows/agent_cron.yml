@@ -454,7 +454,7 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
-          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '2048' }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
           # Đề dài ~3 000 từ (long_prompts.py); "off" = đề ngắn như cũ. Độ dài đề tối đa đưa CLI (ký tự).
           FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
           FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS || '1500' }}
