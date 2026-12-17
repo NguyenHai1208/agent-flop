@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       miner:
-        description: 'Miner SS58'
-        required: true
+        description: 'Miner SS58 (auto = miner đầu tiên vừa có giá trong catalog vừa trong danh sách)'
+        default: 'auto'
       endpoint:
-        description: 'Miner session endpoint (https://...)'
-        required: true
+        description: 'Miner session endpoint (https://...; bỏ trống khi auto)'
+        default: ''
       model:
         description: 'Model'
         default: 'qwen/qwen3-14b'
@@ -53,6 +53,7 @@ jobs:
           AGENT_PRIVATE_KEY: ${{ secrets.AGENT_PRIVATE_KEY }}
           FLOP_WALLET_SEED_HEX: ${{ secrets.FLOP_WALLET_SEED_HEX }}
           FLOP_WALLET_USE_DID: ${{ vars.FLOP_WALLET_USE_DID || 'on' }}
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           MT_MINER: ${{ inputs.miner }}
           MT_ENDPOINT: ${{ inputs.endpoint }}
           MT_MODEL: ${{ inputs.model }}

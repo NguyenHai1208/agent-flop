@@ -26,6 +26,27 @@ def _e(name, default=""):
     return (os.environ.get(name) or "").strip() or default
 
 
+def catalog_miners(model: str) -> list:
+    """Miner có giá (price_sources) cho model trong catalog gateway — launch --pay wallet chỉ nhận các miner này."""
+    import urllib.request
+    url = _e("MT_GATEWAY", "https://gateway.testnet.flop.network").rstrip("/") + "/v1/models"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "agent-flop"}), timeout=20) as r:
+            data = json.loads(r.read().decode()).get("data") or []
+    except Exception as e:  # noqa: BLE001
+        print(f"[mt] đọc catalog lỗi: {type(e).__name__}")
+        return []
+    for entry in data:
+        if str(entry.get("id", "")).lower() == model.lower():
+            xf = entry.get("x-flop") or {}
+            tools = "tools" in (entry.get("supported_parameters") or [])
+            print(f"[mt] catalog {entry.get('id')}: tools={tools} max_out={(entry.get('top_provider') or {}).get('max_completion_tokens')}"
+                  f" ctx={(xf.get('serving_profile') or {}).get('max_model_len') or entry.get('context_length')}")
+            return [str(r.get("miner_address")) for r in (xf.get("price_sources") or []) if r.get("miner_address")]
+    print(f"[mt] catalog không có model {model}: " + ", ".join(str(e.get("id")) for e in data[:20]))
+    return []
+
+
 def main() -> int:
     for name in ("AGENT_PRIVATE_KEY", "FLOP_WALLET_SEED_HEX"):
         fd.actions_mask(*fd.seed_variants(os.environ.get(name, "")))
@@ -37,6 +58,28 @@ def main() -> int:
     addr = fg.wallet_address(wkey)
     miner, endpoint = _e("MT_MINER"), _e("MT_ENDPOINT")
     model = _e("MT_MODEL", "qwen/qwen3-14b")
+    admitted = catalog_miners(model)
+    print(f"[mt] catalog {model}: {len(admitted)} miner có giá: " + ", ".join(a[:8] + "…" for a in admitted[:40]))
+    if miner in ("", "auto"):
+        known = {}
+        lst = _e("FLOP_DIRECT_MINERS")
+        if not lst:
+            import re
+            wf = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   ".github", "workflows", "agent_cron.yml")).read()
+            m = re.search(r"FLOP_DIRECT_MINERS: \$\{\{ vars.FLOP_DIRECT_MINERS \|\| '([^']*)'", wf)
+            lst = m.group(1) if m else ""
+        for part in lst.split(";"):
+            f = part.split()
+            if len(f) >= 3 and f[2].lower() == model.lower():
+                known[f[0]] = f[1]
+        pick = [a for a in admitted if a in known]
+        print(f"[mt] miner vừa có giá trong catalog vừa có trong danh sách: {len(pick)}")
+        if not pick:
+            return 1
+        miner, endpoint = pick[0], known[pick[0]]
+    elif admitted and miner not in admitted:
+        print("[mt] miner này KHÔNG có giá trong catalog — CLI sẽ từ chối")
     if not miner or not endpoint:
         print("[mt] cần MT_MINER và MT_ENDPOINT")
         return 1
