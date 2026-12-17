@@ -7,7 +7,7 @@ FLOP_DIRECT_LONG_PROMPTS=off -> dùng đề ngắn như cũ. FLOP_DIRECT_LONG_PR
 import os
 import time
 
-DEFAULT_WORDS = 3000
+DEFAULT_WORDS = 1500
 
 TOPICS = [
     "How should an autonomous agent that pays per inference session decide which compute provider to use, how much "

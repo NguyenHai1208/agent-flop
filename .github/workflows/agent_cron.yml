@@ -421,7 +421,7 @@ jobs:
           # dồn phần lẻ vào phiên cuối). Phiên 2048 token qwen3-8b ~32k GFLOP: hoà vốn ở giá >= ~0.00006 FLOP/GFLOP.
           # Miner minEscrow > 2 (euinfer 4.39, gpupark m2/m1) bị bỏ qua không tốn phí.
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '2' }}
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '1' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
           # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}
@@ -434,7 +434,7 @@ jobs:
           # 16/12: cổng chất lượng — chỉ dùng miner có >= 90% PAID trong 50 kênh hoàn tất gần nhất (toàn mạng), 10 kênh gần
           # nhất không hết giờ, có PAID trong 60 phút, đang sẵn sàng; xếp theo tỉ lệ PAID. "off" = tắt.
           FLOP_DIRECT_QUALITY_GATE: ${{ vars.FLOP_DIRECT_QUALITY_GATE }}
-          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '4' }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '1' }}
           FLOP_DIRECT_ESCROW_SPLIT: ${{ vars.FLOP_DIRECT_ESCROW_SPLIT || '1' }}
           # 14/12: MỘT phiên/lượt, cọc = số dư - chừa 5 - phí dự kiến (mở kênh + lấy lại cọc), tối đa 400, tối thiểu 4.
           FLOP_DIRECT_MIN_SESSION_FLOP: ${{ vars.FLOP_DIRECT_MIN_SESSION_FLOP || '4' }}
@@ -454,10 +454,10 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           # 11/12: 2048 (mặc định code 1024) -> gấp đôi G_n mỗi phiên cho luật voucher mới.
-          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '4096' }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '2048' }}
           # Đề dài ~3 000 từ (long_prompts.py); "off" = đề ngắn như cũ. Độ dài đề tối đa đưa CLI (ký tự).
           FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
-          FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS }}
+          FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS || '1500' }}
           FLOP_DIRECT_PROMPT_MAX_CHARS: ${{ vars.FLOP_DIRECT_PROMPT_MAX_CHARS }}
           FLOP_DIRECT_FIT_LIFETIME: ${{ vars.FLOP_DIRECT_FIT_LIFETIME }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.

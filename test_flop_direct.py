@@ -4517,11 +4517,11 @@ def test_quality_gate_blocks_everyone_without_evidence(monkeypatch, three_miners
 
 # --- đề dài / cọc nhỏ / nhiều token (16/12) -------------------------------------------------------------------------
 
-def test_long_prompts_are_about_3000_words_and_distinct():
+def test_long_prompts_are_about_1500_words_and_distinct():
     import long_prompts as lp
     ps = lp.build_all(NOW, extras=["Q one?", "Q two?"])
     assert len(ps) == len(lp.TOPICS) and len(set(ps)) == len(ps)
-    assert all(2800 <= len(p.split()) <= 3300 for p in ps)
+    assert all(1400 <= len(p.split()) <= 1700 for p in ps)
     assert "Additional focus: Q one?" in ps[0] and "twelve numbered sections" in ps[0]
 
 
