@@ -4638,6 +4638,9 @@ def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
     assert cmd[cmd.index("--max-tokens") + 1] == "2048" and cmd[cmd.index("--indexer") + 1].startswith("http://127.0.0.1:")
     assert "--network" in cmd and cmd[cmd.index("--network", cmd.index("--network") + 1) + 1] == "testnet"
     assert env["FLOP_MT_TURNS"] == "15" and env["PATH"].startswith("/work/bin:") and env["HOME"] == "/work/home"
+    assert env["FLOP_MT_GUARD"] == "1" and "--import=/work/flop_fee_ceiling.mjs" in env["NODE_OPTIONS"]
+    assert env["FLOP_MT_MAX_SEC"] == "600" and "MT_NODE_IMPORT" not in env
+    assert any("chmod" in c["cmd"] for c in cli.calls)                    # journal của container mở cho agent đọc
     assert "host" == cmd[cmd.index("--network") + 1]                       # docker mạng host (relay loopback)
     pend = [p["channel"] for p in st[fd.KEY]["pending"]]
     assert pend == [CH, ch2]

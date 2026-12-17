@@ -475,10 +475,10 @@ jobs:
           FLOP_DIRECT_MAX_FEE_MULTIPLIER: ${{ vars.FLOP_DIRECT_MAX_FEE_MULTIPLIER || '100' }}
           FLOP_DIRECT_TURN_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_TURN_TIMEOUT_MS || '600000' }}
           # 17/12: MỘT kênh nhiều lượt nối tiếp ngữ cảnh (flop launch --pay wallet + tools/mt_agent.mjs) thay cho
-          # `session run` một lượt. off = như cũ. Dừng mở lượt mới sau MT_MAX_SEC giây (kênh offer ~1200 block ~40 phút).
+          # `session run` một lượt. off = như cũ. Dừng mở lượt mới sau MT_MAX_SEC giây (ngắn = ít gặp WS đứt giữa kênh).
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '15' }}
-          FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1500' }}
+          FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '600' }}
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '5' }}

@@ -1307,9 +1307,19 @@ def recover_command(env_names):
     return cmd + [image]
 
 
-FEE_HOOK_FILE = "flop_fee_ceiling.mjs"
+FEE_HOOK_FILE = "flop_fee_ceiling.mjs"      # (đổi nội dung -> đổi tên không cần: thư mục tạm mới mỗi lượt)
 FEE_HOOK_LOADER = "flop_fee_ceiling_hook.mjs"
-_FEE_HOOK_MAIN = """try {
+_FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
+  // Kênh nhiều lượt: WebSocket RPC đứt (1006) làm một promise bị từ chối không ai bắt -> Node thoát cả CLI giữa phiên,
+  // kênh không được đóng hợp tác (miner không được trả, chỉ còn hoàn cọc khi hết hạn). Giữ tiến trình sống: polkadot
+  // tự nối lại WS; lượt đang chạy (nếu hỏng) vẫn báo lỗi qua proxy như thường.
+  let n = 0;
+  process.on("unhandledRejection", (e) => {
+    n += 1;
+    process.stderr.write("[mt-guard] bỏ qua lỗi không bắt #" + n + ": " + String((e && e.message) || e).slice(0, 200) + "\\n");
+  });
+}
+try {
   const { register } = await import("node:module");
   register("./%s", import.meta.url);
 } catch (e) {
@@ -2196,9 +2206,9 @@ def mt_turns() -> int:
 
 
 def mt_max_sec() -> int:
-    """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 1500 = 25 phút; offer 1200 block
-    ~40 phút — quá hạn kênh thì SDK tự mở kênh MỚI để chạy tiếp)."""
-    return _int_env("FLOP_DIRECT_MT_MAX_SEC", 1500, 120, 3000)
+    """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 600 = 10 phút). Kênh càng dài càng dễ
+    gặp WS RPC đứt (17/12: đứt sau ~11 và ~38 phút) — CLI chết thì kênh không đóng hợp tác, miner không được trả."""
+    return _int_env("FLOP_DIRECT_MT_MAX_SEC", 600, 120, 3000)
 
 
 def mt_session_timeout(rpc_s: int) -> int:
@@ -2241,7 +2251,9 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
         os.chmod(work, 0o777)
     except OSError:
         pass
-    return {"HOME": f"{cli_dir}/home",
+    _write_sdk_hook(work)
+    return {"FLOP_MT_GUARD": "1", "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
+            "HOME": f"{cli_dir}/home",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
             "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
@@ -2309,6 +2321,18 @@ def mt_result(rc, so: str, se: str, chans: list) -> tuple:
     return (rc if rc not in (0, None) else 1), so, json.dumps({"ok": False, "message": msg[:400]})
 
 
+def _mt_open_journal(runner, work: str) -> None:
+    """Journal SDK do container tạo (thường là root, thư mục 0700) -> cho tiến trình agent đọc được. Chỉ đọc id/trạng
+    thái kênh; thư mục tạm bị xoá cuối lượt."""
+    if _env("FLOP_DIRECT_CLI"):
+        return
+    try:
+        base, _ks = cli_command(work, [], name=f"flop-direct-{secrets.token_hex(6)}")
+        runner(base[:-1] + ["--entrypoint", "chmod", base[-1], "-R", "a+rX", "/work/home"], {}, 60)
+    except Exception:
+        pass
+
+
 def _multiturn_runner(runner, work: str, name: str, log):
     """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần."""
     def run(cmd, env, timeout):
@@ -2316,6 +2340,7 @@ def _multiturn_runner(runner, work: str, name: str, log):
         for i in range(4):
             left = int(timeout - (time.monotonic() - t0))
             rc, so, se = runner(cmd, env, max(60, left))
+            _mt_open_journal(runner, work)
             chans = mt_journal_channels(work, name)
             txt = f"{so}\n{se}"
             if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i == 3 or left < 600:
@@ -3994,9 +4019,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
-                env_run.update(mt_prepare(work, cli_dir, mt_name,
-                                          [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))],
-                                          tokens))
+                mt_env = mt_prepare(work, cli_dir, mt_name,
+                                    [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))], tokens)
+                imp = mt_env.pop("MT_NODE_IMPORT")
+                if imp not in env_run.get("NODE_OPTIONS", ""):
+                    env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()
+                env_run.update(mt_env)
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             if mt_name:
                 cmd = mt_command(base, ks, network, m, max_flop, tokens, relay.url(), mt_name)
