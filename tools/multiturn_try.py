@@ -58,6 +58,7 @@ def main() -> int:
     addr = fg.wallet_address(wkey)
     miner, endpoint = _e("MT_MINER"), _e("MT_ENDPOINT")
     model = _e("MT_MODEL", "qwen/qwen3-14b")
+    escrow = _e("MT_ESCROW", "1")
     admitted = []
     for _ in range(6):                      # catalog dao động (lúc 321 miner, lúc 10): đọc lại vài lần, gộp
         admitted = list(dict.fromkeys(admitted + catalog_miners(model)))
@@ -85,18 +86,25 @@ def main() -> int:
         miner, endpoint = pick[0], known[pick[0]]
         for cand in pick:                   # miner đầu tiên chịu ký offer (POST /session/offer)
             try:
-                if fd.request_offer(known[cand]):
+                rows = fd.request_offer(known[cand])
+            except Exception:  # noqa: BLE001
+                rows = []
+            if rows:
+                me = int(str((rows[0].get("offer") or {}).get("minEscrow") or 0))
+                if me <= int(float(escrow) * 10**18):
                     miner, endpoint = cand, known[cand]
                     break
-            except Exception:  # noqa: BLE001
-                pass
+                print(f"[mt] {cand[:8]}… cọc tối thiểu {me / 1e18:g} FLOP > {escrow}")
+                continue
             print(f"[mt] {cand[:8]}… không cấp offer: {fd.OFFER_STATUS.get(known[cand].rstrip('/'), '?')}")
+        else:
+            print("[mt] không miner nào nhận được mức cọc này")
+            return 1
     elif admitted and miner not in admitted:
         print("[mt] miner này KHÔNG có giá trong catalog — CLI sẽ từ chối")
     if not miner or not endpoint:
         print("[mt] cần MT_MINER và MT_ENDPOINT")
         return 1
-    escrow = _e("MT_ESCROW", "1")
     timeout = int(_e("MT_TIMEOUT_SEC", "3000"))
     work = tempfile.mkdtemp(prefix="flop-mt-")
     os.chmod(work, 0o777)
@@ -158,7 +166,7 @@ def main() -> int:
         t0 = time.time()
         for _try in range(5):
             rc, so, se = fd._run(cmd, env, timeout)
-            if "no unique price for miner" not in (so + se):
+            if "no unique price for miner" not in (so + se) and "/v1/models right now" not in (so + se):
                 break
             print("[mt] catalog lúc CLI đọc thiếu miner — thử lại sau 10 s")
             time.sleep(10)
