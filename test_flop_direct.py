@@ -4862,3 +4862,24 @@ def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
     logs, cli = [], MultiCLI()
     step({}, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
     assert not cli.miners() and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), logs
+
+
+def test_orphaned_multiturn_channel_is_tracked_as_error_for_recovery(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st = {}
+    step(st, LaunchCLI(state="orphaned", turns=4), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    p = st[fd.KEY]["pending"][0]
+    assert p["channel"] == CH and p["error"] == fd.MT_ORPHAN_ERR
+
+
+def test_channel_locked_for_hours_stops_counting_as_waiting(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PENDING", "1")
+    old = NOW - fd.STUCK_OPEN_SEC - 60
+    st = {fd.KEY: {"pending": [{"channel": CH, "ts": old, "network": "testnet", "miner": MINER, "max_flop": "1",
+                                "rec_tries": fd.RECOVER_MAX_TRIES}]}}
+    locked = {"agent": ADDR, "paymentStatus": "LOCKED", "status": "open", "observationHead": "finalized"}
+    logs, cli = [], MultiCLI()
+    r = step(st, cli, explorer={CH: locked}, log=logs.append, offers_fn=_offers_for(MINER, M2, M3))
+    p = next(x for x in st[fd.KEY]["pending"] if x["channel"] == CH)
+    assert p.get("error") and r["outcome"] == "opened" and MINER not in cli.miners(), (r, logs)

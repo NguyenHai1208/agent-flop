@@ -2338,6 +2338,10 @@ def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int,
                    "--indexer", indexer]
 
 
+MT_ORPHAN_ERR = "kênh nhiều lượt bị bỏ dở — chờ hết hạn để lấy lại cọc"
+STUCK_OPEN_SEC = 2 * 3600          # kênh còn khoá (LOCKED) quá chừng này: coi như bỏ dở, lấy lại cọc, không chiếm chỗ chờ
+STUCK_RETRY_SEC = 30 * 60
+STUCK_MAX_TRIES = 48
 _AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows at most")
 AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
@@ -3065,9 +3069,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     to_finalize.append(p["channel"])
                 keep.append(p)
                 continue
+            if kind == "open" and age >= STUCK_OPEN_SEC and not p.get("error"):
+                p = {**p, "error": f"còn khoá quá {STUCK_OPEN_SEC // 3600} giờ"}
+                log(f"[direct] kênh {p['channel'][:12]}… còn khoá {age // 60} phút — coi như bỏ dở, lấy lại cọc khi chain "
+                    "cho phép (không chiếm chỗ chờ)")
+            tries = int(p.get("rec_tries") or 0)
             if (age >= RECOVER_FIRST_SEC and kind in ("open", "missing") and not p.get("rec_tx")
-                    and now - int(p.get("rec_at") or 0) >= RECOVER_RETRY_SEC
-                    and int(p.get("rec_tries") or 0) < RECOVER_MAX_TRIES):
+                    and ((now - int(p.get("rec_at") or 0) >= RECOVER_RETRY_SEC and tries < RECOVER_MAX_TRIES)
+                         # Kênh còn khoá lâu (thường do RPC trễ lúc thử): thử tiếp thưa hơn, không bỏ cọc nằm mãi.
+                         or (age >= STUCK_OPEN_SEC and now - int(p.get("rec_at") or 0) >= STUCK_RETRY_SEC
+                             and tries < STUCK_MAX_TRIES))):
                 to_recover.append(p["channel"])        # quá hạn mà chưa xong: thử lấy lại escrow (chain tự kiểm hạn)
             if age >= PENDING_ALERT_SEC and not p.get("alerted"):
                 p = {**p, "alerted": now}
@@ -3206,6 +3217,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return done("unconfigured", reason="chưa có đề bài (FLOP_GATEWAY_PROMPTS / FLOP_KIBBLE_REQUEST_QUESTIONS)")
     waiting_index = [p for p in keep if not p.get("error")]
     if len(waiting_index) >= cfg["max_pending"]:
+        old = sorted(waiting_index, key=lambda p: int(p.get("ts") or 0))[:5]
+        log(f"[direct] {len(waiting_index)} kênh chờ explorer; cũ nhất: "
+            + ", ".join(f"{str(p.get('channel'))[:10]}… {(now - int(p.get('ts') or now)) // 60}p"
+                        f" thử lấy cọc {int(p.get('rec_tries') or 0)}" + (" đã gửi" if p.get("rec_tx") else "")
+                        for p in old))
         return done("pending", reason=(f"{len(waiting_index)} kênh chờ explorer ghi nhận (>= FLOP_DIRECT_MAX_PENDING) "
                                        "— không mở thêm"))
 
@@ -3593,11 +3609,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     st["empty_streak"] = 0
             else:
                 st.pop("empty_streak", None)
+            # Kênh nhiều lượt bị SDK bỏ dở (lượt hỏng / CLI chết): miner không đóng, cọc chỉ về khi VÍ gửi timeout sau
+            # hạn kênh ("run with --recover after their window"). Đánh dấu lỗi để bước lấy lại escrow xử lý và để nó
+            # không chiếm chỗ FLOP_DIRECT_MAX_PENDING (18/12: 20 kênh LOCKED nhiều giờ, agent ngừng mở phiên).
+            states = list(res.get("states") or [])
+            if res.get("multiturn") and states and states[0] == "orphaned":
+                rec["error"] = MT_ORPHAN_ERR
             g["pending"] = g["pending"] + [rec]
-            for xc in res.get("extra_channels") or []:   # kênh nhiều lượt: SDK mở thêm kênh khi kênh đầu hết hạn
+            for j, xc in enumerate(res.get("extra_channels") or []):   # SDK mở thêm kênh khi kênh đầu hết hạn
                 if _CHANNEL_RE.match(str(xc)):
-                    g["pending"] = g["pending"] + [{"channel": str(xc), "ts": now, "network": network, "miner": m["miner"],
-                                                    "model": m["model"], "max_flop": max_flop}]
+                    xr = {"channel": str(xc), "ts": now, "network": network, "miner": m["miner"], "model": m["model"],
+                          "max_flop": max_flop}
+                    if j + 1 < len(states) and states[j + 1] == "orphaned":
+                        xr["error"] = MT_ORPHAN_ERR
+                    g["pending"] = g["pending"] + [xr]
             if res.get("multiturn"):
                 log(f"[direct] kênh nhiều lượt với miner {m['miner'][:8]}…: {res.get('turns')} lượt, "
                     f"{res.get('completion_tokens')} token, trạng thái {','.join(res.get('states') or [])}"
