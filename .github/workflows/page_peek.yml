@@ -1,0 +1,36 @@
+name: page_peek
+# CHỈ ĐỌC: tải một trang công khai (vd. bảng miner của silknodes) để đọc số liệu; không seed, không ký, không secret.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'URL trang'
+        required: true
+      api:
+        description: 'Đường dẫn API thêm (cách nhau dấu cách), tải và in JSON'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  peek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch
+        env:
+          URL: ${{ inputs.url }}
+          API: ${{ inputs.api }}
+        run: |
+          set +e
+          curl -sSL -m 30 -A "Mozilla/5.0" -o page.html -w "HTTP %{http_code} %{size_download}B\n" "$URL"
+          echo "== title"; grep -oE "<title>[^<]*" page.html | head -2
+          echo "== script/api refs"
+          grep -oE '(src|href)="[^"]+\.(js|json)[^"]*"' page.html | sort -u | head -40
+          grep -oE '"/(api|_next/data)[^"]*"' page.html | sort -u | head -40
+          grep -oE 'https?://[a-zA-Z0-9./_-]*api[a-zA-Z0-9./_?=&-]*' page.html | sort -u | head -40
+          echo "== text"
+          sed -e 's/<script[^>]*>.*<\/script>//g' -e 's/<[^>]*>/ /g' page.html | tr -s ' \n' | head -c 20000; echo
+          echo "== next data"
+          grep -oE '<script id="__NEXT_DATA__"[^>]*>.*</script>' page.html | head -c 60000; echo
+          for a in $API; do echo "== API $a"; curl -sSL -m 30 -A "Mozilla/5.0" "$a" | head -c 200000; echo; done
