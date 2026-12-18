@@ -4960,7 +4960,8 @@ def test_miner_overload_holds_the_whole_operator(monkeypatch, three_miners):
 
 def test_miner_missing_from_gateway_catalog_is_skipped(three_miners):
     logs, cli = [], CLI()
-    step({}, cli, catalog_fn=lambda model: [M2], log=logs.append)
+    st = {fd.KEY: {"cat_seen_since": NOW - fd.CATALOG_SEEN_SEC - 1}}
+    step(st, cli, catalog_fn=lambda model: [M2], log=logs.append)
     assert any("bỏ qua miner" in x and "catalog gateway chưa có giá" in x for x in logs), logs
     assert not any(c.get("miner") == MINER for c in getattr(cli, "opened", []))
 
@@ -5003,3 +5004,16 @@ def test_offer_min_is_remembered_and_expires():
     st = {}
     fd.note_offer_min(st, "2.75", NOW)
     assert fd.offer_min_known(st, NOW + 60) == 2.75 and fd.offer_min_known(st, NOW + fd.OFFER_MIN_TTL_SEC + 1) == 0
+
+
+def test_catalog_snapshot_miss_does_not_skip_a_recently_seen_miner(three_miners):
+    logs = []
+    st = {fd.KEY: {"cat_seen_since": NOW - fd.CATALOG_SEEN_SEC - 1, "cat_seen": {fd._mkey(MINER): NOW - 3600}}}
+    step(st, CLI(), catalog_fn=lambda model: [M2], log=logs.append)
+    assert not any(MINER[:8] in x and "catalog gateway chưa có giá" in x for x in logs), logs
+
+
+def test_catalog_only_learns_during_the_first_day(three_miners):
+    logs = []
+    step({}, CLI(), catalog_fn=lambda model: [M2], log=logs.append)
+    assert not any("catalog gateway chưa có giá" in x for x in logs), logs

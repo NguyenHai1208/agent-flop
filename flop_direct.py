@@ -1966,6 +1966,7 @@ def focus_miners() -> list:
 
 
 OFFER_MIN_TTL_SEC = 24 * 3600
+CATALOG_SEEN_SEC = 24 * 3600
 
 
 def note_offer_min(st: dict, val, now: int):
@@ -3460,6 +3461,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 _cat_sane[m["model"]] = any(fg.same_account(x, mm["miner"]) for mm in cfg["miners"] for x in cat)
                 if not _cat_sane[m["model"]]:
                     log(f"[direct] catalog gateway không có miner nào của danh sách cho {m['model']} — không lọc theo catalog")
+            if cat is not None and _cat_sane.get(m["model"]):
+                # Catalog là ảnh chụp ngắn hạn (mỗi giá hết hạn sau ~2 phút): một lần đọc thiếu miner không có nghĩa
+                # miner bị loại (18/12: 27/65 miner, kể cả miner được trả nhiều nhất mạng). Nhớ lần thấy gần nhất; chỉ
+                # bỏ qua miner KHÔNG xuất hiện trong catalog suốt CATALOG_SEEN_SEC.
+                seen = g.setdefault("cat_seen", {})
+                since = int(g.setdefault("cat_seen_since", now))
+                if any(fg.same_account(x, m["miner"]) for x in cat):
+                    seen[_mkey(m["miner"])] = now
+                elif now - since < CATALOG_SEEN_SEC or now - int(seen.get(_mkey(m["miner"])) or 0) <= CATALOG_SEEN_SEC:
+                    cat = None                          # 24 giờ đầu chỉ học; đã thấy trong 24 giờ -> không bỏ qua
             if cat is not None and _cat_sane.get(m["model"]) and not any(fg.same_account(x, m["miner"]) for x in cat):
                 if _mkey(m["miner"]) not in _cat_logged:
                     _cat_logged.add(_mkey(m["miner"]))
