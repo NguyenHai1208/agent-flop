@@ -3629,8 +3629,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         def _own_key(m):
             k = own_select_key(mstate(m), now, own_total)
             # Nhóm tập trung (FLOP_DIRECT_FOCUS_MINERS) đi trước mọi miner khác khi vừa trả / chưa thử với ví.
-            f = 0 if (focus and k[0] in (0, 1) and any(m["miner"].startswith(x) for x in focus)) else 1
-            return (f,) + k
+            idx = next((i for i, x in enumerate(focus) if m["miner"].startswith(x)), None)
+            f = 0 if (idx is not None and k[0] in (0, 1)) else 1
+            return (f, k[0], idx if f == 0 else 0) + k[1:]       # trong nhóm: theo thứ tự liệt kê
         rr.sort(key=_own_key)
         tags = {0: "vừa trả", 1: "chưa thử", 2: "từng hỏng", 3: "đủ phần"}
         log(f"[direct] chọn theo kết quả của ví ({own_total} kênh/24h): "
