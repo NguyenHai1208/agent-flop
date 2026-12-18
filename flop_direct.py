@@ -3987,7 +3987,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                        key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
         fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
-            cold = sum(1 for m in stale if _stab_net(m) is None)
+            cold = sum(1 for m in stale if _stab_net(m) is None or "r50" not in _stab_net(m))
             for m in stale[:max(STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
                 if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
                     break
