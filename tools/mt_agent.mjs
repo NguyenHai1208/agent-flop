@@ -52,20 +52,34 @@ const FOLLOW = [
 ];
 
 function trim(history) {
-  // Giữ tin đầu (đề bài) + các lượt gần nhất sao cho tổng ký tự <= ctxChars.
+  // Luôn giữ: tin đầu (đề bài), câu trả lời GẦN NHẤT (cắt bớt nếu cần) và câu hỏi MỚI; rồi thêm các cặp cũ hơn nếu còn
+  // chỗ trong ctxChars. Bản cũ bỏ cả câu hỏi mới khi đề + câu trả lời đã vượt ctxChars -> mọi lượt sau gửi lại y hệt
+  // lượt 1, proxy trả bản cũ trong 0 giây (18/12: "10 lượt" mà miner chỉ chạy 1).
   if (history.length <= 2) return history;
   const first = history[0];
-  const rest = history.slice(1);
-  let total = first.content.length;
+  const last = history[history.length - 1];
+  const mid = history.slice(1, -1);                 // a1, u2, a2, ..., a_cuối (bắt đầu và kết thúc bằng assistant)
+  let budget = ctxChars - first.content.length - last.content.length;
   const keep = [];
-  for (let i = rest.length - 1; i >= 0; i--) {
-    total += rest[i].content.length;
-    if (total > ctxChars) break;
-    keep.unshift(rest[i]);
+  let j = mid.length - 1;
+  if (j >= 0) {
+    const a = mid[j];
+    const n = Math.min(a.content.length, Math.max(1500, budget));
+    keep.unshift({ role: a.role, content: a.content.slice(0, n) });
+    budget -= n;
+    j -= 1;
   }
-  // Tin đầu là user nên phần giữ lại phải bắt đầu bằng assistant (xen kẽ user/assistant).
-  while (keep.length && keep[0].role !== "assistant") keep.shift();
-  return [first, ...keep];
+  while (j >= 1) {
+    const u = mid[j];
+    const a = mid[j - 1];
+    const need = u.content.length + a.content.length;
+    if (need > budget) break;
+    keep.unshift(u);
+    keep.unshift(a);
+    budget -= need;
+    j -= 2;
+  }
+  return [first, ...keep, last];
 }
 
 async function main() {
