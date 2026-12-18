@@ -5153,3 +5153,48 @@ def test_repeated_deadline_failures_mark_a_miner_slow():
     assert fd.slow_why(s, NOW + 60 + fd.SLOW_FAIL_WINDOW_SEC) == ""          # hết cửa sổ 24 giờ
     fd.note_turn_speed(s, [300], NOW)
     assert fd.slow_why(s, NOW + fd.SLOW_SPEED_TTL_SEC + 10) == ""            # số đo cũ quá 3 ngày bỏ qua
+
+
+# --- sao lưu KV rút gọn mạnh (19/12: 24 430 ký tự > 8192) ----------------------------------------------------------
+
+def _heavy_state(now):
+    miners = {f"{i:064x}": {"wait_until": now - 100 if i % 2 else now + 3000, "wait_why": "miner hết chỗ nhận phiên",
+                            "cap": 130.5, "sessions": 12, "probe_at": now, "last_used": now, "own_ok": now,
+                            "own_fail": now, "own_hist": [[now, 1]] * 10, "own_opens": [now] * 10, "turn_s": 65.4,
+                            "turn_at": now, "slow_fails": [now], "fail_streak": 1} for i in range(65)}
+    pend = [{"channel": "0x" + f"{i:064x}", "ts": now - i, "network": "testnet", "miner": MINER, "error": fd.MT_ORPHAN_ERR,
+             "alerted": now, "max_flop": "1.25", "rec_at": now, "rec_tries": 3, "mt": True} for i in range(25)]
+    pend[0].update(force=True, fs_tx="0xf5")
+    pend += [{"channel": "0x" + f"{1000 + i:064x}", "ts": now, "network": "testnet", "miner": M2, "max_flop": "1.25",
+              "model_hash": MH, "ptok": 3000, "completion_tokens": 5120} for i in range(25)]
+    return {"day": {"day": "2026-12-18", "escrow": 40.0}, "miners": miners, "pending": pend, "done": ["x" * 18] * 50,
+            "stats": {"paid": 50}}
+
+
+def test_heavy_direct_state_still_fits_the_kv_limit(monkeypatch):
+    writes, logs = [], []
+    monkeypatch.setattr(ac, "kv_set", lambda pk, did, key, val: writes.append(val) or True)
+    import builtins
+    monkeypatch.setattr(builtins, "print", lambda *a, **k: logs.append(" ".join(map(str, a))))
+    now = int(time.time())
+    st = {fd.KEY: _heavy_state(now)}
+    assert ac.direct_kv_persist(st, KEY) and len(writes[0]) <= ac.KV_VALUE_MAX
+    body = ac._kv_open(writes[0], KEY)
+    assert body["day"]["escrow"] == 40.0
+    assert any(p.get("fs_tx") == "0xf5" and p.get("force") for p in body["pending"])     # kênh chờ finalize giữ lại
+    assert all(p["error"] == "mt-orphan" for p in body["pending"] if p.get("error"))
+    held = [v for v in body["miners"].values()]
+    assert held and all(v.get("wait_until", 0) > now for v in held)                    # chỉ miner đang bị giữ
+    assert any("mức rút gọn" in x for x in logs), logs
+
+
+def test_kv_level_one_shortens_errors_and_drops_expired_holds():
+    now = int(time.time())
+    g = {"miners": {"a" * 64: {"wait_until": now - 5, "wait_why": "x", "own_ok": now}},
+         "pending": [{"channel": CH, "ts": now, "network": "testnet", "miner": MINER, "error": fd.MT_ORPHAN_ERR},
+                     {"channel": CH2, "ts": now, "network": "testnet", "miner": MINER, "error": "Lỗi lạ: ổ"}],
+         "op_hold": {"old.example": {"until": now - 1}, "new.example": {"until": now + 60}}}
+    v = fd.durable_view(g, level=1)
+    assert [p["error"] for p in v["pending"]] == ["mt-orphan", "Li l:"]
+    assert v["miners"] == {"a" * 64: {"own_ok": now}} and list(v["op_hold"]) == ["new.example"]
+    assert fd.durable_view(g)["pending"][0]["error"] == fd.MT_ORPHAN_ERR[:60]             # mức 0 như cũ

@@ -5889,7 +5889,7 @@ def direct_kv_persist(state: dict, private_key) -> bool:
         return True
     g["rev"] = flop_direct.rev_of(g) + 1
     full = len(g.get("pending") or [])
-    for level in range(0, 2 + (full + 4) // 5 + 1):
+    for level in range(0, flop_direct.durable_levels(g)):
         view = flop_direct.durable_view(g, level)
         sealed = _kv_seal(private_key, view, DIRECT_KV_KEY)
         if len(sealed) <= KV_VALUE_MAX:
@@ -5897,8 +5897,10 @@ def direct_kv_persist(state: dict, private_key) -> bool:
     else:
         print(f"[direct] ⚠️ trạng thái quá lớn cho KV ({len(sealed)} ký tự) — không sao lưu được")
         return False
+    if level:
+        print(f"[direct] sao lưu KV ở mức rút gọn {level} ({len(sealed)} ký tự)")
     if len(view["pending"]) < full:
-        print(f"[direct] ⚠️ KV chỉ chứa {len(view['pending'])}/{full} kênh chờ (bỏ kênh cũ nhất không lỗi)")
+        print(f"[direct] ⚠️ KV chỉ chứa {len(view['pending'])}/{full} kênh chờ (bỏ kênh cũ nhất)")
     if kv_set(private_key, did_of(private_key), DIRECT_KV_KEY, sealed):
         state[DIRECT_KV_HASH] = digest
         save_state({DIRECT_KV_HASH: digest})

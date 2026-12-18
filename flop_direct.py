@@ -1226,29 +1226,97 @@ def rebind_wallet(g: dict, addr: str, log=print) -> dict:
     return g
 
 
-def durable_view(g: dict, level: int = 0) -> dict:
+# Rút gọn MẠNH cho KV (19/12: trạng thái niêm phong 24 430 ký tự > 8192 -> không sao lưu được): dòng lỗi tiếng Việt của
+# kênh bỏ dở phình 6 lần khi niêm phong (\uXXXX), 65 miner mang đủ trường. Từ mức 1: lỗi kênh chờ thành mã ASCII ngắn
+# (code chỉ xét có/không có lỗi), bỏ lệnh chờ đã hết hạn. Mức "gọn": mỗi miner/kênh chỉ giữ trường cần cho an toàn.
+# Các mức sau đó: bỏ dần kênh lỗi CŨ NHẤT (không phải kênh đang chờ finalize) — sao lưu thiếu vẫn hơn không sao lưu được.
+_SAFE_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
+               "unknown_day", "fail_streak")
+_SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s")
+_SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tries", "fin_at", "fin_tx", "max_flop",
+                 "rec_tx", "hold", "mt", "fs_tx")
+_SLIM_DONE = 25
+_SLIM_DROP_ERR = 3
+
+
+def _kv_err(e) -> str:
+    """Lỗi kênh chờ dạng ASCII ngắn cho KV (giá trị chỉ được xét có/không)."""
+    e = str(e or "")
+    if e.startswith(MT_ORPHAN_ERR[:30]):
+        return "mt-orphan"
+    return e.encode("ascii", "ignore").decode()[:40].strip() or "err"
+
+
+def _pend_split(g: dict):
+    pend = [p for p in (g.get("pending") or []) if isinstance(p, dict) and p.get("channel")]
+    return sum(1 for p in pend if not p.get("error")), sum(1 for p in pend if p.get("error"))
+
+
+def _slim_level(g: dict) -> int:
+    n_ok, _ = _pend_split(g if isinstance(g, dict) else {})
+    return 2 + (n_ok + 4) // 5
+
+
+def durable_levels(g: dict) -> int:
+    """Số mức của durable_view (thử 0 .. durable_levels-1 cho tới khi vừa KV)."""
+    _, n_err = _pend_split(g if isinstance(g, dict) else {})
+    return _slim_level(g) + 2 + (n_err + _SLIM_DROP_ERR - 1) // _SLIM_DROP_ERR
+
+
+def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
     """Bản GỌN của state[KEY] để sao lưu lên KV (giới hạn 8192 ký tự): mất Actions cache mà thiếu nó thì quên
     trần ngày (chi gấp đôi), kênh chờ ghi sổ, lệnh giữ 6 giờ và miner đang có kênh lỗi.
 
-    level 0: đủ trường; 1: bỏ stats + trường để học của kênh chờ; 2+: thêm việc bỏ dần kênh chờ CŨ NHẤT không lỗi
-    (kênh lỗi luôn giữ — chúng chặn miner đang có thể khoá FLOP), mỗi mức bỏ thêm 5."""
+    level 0: đủ trường; 1: bỏ stats + trường để học của kênh chờ, lỗi thành mã ASCII ngắn, bỏ lệnh chờ hết hạn;
+    2+: thêm việc bỏ dần kênh chờ CŨ NHẤT không lỗi (mỗi mức 5); _slim_level: chỉ giữ trường cần thiết
+    (_SLIM_MINER/_SLIM_PENDING); mức kế: miner chỉ còn trường an toàn và chỉ miner đang bị giữ/khoá; sau đó mỗi mức
+    bỏ thêm _SLIM_DROP_ERR kênh lỗi cũ nhất (không đụng kênh đang chờ finalize)."""
     g = g if isinstance(g, dict) else {}
+    now = int(time.time()) if now is None else int(now)
+    slim = level >= 1 and level >= _slim_level(g)
+    safe = slim and level > _slim_level(g)
     out = {k: g[k] for k in _DURABLE_TOP if k in g and not (level >= 1 and k == "stats")}
-    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f in ("health", "rate", "own_hist", "gate"))}
-                     for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
-    out["miners"] = {k: v for k, v in out["miners"].items() if v}
-    fields = _PENDING_CORE + (() if level >= 1 else _PENDING_LEARN)
+    if level >= 1 and isinstance(out.get("op_hold"), dict):
+        out["op_hold"] = {k: v for k, v in out["op_hold"].items()
+                          if isinstance(v, dict) and int(v.get("until") or 0) > now}
+    if slim and isinstance(out.get("done"), list):
+        out["done"] = out["done"][-_SLIM_DONE:]
+    miners = {}
+    for k, v in (g.get("miners") or {}).items():
+        if not isinstance(v, dict):
+            continue
+        keep = _SAFE_MINER if safe else _SLIM_MINER if slim else _DURABLE_MINER
+        q = {f: v[f] for f in keep if f in v and not (level >= 1 and f in ("health", "rate", "own_hist", "gate"))}
+        if level >= 1 and isinstance(q.get("wait_until"), (int, float)) and q["wait_until"] <= now:
+            q.pop("wait_until", None)
+            q.pop("wait_why", None)
+        if slim:
+            if isinstance(q.get("wait_why"), str):
+                q["wait_why"] = q["wait_why"].encode("ascii", "ignore").decode()[:24]
+        if safe:
+            q.pop("fail_streak", None)
+            if isinstance(q.get("unknown_until"), (int, float)) and q["unknown_until"] <= now and "unknown_nonce" not in q:
+                q = {f: x for f, x in q.items() if not f.startswith("unknown_")}
+        if q:
+            miners[k] = q
+    out["miners"] = miners
+    fields = _SLIM_PENDING if slim else (_PENDING_CORE + (() if level >= 1 else _PENDING_LEARN))
     pend = []
     for p in g.get("pending") or []:
         if isinstance(p, dict) and p.get("channel"):
             q = {f: p[f] for f in fields if f in p}
             if isinstance(q.get("error"), str):
-                q["error"] = q["error"][:60]
+                q["error"] = _kv_err(q["error"]) if level >= 1 else q["error"][:60]
             pend.append(q)
     drop = max(0, level - 1) * 5
     if drop:
         ok = [i for i, p in enumerate(pend) if not p.get("error")]
         gone = set(ok[:drop])
+        pend = [p for i, p in enumerate(pend) if i not in gone]
+    if safe and level > _slim_level(g) + 1:
+        n = (level - _slim_level(g) - 1) * _SLIM_DROP_ERR
+        errs = [i for i, p in enumerate(pend) if p.get("error") and not (p.get("force") or p.get("fin_tx"))]
+        gone = set(errs[:n])
         pend = [p for i, p in enumerate(pend) if i not in gone]
     out["pending"] = pend
     return out
