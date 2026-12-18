@@ -1,0 +1,20 @@
+name: catalog-peek
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'URL catalog (để trống = gateway testnet /v1/models)'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  peek:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Peek catalog
+        env:
+          CATALOG_URL: ${{ inputs.url }}
+        run: python3 tools/catalog_peek.py
