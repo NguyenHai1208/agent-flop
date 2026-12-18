@@ -1,0 +1,43 @@
+name: miner-stability
+
+# Chạy tay: DRY RUN xếp hạng miner theo ĐỘ ỔN ĐỊNH (PAID on-chain đã finalized, timeout, kết quả của chính ví).
+# Chỉ đọc — không seed, không xin offer, không mở kênh. Xem tools/miner_stability_dry.py.
+on:
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: 'Số trang explorer tối đa mỗi miner (100 kênh/trang)'
+        required: false
+        default: '4'
+
+permissions:
+  contents: read
+
+jobs:
+  rank:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA)
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install --require-hashes --no-deps -r requirements.lock
+      # Kết quả của chính ví (chỉ đọc, không lưu lại cache)
+      - name: Restore agent state (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0 (pinned, Node 24)
+        with:
+          path: state.json
+          key: technocore-state-none
+          restore-keys: |
+            technocore-state-
+      - name: Stability dry run
+        env:
+          FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
+          FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
+          FLOP_STAB_MAX_PAGES: ${{ github.event.inputs.pages }}
+        run: python tools/miner_stability_dry.py
