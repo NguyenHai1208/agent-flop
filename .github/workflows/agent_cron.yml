@@ -517,6 +517,7 @@ jobs:
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://testnet.flop.network' }}
           FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://testnet.flop.network' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
+          FLOP_DIRECT_RECOVER: ${{ vars.FLOP_DIRECT_RECOVER || '0' }}
           # 16/12: Dwellir làm RPC chính khi có Secret FLOP_DWELLIR_KEY (chỉ khoá API, không cả URL); PublicNode + RPC
           # Flop Labs là dự phòng. Không đặt Secret -> như cũ (PublicNode chính).
           FLOP_DWELLIR_KEY: ${{ secrets.FLOP_DWELLIR_KEY }}

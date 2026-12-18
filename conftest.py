@@ -75,3 +75,4 @@ def _single_turn_by_default(monkeypatch):
     """Kênh nhiều lượt (flop launch) đổi lệnh CLI mà các test cũ kiểm: tắt mặc định; test riêng bật lại."""
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "off")
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "network")       # chọn miner theo kết quả của ví: test riêng bật lại
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER", "1")           # gửi timeout lấy lại cọc: mặc định tắt (phí cao), test cũ bật

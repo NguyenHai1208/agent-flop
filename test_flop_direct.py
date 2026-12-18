@@ -44,7 +44,7 @@ def env(monkeypatch, tmp_path):
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
                  "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
                  "FLOP_DIRECT_FEE_PER_SESSION": "0", "FLOP_DIRECT_QUALITY_GATE": "off",
-                 "FLOP_DIRECT_LONG_PROMPTS": "off", "FLOP_DIRECT_MULTITURN": "off", "FLOP_DIRECT_SELECT": "network",
+                 "FLOP_DIRECT_LONG_PROMPTS": "off", "FLOP_DIRECT_MULTITURN": "off", "FLOP_DIRECT_SELECT": "network", "FLOP_DIRECT_RECOVER": "1",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -4902,3 +4902,27 @@ def test_orphaned_multiturn_channel_is_not_marked_force(monkeypatch):
     st = {}
     step(st, LaunchCLI(state="orphaned", turns=4), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
     assert "force" not in st[fd.KEY]["pending"][0]
+
+
+def test_recover_off_by_default_reads_chain_without_seed(monkeypatch):
+    """18/12: phí chain 100x -> mặc định KHÔNG gửi timeout; vẫn đọc chain ở chế độ dry, không truyền seed."""
+    import flop_direct as fd
+    monkeypatch.delenv("FLOP_DIRECT_RECOVER", raising=False)
+    assert fd.recover_send_on() is False
+    monkeypatch.setattr(fd, "recover_rpc", lambda n: "wss://x")
+    monkeypatch.setattr(fd, "recover_command", lambda e: ["node"])
+    seen = {}
+    cid = "0x" + "ab" * 32
+
+    def runner(cmd, env, timeout):
+        seen.update(env)
+        return 0, json.dumps({"channel": cid, "state": "open", "action": "timeout"}) + "\n", ""
+    res = fd.recover_channels([cid], wkey=None, addr="5Abc", network="testnet", runner=runner, log=lambda m: None)
+    assert seen.get("FLOP_RECOVER_DRY") == "1" and "FLOP_RECOVER_SECRET" not in seen
+    logs = []
+    g = {"pending": [{"channel": cid, "ts": 1}]}
+    fd._apply_pending_recover(g, {}, res, 100, logs.append, lambda m: None)
+    assert g["pending"] and not g["pending"][0].get("rec_tx")
+    assert any("KHÔNG gửi" in m for m in logs)
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER", "1")
+    assert fd.recover_send_on() is True

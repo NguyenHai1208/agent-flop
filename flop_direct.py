@@ -1481,9 +1481,17 @@ def recover_rpc(network: str) -> str:
     return cli_rpc() or RECOVER_RPC.get(network, "")
 
 
+def recover_send_on() -> bool:
+    """FLOP_DIRECT_RECOVER=1: gửi timeout/expireForceOpen lấy lại cọc kênh bỏ dở. Mặc định TẮT (18/12: hệ số phí
+    chain 100x, phí giao dịch lấy lại cọc quá cao — chủ ví chọn để cọc nằm đó). Tắt thì vẫn ĐỌC trạng thái kênh
+    trên chain (chế độ dry của flop_recover.mjs, không seed, không ký, không tốn phí)."""
+    return _env("FLOP_DIRECT_RECOVER", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=print) -> dict:
     """Chạy flop_recover.mjs cho các kênh của ví -> {channel: dòng JSON của script} (state, action, ok, tx, error).
-    Seed chỉ đi qua biến môi trường của container (như `keys import`), không nằm trên dòng lệnh."""
+    Seed chỉ đi qua biến môi trường của container (như `keys import`), không nằm trên dòng lệnh.
+    recover_send_on() tắt -> chỉ đọc (FLOP_RECOVER_DRY=1, không truyền seed)."""
     res = {}
     rpc = recover_rpc(network)
     if not channels or not rpc:
@@ -1499,9 +1507,12 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
         log(f"[direct] thiếu {os.path.basename(RECOVER_SCRIPT)} ({type(e).__name__}) — không lấy lại escrow được")
         return res
     rpc_ms = rpc_timeout_ms()
-    env = {"FLOP_RECOVER_SECRET": "0x" + fg._raw_priv(wkey).hex(), "FLOP_RECOVER_RPC": rpc,
-           "FLOP_RECOVER_CHANNELS": ",".join(channels), "FLOP_RECOVER_ADDR": addr,
+    env = {"FLOP_RECOVER_RPC": rpc, "FLOP_RECOVER_CHANNELS": ",".join(channels), "FLOP_RECOVER_ADDR": addr,
            "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms)}
+    if recover_send_on():
+        env["FLOP_RECOVER_SECRET"] = "0x" + fg._raw_priv(wkey).hex()
+    else:
+        env["FLOP_RECOVER_DRY"] = "1"
     rc, so, se = runner(base + ["--input-type=module", "-e", script], env, 120 + 90 * len(channels) + rpc_ms // 1000)
     want = {str(c).lower() for c in channels}
     for line in (so or "").splitlines():
@@ -2661,7 +2672,11 @@ def _apply_pending_recover(g: dict, ms: dict, results: dict, now: int, log, aler
         else:
             if act in ("closed", "none"):
                 p["chain_final"] = now     # đã đóng (trả hay hoàn: explorer phân xử) — khỏi đọc chain lại
-            log(f"[direct] kênh {p['channel'][:12]}… trên chain: {r.get('state')} ({act})")
+            if act in ("timeout", "expire") and not recover_send_on():
+                log(f"[direct] kênh {p['channel'][:12]}… đã đủ hạn lấy lại cọc — KHÔNG gửi (FLOP_DIRECT_RECOVER=0, "
+                    "phí cao); cọc vẫn nằm trong kênh")
+            else:
+                log(f"[direct] kênh {p['channel'][:12]}… trên chain: {r.get('state')} ({act})")
     if closed:
         g["pending"] = [p for p in g["pending"] if p.get("channel") not in closed]
     return closed
