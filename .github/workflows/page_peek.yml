@@ -45,5 +45,13 @@ jobs:
               seen.add(a)
               print(a, "||", re.sub(r"\s+", " ", h[max(0, m.start() - 300):m.end() + 900])[:1200])
           print("total", len(seen))
+          print("== rows")
+          heads = re.findall(r"<th[^>]*>(.*?)</th>", h, re.S)
+          print("HEAD |", " | ".join(re.sub(r"<[^>]+>", "", x).strip() for x in heads[:30]))
+          for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", h, re.S)[:400]:
+              cells = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", c)).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+              ad = re.search(r"/miners/(5[1-9A-HJ-NP-Za-km-z]{47})", tr)
+              if cells:
+                  print("ROW |", ad.group(1) if ad else "-", "|", " | ".join(cells))
           PY
           for a in $API; do echo "== API $a"; curl -sSL -m 30 -A "Mozilla/5.0" "$a" | head -c 200000; echo; done
