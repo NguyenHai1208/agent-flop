@@ -1196,7 +1196,7 @@ _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", 
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens", "turn_s", "turn_at", "slow_fails")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
-                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt", "fs_tx")
+                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt", "fs_tx", "own_noted")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 
 
@@ -1234,7 +1234,7 @@ _SAFE_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unkn
                "unknown_day", "fail_streak")
 _SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s")
 _SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tries", "fin_at", "fin_tx", "max_flop",
-                 "rec_tx", "hold", "mt", "fs_tx")
+                 "rec_tx", "hold", "mt", "fs_tx", "own_noted")
 _SLIM_DONE = 25
 _SLIM_DROP_ERR = 3
 
@@ -2043,8 +2043,8 @@ def own_select_on() -> bool:
 # chậm); miner bị loại tạm (timeout liên tục, PAID 24h thấp, ví hỏng nhiều lần) bị bỏ qua. Số liệu mạng mỗi miner làm
 # mới tối đa mỗi STAB_REFRESH_SEC, STAB_REFRESH_MAX miner mỗi lượt (cũ nhất trước); quá STAB_MAX_AGE_SEC thì không dùng.
 # SilkNodes/FLOP 24h không tham gia xếp hạng. "own" = cách cũ (nhóm ưu tiên + kết quả của ví).
-STAB_REFRESH_SEC = 1800
-STAB_REFRESH_MAX = 12
+STAB_REFRESH_SEC = 3600
+STAB_REFRESH_MAX = 8
 STAB_MAX_AGE_SEC = 6 * 3600
 
 
@@ -2422,7 +2422,7 @@ def _close_refunded(g: dict, ms: dict, p: dict, now: int, escrow=None) -> None:
     st["refunded"] = int(st.get("refunded") or 0) + 1
     g["stats"] = st
     _release_session_hold(ms, p)
-    if not p.get("no_blame"):
+    if not p.get("no_blame") and not p.get("own_noted"):
         own_note(ms, p.get("miner"), False, now)
     if not p.get("error") and not p.get("no_blame"):
         # Kênh phiên đã báo "xong" mà rốt cuộc bị hoàn. Kênh LỖI / mồ côi đã được đếm lúc phiên thất bại — không đếm lại.
@@ -4068,6 +4068,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     rec.update(force=True, fs_tx=fsd[ch.lower()][:80])   # đã chốt lượt đã xong: chờ tranh chấp rồi finalize
                 else:
                     rec["error"] = MT_ORPHAN_ERR
+                if not rec.get("no_blame"):
+                    # Kênh bỏ dở là lần HỎNG của miner với ví NGAY BÂY GIỜ: tắt lấy lại cọc thì kênh không bao giờ được
+                    # hoàn, kết cục "hoàn tiền" (nơi vốn ghi lần hỏng) không đến -> điểm ổn định không thấy lần hỏng.
+                    own_note(ms, m["miner"], False, now)
+                    rec["own_noted"] = True
             if res.get("multiturn"):
                 note_turn_speed(st, res.get("turn_secs") or [], now,
                                 failed=bool(res.get("turn_error")) and any(x in str(res.get("turn_error")).lower()

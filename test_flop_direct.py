@@ -5209,7 +5209,7 @@ def test_kv_level_one_shortens_errors_and_drops_expired_holds():
 # --- chọn theo độ ổn định (FLOP_DIRECT_SELECT=stable) --------------------------------------------------------------
 
 def _paid_rows(n, pay="PAID", status="settled"):
-    return [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 600 - i) * 1000, "paymentStatus": pay, "status": status,
+    return [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 4000 - i) * 1000, "paymentStatus": pay, "status": status,
              "observationHead": "finalized"} for i in range(n)]
 
 

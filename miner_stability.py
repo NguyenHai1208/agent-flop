@@ -12,7 +12,9 @@ Phân loại một kênh (classify):
   unpaid   REFUNDED (không phải timeout), finalized
   pending  chưa finalized hoặc còn LOCKED dưới PENDING_SEC, hoặc settled/closed đang chờ finalize (< SETTLE_WAIT_SEC)
   unknown  LOCKED quá PENDING_SEC, chưa finalized quá lâu, hoặc trạng thái lạ
-Đã quyết định (decided) = paid + unpaid + timeout.
+Chỉ kênh đã mở >= MATURE_SEC mới vào tỉ lệ (kênh PAID chốt ngay còn kênh timeout phải chờ hết hạn: tính cả kênh mới thì
+"20 kênh gần nhất" luôn toàn PAID — dry run 18/12). Đã quyết định (decided) = paid + unpaid + timeout + unknown
+(LOCKED quá PENDING_SEC = miner không chốt, tính là không được trả; vẫn đếm riêng).
 
 Điểm (score, 0..1, cao = ổn định):
   tỉ lệ PAID kiểu Bayes (PRIOR, PRIOR_N mẫu giả) cho 3 cửa sổ: RECENT_N kênh đã quyết định gần nhất (trọng số 0.5),
@@ -27,6 +29,7 @@ import time
 DAY = 86400
 WEEK = 7 * DAY
 RECENT_N = 20
+MATURE_SEC = 3600
 PENDING_SEC = 2 * 3600
 SETTLE_WAIT_SEC = 18 * DAY           # settle cưỡng bức chờ cửa sổ tranh chấp (604800 block, block ~1-2.4 s)
 PRIOR = 0.5
@@ -85,7 +88,7 @@ def _count(items) -> dict:
     c = {"paid": 0, "unpaid": 0, "timeout": 0, "pending": 0, "unknown": 0}
     for k in items:
         c[k] += 1
-    c["decided"] = c["paid"] + c["unpaid"] + c["timeout"]
+    c["decided"] = c["paid"] + c["unpaid"] + c["timeout"] + c["unknown"]
     c["total"] = sum(c[k] for k in ("paid", "unpaid", "timeout", "pending", "unknown"))
     return c
 
@@ -105,12 +108,14 @@ def net_stats(rows, now: int) -> dict:
             continue
         items.append((t, classify(r, now)))
     items.sort(key=lambda x: -x[0])
-    decided = [k for _, k in items if k in ("paid", "unpaid", "timeout")]
+    mature = [(t, k) for t, k in items if now - t >= MATURE_SEC]
+    decided = [k for _, k in mature if k != "pending"]
     paid_ts = [t for t, k in items if k == "paid"]
     return {"recent": _count(decided[:RECENT_N]),
             "recent10_timeouts": sum(1 for k in decided[:EXCL_RECENT_TIMEOUTS[0]] if k == "timeout"),
-            "d1": _count(k for t, k in items if now - t <= DAY),
-            "d7": _count(k for _, k in items),
+            "d1": _count(k for t, k in mature if now - t <= DAY),
+            "d7": _count(k for _, k in mature),
+            "young": sum(1 for t, _ in items if now - t < MATURE_SEC),
             "last_paid": max(paid_ts) if paid_ts else None,
             "oldest": items[-1][0] if items else None, "n_rows": len(items)}
 
@@ -134,7 +139,7 @@ def score(net: dict, st: dict, now: int) -> dict:
         rate = (0.5 * bayes(rc["paid"], rc["decided"]) + 0.3 * bayes(d1["paid"], d1["decided"])
                 + 0.2 * bayes(d7["paid"], d7["decided"]))
         to_rate = d1["timeout"] / d1["decided"] if d1["decided"] else 0.0
-        unk_rate = d1["unknown"] / d1["total"] if d1["total"] else 0.0
+        unk_rate = d1["unknown"] / d1["decided"] if d1["decided"] else 0.0
         s = rate - TIMEOUT_W * to_rate - UNKNOWN_W * unk_rate
         lp = net.get("last_paid")
         if lp is None:
@@ -184,4 +189,5 @@ def describe(net: dict) -> str:
         return "không có số liệu mạng"
     rc, d1, d7 = net["recent"], net["d1"], net["d7"]
     return (f"gần nhất {rc['paid']}/{rc['decided']} PAID, 24h {d1['paid']}/{d1['decided']} "
-            f"(TO {d1['timeout']}, chờ {d1['pending']}, ?{d1['unknown']}), 7d {d7['paid']}/{d7['decided']}")
+            f"(TO {d1['timeout']}, không chốt {d1['unknown']}, hoàn {d1['unpaid']}), 7d {d7['paid']}/{d7['decided']}"
+            f", phủ {max(0, (int(time.time()) - int(net.get('oldest') or time.time())) // 3600)}h")
