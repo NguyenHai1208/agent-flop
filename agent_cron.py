@@ -5761,6 +5761,47 @@ DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
                       False: "https://gateway.devnet.flop.network/v1/models"}
 
 
+def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> None:
+    """Tự tìm miner mới (flop_direct.discover_miners) mỗi DISCOVER_EVERY_SEC; kết quả lưu trong state và đưa vào
+    FLOP_DIRECT_MINERS_EXTRA cho run_step. Chỉ đọc (info-proof công khai), không ký."""
+    import flop_direct
+    if not flop_direct.discover_on():
+        return
+    g = state.setdefault(flop_direct.KEY, {})
+    disc = g.get("discover") if isinstance(g.get("discover"), dict) else {}
+    model = flop_direct.discover_model()
+    if now - int(disc.get("at") or 0) >= flop_direct.DISCOVER_EVERY_SEC:
+        import flop_agent_claim
+        known = flop_direct.miners_config([])
+        rows = catalog_rows() if catalog_rows else None
+        cat = flop_direct.catalog_miners(rows, model)
+        found, st = flop_direct.discover_miners(
+            known, cat, model=model, genesis=flop_agent_claim.DEFAULT_GENESIS if testnet else "")
+        # Giữ miner đã tìm trước đây tới 3 chu kỳ dò mà không thấy lại (máy tạm tắt); trùng cấu hình thì bỏ.
+        keep = [x for x in (disc.get("miners") or []) if isinstance(x, list) and len(x) >= 3
+                and now - int(x[3] if len(x) > 3 else 0) <= 3 * flop_direct.DISCOVER_EVERY_SEC
+                and not any(fg_same(x[0], m["miner"]) for m in known)]
+        for m in found:
+            keep = [x for x in keep if not fg_same(x[0], m["miner"])] + [[m["miner"], m["endpoint"], m["model"], int(now)]]
+        disc = {"at": int(now), "miners": keep[-200:], "stats": st}
+        g["discover"] = disc
+        print(f"[direct] tự tìm miner: dò {st['probed']} endpoint lân cận, {st['answered']} trả lời, {st['ready']} sẵn sàng, "
+              f"{st['model']} chạy {model}, {st['catalog']} có giá trong catalog"
+              + ("" if cat is not None else " (không đọc được catalog — không lọc)")
+              + f" -> {st['new']} miner mới; đang dùng {len(keep)} miner tự tìm")
+    extra = [x for x in (disc.get("miners") or []) if isinstance(x, list) and len(x) >= 3]
+    if extra:
+        os.environ["FLOP_DIRECT_MINERS_EXTRA"] = "; ".join(f"{x[0]} {x[1]} {x[2]}" for x in extra)
+
+
+def fg_same(a, b) -> bool:
+    import flop_direct
+    try:
+        return flop_direct.fg.same_account(a, b)
+    except Exception:
+        return False
+
+
 def direct_catalog_rows(testnet: bool):
     """Danh sách model của catalog gateway (CLI dùng để nhận miner: price_sources). Lỗi -> ném."""
     url = os.environ.get("FLOP_DIRECT_CATALOG_URL", "").strip() or DIRECT_CATALOG_URL[bool(testnet)]
@@ -6260,6 +6301,14 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
                     print(f"[direct] không đọc được catalog gateway ({type(e).__name__}) — không lọc miner theo catalog")
                     _cat["rows"] = None
             return flop_direct.catalog_miners(_cat["rows"], model)
+
+        try:
+            def _cat_rows():
+                catalog("")                                   # nạp catalog gateway một lần (dùng chung với run_step)
+                return _cat.get("rows")
+            direct_discover(state, now, testnet, catalog_rows=_cat_rows)
+        except Exception as e:
+            print(f"[direct] tự tìm miner lỗi ({type(e).__name__}) — dùng danh sách đã có")
 
         try:
             # Chọn theo độ ổn định (mặc định): SilkNodes không tham gia xếp hạng.

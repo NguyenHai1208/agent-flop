@@ -5316,3 +5316,40 @@ def test_stable_select_does_not_open_unmeasured_miners(monkeypatch, three_miners
     cli = MultiCLI()
     step({}, cli, offers_fn=_any_offer, miner_history_fn=hist)
     assert cli.miners() == [M2]
+
+
+# --- tự tìm miner từ endpoint lân cận ------------------------------------------------------------------------------
+
+def test_sibling_endpoints_follow_numbered_host_patterns():
+    urls = fd.sibling_endpoints(["https://m98.mn.example.com", "https://m01-flop.q.example",
+                                 "https://s3.k4.flop.surf.example", "https://5-161-19-112.sslip.io",
+                                 "https://node.example.org", "https://flop-miner.tail8.ts.net:8443"])
+    assert "https://m0.mn.example.com" in urls and "https://m110.mn.example.com" in urls
+    assert "https://m111.mn.example.com" not in urls and "https://m98.mn.example.com" not in urls
+    assert "https://m02-flop.q.example" in urls and "https://m13-flop.q.example" in urls     # giữ số 0 đứng trước
+    assert "https://s15.k4.flop.surf.example" in urls
+    assert not any("sslip" in u or "ts.net" in u or "node.example.org" in u for u in urls)
+
+
+def test_discover_miners_keeps_ready_model_and_catalog_matches_only():
+    pk = lambda b: bytes([b]) * 32
+    addr = lambda b: fg.ss58_encode(pk(b))
+    answers = {
+        "https://m1.ex.com": {"ready": True, "account_id": pk(9).hex(), "model_identity": {"registry_model": "Qwen/Qwen3-14B"}},
+        "https://m3.ex.com": {"ready": True, "account_id": pk(10).hex(), "model_identity": {"registry_model": "Qwen/Qwen3-8B"}},
+        "https://m4.ex.com": {"ready": False, "account_id": pk(11).hex(), "model_identity": {"registry_model": "Qwen/Qwen3-14B"}},
+        "https://m5.ex.com": {"ready": True, "account_id": pk(12).hex(), "model_identity": {"registry_model": "qwen/qwen3-14b"}},
+    }
+    known = [{"miner": MINER, "endpoint": "https://m2.ex.com"}]
+    found, st = fd.discover_miners(known, [addr(9), addr(10), addr(11)], model="qwen/qwen3-14b",
+                                   probe=lambda u: answers.get(u))
+    assert [m["miner"] for m in found] == [addr(9)] and found[0]["endpoint"] == "https://m1.ex.com"
+    assert st["answered"] == 4 and st["ready"] == 3 and st["model"] == 2 and st["catalog"] == 1   # m5 không có giá
+
+
+def test_extra_miners_are_appended_after_configured_ones(monkeypatch, three_miners):
+    extra = fg.ss58_encode(bytes([9]) * 32)
+    monkeypatch.setenv("FLOP_DIRECT_MINERS_EXTRA", f"{extra} https://m9.example qwen/qwen3-14b; {M2} https://dup.example")
+    ms = fd.miners_config([])
+    assert [m["miner"] for m in ms][-1] == extra and len(ms) == 4
+    assert next(m for m in ms if m["miner"] == M2)["endpoint"] == "https://m2.example"      # mục cấu hình thắng

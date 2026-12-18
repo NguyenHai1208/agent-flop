@@ -402,11 +402,142 @@ def miners_config(errs: list) -> list:
             m = _miner_entry(miner, endpoint, model_d, hash_d, "FLOP_DIRECT_MINER", errs)
             if m:
                 out.append(m)
+    # Miner agent tự tìm (agent_cron đặt FLOP_DIRECT_MINERS_EXTRA): sau danh sách cấu hình, trùng thì giữ mục cấu hình.
+    for i, part in enumerate(p for p in re.split(r"[;,\n]+", _env("FLOP_DIRECT_MINERS_EXTRA")) if p.strip()):
+        f = part.split()
+        if len(f) >= 2:
+            m = _miner_entry(f[0], f[1], f[2] if len(f) > 2 else model_d, f[3] if len(f) > 3 else hash_d,
+                             f"FLOP_DIRECT_MINERS_EXTRA mục {i + 1}", [])
+            if m:
+                out.append(m)
     uniq = []
     for m in out:
         if not any(fg.same_account(m["miner"], u["miner"]) for u in uniq):
             uniq.append(m)
     return uniq
+
+
+# TỰ TÌM MINER (19/12): catalog gateway liệt kê ~470 ví miner qwen3-14b nhưng KHÔNG có endpoint (explorer cũng không),
+# trong khi agent chỉ biết ~65 endpoint ghi sẵn. Nhà vận hành đặt tên máy theo số (m98.mn.brilliantnodes.com,
+# s3.k45tv9j2.flop.surf.computer, antju7.5-am.fr, m01-flop.quantnode.xyz ...): dò các số lân cận của endpoint đã biết
+# bằng info-proof (POST công khai, không ký, như SDK làm trước khi mở kênh) -> địa chỉ miner + model + ready. Chỉ giữ
+# miner đúng model, sẵn sàng và có giá trong catalog gateway; miner mới vẫn phải qua bộ lọc nấc như mọi miner khác.
+DISCOVER_EVERY_SEC = 6 * 3600
+DISCOVER_EXTRA = 12            # dò tới (số lớn nhất đã biết + chừng này)
+DISCOVER_MAX_PER_TEMPLATE = 160
+DISCOVER_MAX_PROBES = 900
+DISCOVER_PARALLEL = 48
+DISCOVER_TIMEOUT_SEC = 4.0
+_DISCOVER_SKIP_HOST = re.compile(r"(^|\.)(sslip\.io|nip\.io|ts\.net)$|^\d+-\d+-\d+-\d+\.")
+
+
+def discover_on() -> bool:
+    return _env("FLOP_DIRECT_DISCOVER").lower() not in ("off", "0", "false", "no")
+
+
+def discover_model() -> str:
+    return (_env("FLOP_DIRECT_DISCOVER_MODEL") or "qwen/qwen3-14b").strip().lower()
+
+
+def sibling_endpoints(endpoints) -> list:
+    """Endpoint lân cận theo số trong NHÃN ĐẦU của tên máy (m98 -> m0..m110, giữ số chữ số 0 đứng trước, cổng, đuôi).
+    Bỏ tên máy kiểu IP (sslip.io ...) và ts.net. Không gồm endpoint đã biết."""
+    known = {str(e).rstrip("/").lower() for e in endpoints or ()}
+    tpl = {}
+    for e in endpoints or ():
+        mm = re.match(r"^https://([^/:\s]+)(:\d+)?/?$", str(e).strip())
+        if not mm:
+            continue
+        host, port = mm.group(1).lower(), mm.group(2) or ""
+        if _DISCOVER_SKIP_HOST.search(host):
+            continue
+        first, _, rest = host.partition(".")
+        nums = list(re.finditer(r"\d+", first))
+        if not nums or not rest:
+            continue
+        n = nums[-1]
+        pre, digits, suf = first[:n.start()], n.group(0), first[n.end():]
+        width = len(digits) if digits.startswith("0") and len(digits) > 1 else 0
+        key = (pre, width, suf, rest, port)
+        tpl[key] = max(tpl.get(key, 0), int(digits))
+    out = []
+    for (pre, width, suf, rest, port), hi in sorted(tpl.items()):
+        top = min(hi + DISCOVER_EXTRA, DISCOVER_MAX_PER_TEMPLATE - 1)
+        for i in range(0, top + 1):
+            num = str(i).zfill(width) if width else str(i)
+            url = f"https://{pre}{num}{suf}.{rest}{port}"
+            if url.lower() not in known:
+                out.append(url)
+    return out[:DISCOVER_MAX_PROBES]
+
+
+def info_proof(endpoint: str, timeout: float = DISCOVER_TIMEOUT_SEC):
+    """dict info-proof của endpoint (POST /session/info-proof, không theo redirect) hoặc None."""
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    body = json.dumps({"challenge": secrets.token_hex(32)}).encode()
+    req = urllib.request.Request(f"{endpoint}/session/info-proof", data=body, method="POST",
+                                 headers={"content-type": "application/json", "user-agent": "flop-direct"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+            if r.status != 200:
+                return None
+            d = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
+    except Exception:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def discover_miners(known: list, catalog_addrs, *, model: str, genesis: str = "", probe=None,
+                    budget_sec: float = 120.0, clock=time.monotonic) -> tuple:
+    """(miner mới [{miner, endpoint, model}], thống kê). `known` = danh sách miner đã cấu hình; `catalog_addrs` = ví có
+    giá cho `model` trong catalog gateway (None = không lọc theo catalog)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    probe = probe or info_proof
+    urls = sibling_endpoints([m.get("endpoint") for m in known if m.get("endpoint")])
+    stats = {"probed": 0, "answered": 0, "ready": 0, "model": 0, "catalog": 0, "new": 0}
+    found, t0 = [], clock()
+    with ThreadPoolExecutor(max_workers=DISCOVER_PARALLEL) as ex:
+        futs = {ex.submit(probe, u): u for u in urls}
+        for f in as_completed(futs):
+            stats["probed"] += 1
+            if clock() - t0 > budget_sec:
+                for x in futs:
+                    x.cancel()
+                break
+            try:
+                d = f.result()
+            except Exception:
+                d = None
+            if not isinstance(d, dict):
+                continue
+            stats["answered"] += 1
+            if d.get("ready") is not True:
+                continue
+            stats["ready"] += 1
+            if genesis and str(d.get("genesis_hash") or "").lower().removeprefix("0x") != genesis.lower().removeprefix("0x"):
+                continue
+            mi = d.get("model_identity") if isinstance(d.get("model_identity"), dict) else {}
+            got = str(mi.get("registry_model") or "").strip().lower()
+            if got != model:
+                continue
+            stats["model"] += 1
+            try:
+                pk = bytes.fromhex(str(d.get("account_id") or "").lower().removeprefix("0x"))
+                addr = fg.ss58_encode(pk)
+            except Exception:
+                continue
+            if catalog_addrs is not None and not any(fg.same_account(addr, x) for x in catalog_addrs):
+                continue
+            stats["catalog"] += 1
+            if any(fg.same_account(addr, m["miner"]) for m in known) or any(fg.same_account(addr, x["miner"]) for x in found):
+                continue
+            found.append({"miner": addr, "endpoint": futs[f].rstrip("/"), "model": model})
+    stats["new"] = len(found)
+    return found, stats
 
 
 def config() -> tuple:

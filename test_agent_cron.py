@@ -5045,3 +5045,21 @@ def test_pick_direct_rpc_skips_wrong_chain_and_logs_latency(monkeypatch):
     assert "sai chain" in logs[0] and "dự phòng good.example" in logs[0]
     assert logs[-1].startswith("[direct] kiểm RPC: wrong.example ") and "✗ (RPC sai chain" in logs[-1]
     assert "| good.example " in logs[-1] and logs[-1].endswith("✓")
+
+
+def test_direct_discover_runs_every_6h_and_exports_extra_miners(monkeypatch):
+    import flop_direct
+    calls = []
+    new = {"miner": flop_direct.fg.ss58_encode(bytes([9]) * 32), "endpoint": "https://m9.example", "model": "qwen/qwen3-14b"}
+    monkeypatch.setattr(flop_direct, "discover_miners",
+                        lambda known, cat, **kw: calls.append(cat) or ([new], {"probed": 5, "answered": 2, "ready": 2,
+                                                                             "model": 1, "catalog": 1, "new": 1}))
+    monkeypatch.delenv("FLOP_DIRECT_MINERS_EXTRA", raising=False)
+    state = {}
+    ac.direct_discover(state, 1_800_000_000, True, catalog_rows=lambda: None)
+    assert len(calls) == 1 and new["miner"] in __import__('os').environ["FLOP_DIRECT_MINERS_EXTRA"]
+    ac.direct_discover(state, 1_800_000_000 + 3600, True, catalog_rows=lambda: None)
+    assert len(calls) == 1                                                   # chưa tới 6 giờ: không dò lại
+    ac.direct_discover(state, 1_800_000_000 + 7 * 3600, True, catalog_rows=lambda: None)
+    assert len(calls) == 2 and len(state[flop_direct.KEY]["discover"]["miners"]) == 1
+    __import__('os').environ.pop("FLOP_DIRECT_MINERS_EXTRA", None)
