@@ -2610,7 +2610,7 @@ def _int_env(name: str, default: int, lo: int, hi: int) -> int:
 def mt_turns() -> int:
     """FLOP_DIRECT_MT_TURNS: số lượt tối đa trong một kênh (mặc định 5). Một lượt hỏng là SDK bỏ dở cả kênh (miner
     không được trả); 18/12 hai kênh 10 lượt hỏng ở lượt 9 và 10, m02 hỏng ở lượt 6 -> kênh ngắn hơn, đóng hợp tác chắc hơn."""
-    return _int_env("FLOP_DIRECT_MT_TURNS", 5, 1, 100)
+    return _int_env("FLOP_DIRECT_MT_TURNS", 3, 1, 100)
 
 
 def mt_keep_turns() -> int:

@@ -4638,7 +4638,7 @@ def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
         assert cmd[cmd.index(opt) + 1] == "1"
     assert cmd[cmd.index("--max-tokens") + 1] == "2048" and cmd[cmd.index("--indexer") + 1].startswith("http://127.0.0.1:")
     assert "--network" in cmd and cmd[cmd.index("--network", cmd.index("--network") + 1) + 1] == "testnet"
-    assert env["FLOP_MT_TURNS"] == "5" and env["FLOP_MT_MAX_TOKENS"] == "2048" and env["PATH"].startswith("/work/bin:") and env["HOME"].startswith("/work/home/mt-")
+    assert env["FLOP_MT_TURNS"] == "3" and env["FLOP_MT_MAX_TOKENS"] == "2048" and env["PATH"].startswith("/work/bin:") and env["HOME"].startswith("/work/home/mt-")
     assert env["FLOP_MT_GUARD"] == "1" and "--import=/work/flop_fee_ceiling.mjs" in env["NODE_OPTIONS"]
     assert env["FLOP_MT_MAX_SEC"] == "600" and "MT_NODE_IMPORT" not in env
     assert not any("chmod" in c["cmd"] for c in cli.calls)                # SDK đòi thư mục ví 0700
@@ -4774,7 +4774,7 @@ def test_multiturn_config_goes_into_home_since_launch_drops_custom_env(monkeypat
             return super().__call__(cmd, env, timeout)
 
     step({}, Peek(), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
-    assert seen["max_tokens"] == 1024 and seen["turns"] == 5 and seen["ctx_chars"] == 16000
+    assert seen["max_tokens"] == 1024 and seen["turns"] == 3 and seen["ctx_chars"] == 16000
     assert seen["prompts"].startswith("/work/prompts-mt-")
 
 
