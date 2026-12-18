@@ -421,7 +421,7 @@ def miners_config(errs: list) -> list:
 # trong khi agent chỉ biết ~65 endpoint ghi sẵn. Nhà vận hành đặt tên máy theo số (m98.mn.brilliantnodes.com,
 # s3.k45tv9j2.flop.surf.computer, antju7.5-am.fr, m01-flop.quantnode.xyz ...): dò các số lân cận của endpoint đã biết
 # bằng info-proof (POST công khai, không ký, như SDK làm trước khi mở kênh) -> địa chỉ miner + model + ready. Chỉ giữ
-# miner đúng model, sẵn sàng và có giá trong catalog gateway; miner mới vẫn phải qua bộ lọc nấc như mọi miner khác.
+# miner đúng model và sẵn sàng; catalog gateway lọc sau trong run_step (có nhớ 24h); miner mới vẫn phải qua bộ lọc nấc.
 DISCOVER_EVERY_SEC = 6 * 3600
 DISCOVER_EXTRA = 12            # dò tới (số lớn nhất đã biết + chừng này)
 DISCOVER_MAX_PER_TEMPLATE = 160
@@ -492,7 +492,7 @@ def info_proof(endpoint: str, timeout: float = DISCOVER_TIMEOUT_SEC):
 
 
 def discover_miners(known: list, catalog_addrs, *, model: str, genesis: str = "", probe=None,
-                    budget_sec: float = 120.0, clock=time.monotonic) -> tuple:
+                    budget_sec: float = 120.0, clock=time.monotonic, require_catalog: bool = False) -> tuple:
     """(miner mới [{miner, endpoint, model}], thống kê). `known` = danh sách miner đã cấu hình; `catalog_addrs` = ví có
     giá cho `model` trong catalog gateway (None = không lọc theo catalog)."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -530,9 +530,14 @@ def discover_miners(known: list, catalog_addrs, *, model: str, genesis: str = ""
                 addr = fg.ss58_encode(pk)
             except Exception:
                 continue
-            if catalog_addrs is not None and not any(fg.same_account(addr, x) for x in catalog_addrs):
+            in_cat = catalog_addrs is None or any(fg.same_account(addr, x) for x in catalog_addrs)
+            if in_cat:
+                stats["catalog"] += 1
+            elif require_catalog:
+                # Catalog là ảnh chụp ~2 phút (giá hết hạn nhanh): một lần vắng không có nghĩa miner bị loại — mặc định
+                # vẫn giữ, run_step chỉ bỏ miner vắng catalog suốt CATALOG_SEEN_SEC (19/12: 111 miner đúng model, 31 có
+                # mặt trong một lần đọc).
                 continue
-            stats["catalog"] += 1
             if any(fg.same_account(addr, m["miner"]) for m in known) or any(fg.same_account(addr, x["miner"]) for x in found):
                 continue
             found.append({"miner": addr, "endpoint": futs[f].rstrip("/"), "model": model})

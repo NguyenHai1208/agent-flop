@@ -5761,6 +5761,9 @@ DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
                       False: "https://gateway.devnet.flop.network/v1/models"}
 
 
+DISCOVER_VERSION = 2          # đổi cách lọc -> dò lại ngay ở lượt sau (2: không bỏ miner vắng một lần đọc catalog)
+
+
 def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> None:
     """Tự tìm miner mới (flop_direct.discover_miners) mỗi DISCOVER_EVERY_SEC; kết quả lưu trong state và đưa vào
     FLOP_DIRECT_MINERS_EXTRA cho run_step. Chỉ đọc (info-proof công khai), không ký."""
@@ -5770,7 +5773,7 @@ def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> 
     g = state.setdefault(flop_direct.KEY, {})
     disc = g.get("discover") if isinstance(g.get("discover"), dict) else {}
     model = flop_direct.discover_model()
-    if now - int(disc.get("at") or 0) >= flop_direct.DISCOVER_EVERY_SEC:
+    if now - int(disc.get("at") or 0) >= flop_direct.DISCOVER_EVERY_SEC or disc.get("v") != DISCOVER_VERSION:
         import flop_agent_claim
         known = flop_direct.miners_config([])
         rows = catalog_rows() if catalog_rows else None
@@ -5783,11 +5786,11 @@ def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> 
                 and not any(fg_same(x[0], m["miner"]) for m in known)]
         for m in found:
             keep = [x for x in keep if not fg_same(x[0], m["miner"])] + [[m["miner"], m["endpoint"], m["model"], int(now)]]
-        disc = {"at": int(now), "miners": keep[-200:], "stats": st}
+        disc = {"at": int(now), "miners": keep[-200:], "stats": st, "v": DISCOVER_VERSION}
         g["discover"] = disc
         print(f"[direct] tự tìm miner: dò {st['probed']} endpoint lân cận, {st['answered']} trả lời, {st['ready']} sẵn sàng, "
               f"{st['model']} chạy {model}, {st['catalog']} có giá trong catalog"
-              + ("" if cat is not None else " (không đọc được catalog — không lọc)")
+              + ("" if cat is not None else " (không đọc được catalog)")
               + f" -> {st['new']} miner mới; đang dùng {len(keep)} miner tự tìm")
     extra = [x for x in (disc.get("miners") or []) if isinstance(x, list) and len(x) >= 3]
     if extra:

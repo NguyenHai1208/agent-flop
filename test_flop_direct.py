@@ -5343,8 +5343,11 @@ def test_discover_miners_keeps_ready_model_and_catalog_matches_only():
     known = [{"miner": MINER, "endpoint": "https://m2.ex.com"}]
     found, st = fd.discover_miners(known, [addr(9), addr(10), addr(11)], model="qwen/qwen3-14b",
                                    probe=lambda u: answers.get(u))
+    assert sorted(m["miner"] for m in found) == sorted([addr(9), addr(12)])     # vắng catalog một lần vẫn giữ
+    assert st["answered"] == 4 and st["ready"] == 3 and st["model"] == 2 and st["catalog"] == 1
+    found, _ = fd.discover_miners(known, [addr(9)], model="qwen/qwen3-14b", probe=lambda u: answers.get(u),
+                                  require_catalog=True)
     assert [m["miner"] for m in found] == [addr(9)] and found[0]["endpoint"] == "https://m1.ex.com"
-    assert st["answered"] == 4 and st["ready"] == 3 and st["model"] == 2 and st["catalog"] == 1   # m5 không có giá
 
 
 def test_extra_miners_are_appended_after_configured_ones(monkeypatch, three_miners):
