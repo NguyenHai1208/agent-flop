@@ -1190,7 +1190,7 @@ _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", 
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
-                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame")
+                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 
 
@@ -2338,6 +2338,8 @@ def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int,
                    "--indexer", indexer]
 
 
+MT_SINCE_TS = 1797534000            # 17/12 19:00Z: bật kênh nhiều lượt; kênh "force" mở từ đó là kênh nhiều lượt ghi nhầm
+MT_UNTIL_TS = 1797595200            # 18/12 12:00Z: từ đây kênh nhiều lượt mang cờ "mt"
 MT_ORPHAN_ERR = "kênh nhiều lượt bị bỏ dở — chờ hết hạn để lấy lại cọc"
 STUCK_OPEN_SEC = 2 * 3600          # kênh còn khoá (LOCKED) quá chừng này: coi như bỏ dở, lấy lại cọc, không chiếm chỗ chờ
 STUCK_RETRY_SEC = 30 * 60
@@ -3057,6 +3059,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             age = now - int(p.get("ts") or now)
             if kind == "posted" and not p.get("force"):
                 p = {**p, "force": True}            # explorer cho thấy settle cưỡng bức (kênh mồ côi / khôi phục từ KV)
+            if (p.get("force") and kind == "open" and age >= STUCK_OPEN_SEC and not p.get("fin_tx")
+                    and (p.get("mt") or MT_SINCE_TS <= int(p.get("ts") or 0) < MT_UNTIL_TS)):
+                # Cờ "force" mà kênh vẫn LOCKED nhiều giờ (chưa ai gửi settle): không phải settle cưỡng bức đang chờ
+                # cửa sổ tranh chấp. 18/12: kênh nhiều lượt bị bỏ dở được ghi nhầm "force" (đóng không hợp tác) ->
+                # nằm chờ 7 ngày, không lấy lại cọc, chiếm hết chỗ chờ. Bỏ cờ, xử như kênh kẹt.
+                p = {k: v for k, v in p.items() if k != "force"}
             if p.get("force"):
                 # Settle cưỡng bức: chờ cửa sổ tranh chấp 7 ngày là BÌNH THƯỜNG — không báo "kẹt" sau 6 giờ.
                 if p.get("fin_tx"):
@@ -3583,7 +3591,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 return "break"
             rec = {"channel": ch, "ts": now, "network": network, "miner": m["miner"], "model": m["model"],
                    "settle_tx": str(res.get("settle_tx") or "")[:80], "max_flop": max_flop}
-            if res.get("cooperative") is False:
+            if res.get("cooperative") is False and not res.get("multiturn"):
                 rec["force"] = True              # chờ cửa sổ tranh chấp rồi tự finalize
             if plan:
                 rec.update(model_hash=plan["model_hash"], ptok=plan["ptok"], gn_est=plan["gn_est"])
@@ -3619,6 +3627,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # hạn kênh ("run with --recover after their window"). Đánh dấu lỗi để bước lấy lại escrow xử lý và để nó
             # không chiếm chỗ FLOP_DIRECT_MAX_PENDING (18/12: 20 kênh LOCKED nhiều giờ, agent ngừng mở phiên).
             states = list(res.get("states") or [])
+            if res.get("multiturn"):
+                rec["mt"] = True
             if res.get("multiturn") and states and states[0] == "orphaned":
                 rec["error"] = MT_ORPHAN_ERR
             g["pending"] = g["pending"] + [rec]
