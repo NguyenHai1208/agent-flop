@@ -2967,6 +2967,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     # 1) Đối soát kênh đã mở ở các lượt trước.
     keep = []
+    _seen_kind = {}
     _refunds = {}
 
     def refunded_by_wallet(cid):
@@ -3003,6 +3004,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             keep.append(p)
             continue
         kind, amount = classify_channel(info, addr)
+        _seen_kind[str(p.get("channel"))] = (kind, str((info or {}).get("status") or "-"),
+                                             str((info or {}).get("paymentStatus") or "-"))
         if kind == "missing" and p.get("error") and own_txs_fn is not None and refunded_by_wallet(p["channel"]):
             kind = "refunded"                          # force-open hết hạn, ví đã tự lấy lại escrow (explorer xoá kênh)
             log(f"[direct] kênh lỗi {p['channel'][:12]}… đã được ví hoàn (expireForceOpen) — gỡ chặn miner "
@@ -3221,6 +3224,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         log(f"[direct] {len(waiting_index)} kênh chờ explorer; cũ nhất: "
             + ", ".join(f"{str(p.get('channel'))[:10]}… {(now - int(p.get('ts') or now)) // 60}p"
                         f" thử lấy cọc {int(p.get('rec_tries') or 0)}" + (" đã gửi" if p.get("rec_tx") else "")
+                        + (" [{}/{}/{}]".format(*_seen_kind[str(p.get("channel"))])
+                           if str(p.get("channel")) in _seen_kind else " [chưa đọc]")
+                        + (" force" if p.get("force") else "")
                         for p in old))
         return done("pending", reason=(f"{len(waiting_index)} kênh chờ explorer ghi nhận (>= FLOP_DIRECT_MAX_PENDING) "
                                        "— không mở thêm"))
