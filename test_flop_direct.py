@@ -5234,3 +5234,20 @@ def test_own_select_mode_keeps_the_old_ordering(monkeypatch, three_miners):
     logs = []
     step({}, MultiCLI(), log=logs.append, miner_history_fn=lambda a: [])
     assert any("chọn theo kết quả của ví" in x for x in logs) and not any("xếp hạng ổn định" in x for x in logs)
+
+
+def test_stable_select_puts_unmeasured_miners_after_measured_ones(monkeypatch, three_miners):
+    # Miner chưa có số liệu mạng (explorer lỗi giữa chừng) không được vượt miner đã đo dù điểm mặc định cao hơn.
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    rows = [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 8 * 3600 - i) * 1000,
+             "paymentStatus": "PAID" if i % 5 > 1 else "REFUNDED", "status": "settled" if i % 5 > 1 else "refunded",
+             "observationHead": "finalized"} for i in range(30)]
+
+    def hist(a):
+        if a == M2:
+            return rows
+        raise RuntimeError("explorer lỗi với miner này")
+    logs = []
+    step({}, MultiCLI(), log=logs.append, miner_history_fn=hist)
+    line = next(x for x in logs if "xếp hạng ổn định" in x)
+    assert line.index(M2[:8]) < min(line.index(MINER[:8]), line.index(M3[:8])), line

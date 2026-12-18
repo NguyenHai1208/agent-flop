@@ -2045,6 +2045,7 @@ def own_select_on() -> bool:
 # SilkNodes/FLOP 24h không tham gia xếp hạng. "own" = cách cũ (nhóm ưu tiên + kết quả của ví).
 STAB_REFRESH_SEC = 3600
 STAB_REFRESH_MAX = 8
+STAB_REFRESH_COLD = 24          # miner CHƯA có số liệu mạng (lượt đầu / sau 6h): làm mới nhiều hơn để xếp hạng đủ
 STAB_MAX_AGE_SEC = 6 * 3600
 
 
@@ -3929,20 +3930,30 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         import miner_stability
         stale = sorted((m for m in rr if now - int((mstate(m).get("stab") or {}).get("at") or 0) >= STAB_REFRESH_SEC),
                        key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
-        fresh_n = 0
+        fresh_n, errs = 0, 0
         if miner_history_fn is not None:
-            for m in stale[:STAB_REFRESH_MAX]:
+            cold = sum(1 for m in stale if _stab_net(m) is None)
+            for m in stale[:max(STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
                 if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
                     break
                 try:
                     rows = miner_history_fn(m["miner"])
                 except Exception:
-                    _explorer["down"] = True
-                    break
+                    # Lỗi của MỘT miner (dry run 18/12: 6/65 miner explorer trả lỗi) không dừng cả lượt làm mới;
+                    # 3 lỗi liền nhau mới coi explorer sập.
+                    errs += 1
+                    if errs >= 3:
+                        _explorer["down"] = True
+                        break
+                    continue
+                errs = 0
                 mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(rows, now)}
                 fresh_n += 1
         _stab_cache.clear()
-        rr.sort(key=lambda m: (1 if _stab_score(m)["excl"] else 0, -_stab_score(m)["score"]))
+        # Miner chưa có số liệu mạng (chưa kịp đọc / explorer lỗi) xếp SAU mọi miner đã đo mà không bị loại: điểm mặc định
+        # 0.5 không được vượt miner đã chứng minh (lượt 20:25 18/12: 4 miner chưa đo đứng top 5).
+        rr.sort(key=lambda m: (1 if _stab_score(m)["excl"] else 0, 1 if _stab_net(m) is None else 0,
+                               -_stab_score(m)["score"]))
         top = [m for m in rr if not _stab_score(m)["excl"]]
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật): "
             + ", ".join(f"{m['miner'][:8]}… {_stab_score(m)['score']:.2f}"
