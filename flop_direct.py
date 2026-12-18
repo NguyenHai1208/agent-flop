@@ -1167,7 +1167,7 @@ _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", 
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
-                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final")
+                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 
 
@@ -2110,8 +2110,9 @@ def _close_refunded(g: dict, ms: dict, p: dict, now: int, escrow=None) -> None:
     st["refunded"] = int(st.get("refunded") or 0) + 1
     g["stats"] = st
     _release_session_hold(ms, p)
-    own_note(ms, p.get("miner"), False, now)
-    if not p.get("error"):
+    if not p.get("no_blame"):
+        own_note(ms, p.get("miner"), False, now)
+    if not p.get("error") and not p.get("no_blame"):
         # Kênh phiên đã báo "xong" mà rốt cuộc bị hoàn. Kênh LỖI / mồ côi đã được đếm lúc phiên thất bại — không đếm lại.
         breaker_fail(g, p.get("miner"), f"kênh {str(p.get('channel') or '')[:12]}… bị hoàn (không PAID)", now)
     _mark_done(g, p["channel"])
@@ -3544,9 +3545,18 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 rec["completion_tokens"] = int(str(res.get("completion_tokens")))
             except (TypeError, ValueError):
                 pass
+            terr = str(res.get("turn_error") or "")
+            if res.get("multiturn") and not res.get("turns") and "finalized head is" in terr:
+                # SDK từ chối gửi lượt vì RPC của MÌNH trễ (finalized head cũ hơn giới hạn): không phải lỗi miner.
+                rec["no_blame"] = True
+                g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
+                log(f"[direct] RPC trễ (finalized head quá cũ) — lượt 1 với miner {m['miner'][:8]}… không gửi được; "
+                    f"không tính lỗi cho miner, nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
             # Escrow đã trả (settle hợp tác trả CẢ escrow) mà không có câu trả lời: 0 token, hoặc CLI có trường
             # `reply` mà rỗng. Đếm liên tiếp theo miner; tới EMPTY_STREAK_MAX thì ngừng miner đó EMPTY_HOLD_SEC.
-            if rec.get("completion_tokens") == 0 or ("reply" in res and not str(res.get("reply") or "").strip()):
+            if rec.get("no_blame"):
+                pass
+            elif rec.get("completion_tokens") == 0 or ("reply" in res and not str(res.get("reply") or "").strip()):
                 rec["empty"] = True
                 st["empty_streak"] = int(st.get("empty_streak") or 0) + 1
                 out["empty_sessions"] = int(out.get("empty_sessions") or 0) + 1

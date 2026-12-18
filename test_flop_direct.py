@@ -4804,3 +4804,26 @@ def test_one_time_reset_clears_miners_benched_by_the_config_bug():
     step(st, cli)
     assert st[fd.KEY]["mt_cfg_reset"] == fd.MT_CFG_RESET_TAG
     assert cli.sessions()                                   # miner dùng lại được ngay
+
+
+def test_stale_rpc_head_on_turn_one_is_not_blamed_on_the_miner(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    stale = ('turn 1: HTTP 422 {"error":{"type":"api_error","message":"FLOP turn failed: the RPC node\'s finalized '
+             'head is 20.119 s old (limit 16 s)"}}')
+
+    class Stale(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                rc, so, se = super().__call__(cmd, env, timeout)
+                return rc, json.dumps({"mt": 1, "ev": "done", "turns": 0, "error": stale}), se
+            return super().__call__(cmd, env, timeout)
+
+    logs, st = [], {}
+    step(st, Stale(turns=0), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+    g = st[fd.KEY]
+    assert g["wait_why"] == "rpc finalized head stale"
+    assert not mst(st).get("empty_streak") and any(p.get("no_blame") for p in g["pending"])
+    ms = {fd._mkey(MINER): {}}
+    fd._close_refunded(g, ms, next(p for p in g["pending"] if p.get("no_blame")), NOW)
+    assert "own_hist" not in ms[fd._mkey(MINER)]
