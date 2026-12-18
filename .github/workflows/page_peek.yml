@@ -10,6 +10,10 @@ on:
         description: 'Đường dẫn API thêm (cách nhau dấu cách), tải và in JSON'
         required: false
         default: ''
+      grep:
+        description: 'Regex tìm trong HTML (đã bỏ escape), in kèm ngữ cảnh'
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -21,6 +25,7 @@ jobs:
         env:
           URL: ${{ inputs.url }}
           API: ${{ inputs.api }}
+          GREP: ${{ inputs.grep }}
         run: |
           set +e
           curl -sSL -m 30 -A "Mozilla/5.0" -o page.html -w "HTTP %{http_code} %{size_download}B\n" "$URL"
@@ -45,6 +50,15 @@ jobs:
               seen.add(a)
               print(a, "||", re.sub(r"\s+", " ", h[max(0, m.start() - 300):m.end() + 900])[:1200])
           print("total", len(seen))
+          import os, json as _j
+          pat = os.environ.get("GREP") or ""
+          if pat:
+              print("== grep", pat)
+              h2 = h.replace("\\u0026", "&").replace("\\n", " ")
+              for i, m in enumerate(re.finditer(pat, h2)):
+                  if i >= 300:
+                      break
+                  print("G |", re.sub(r"\s+", " ", h2[max(0, m.start() - 200):m.end() + 600]))
           print("== rows")
           heads = re.findall(r"<th[^>]*>(.*?)</th>", h, re.S)
           print("HEAD |", " | ".join(re.sub(r"<[^>]+>", "", x).strip() for x in heads[:30]))
