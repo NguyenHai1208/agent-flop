@@ -489,7 +489,7 @@ jobs:
           # 09/12: 0.5 — phí mạng từng vọt lên 1.78-2.28 FLOP (05-06/12); chừa dư để giao dịch hoàn cọc (timeout) của phiên
           # ~10 FLOP vẫn trả được phí khi miner hỏng. Phiên dồn số dư còn ~9.65 FLOP thay vì ~9.99.
           FLOP_DIRECT_MAX_FEE_MULTIPLIER: ${{ vars.FLOP_DIRECT_MAX_FEE_MULTIPLIER || '100' }}
-          FLOP_DIRECT_TURN_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_TURN_TIMEOUT_MS || '600000' }}
+          FLOP_DIRECT_TURN_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_TURN_TIMEOUT_MS || '300000' }}
           # 17/12: MỘT kênh nhiều lượt nối tiếp ngữ cảnh (flop launch --pay wallet + tools/mt_agent.mjs) thay cho
           # `session run` một lượt. off = như cũ. Dừng mở lượt mới sau MT_MAX_SEC giây (ngắn = ít gặp WS đứt giữa kênh).
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}

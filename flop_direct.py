@@ -1495,14 +1495,15 @@ LONG_MIN_TOKENS = 1024     # đề dài mà miner chỉ kịp ít hơn chừng n
 
 
 def turn_timeout_ms() -> int:
-    """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 600000 từ 16/12: 8192 token trả lời có thể mất vài phút; trước là 180000): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
+    """FLOP_DIRECT_TURN_TIMEOUT_MS (mặc định 300000 từ 19/12 — 18/12: 102 lượt 1024 token, trung vị 57 s, p90 173 s, tối đa
+    242 s; 600000 để miner treo giữ kênh 10 phút): thời gian CLI chờ miner trả lời mỗi lượt hỏi. SDK cố định 60 000 ms
     (DEFAULT_TURN_TIMEOUT_MS, CLI không có tham số) -> miner bận nhận cọc lớn hay hỏng 'turn 0 timed out after 60000ms'.
     Vá ở MỌI phiên qua hook NODE_OPTIONS. 0 hoặc 60000 = để nguyên SDK. Kẹp 60000..600000."""
-    v = _env("FLOP_DIRECT_TURN_TIMEOUT_MS") or "600000"
+    v = _env("FLOP_DIRECT_TURN_TIMEOUT_MS") or "300000"
     try:
         n = int(float(v))
     except ValueError:
-        return 600000
+        return 300000
     return 0 if n in (0, 60000) else max(60000, min(600000, n))
 
 
@@ -2666,7 +2667,9 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
     # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
     mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": mt_max_sec(),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
-              "keep_turns": mt_keep_turns()}
+              "keep_turns": mt_keep_turns(),
+              # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
+              "turn_ms": (turn_timeout_ms() or 60000) + 30000}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root

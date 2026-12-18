@@ -4077,7 +4077,7 @@ def test_fee_ceiling_defaults_to_80x_and_reaches_the_session_run(monkeypatch, th
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
     first, second = cli.sessions()[0]["env"], cli.sessions()[1]["env"]
     assert "FLOP_MAX_FEE_MULTIPLIER" not in first                       # lần đầu: trần phí 50x như trước
-    assert first["FLOP_TURN_TIMEOUT_MS"] == "600000" and second["FLOP_TURN_TIMEOUT_MS"] == "600000"
+    assert first["FLOP_TURN_TIMEOUT_MS"] == "300000" and second["FLOP_TURN_TIMEOUT_MS"] == "300000"
     assert second["NODE_OPTIONS"] == "--import=/work/" + fd.FEE_HOOK_FILE and second["FLOP_MAX_FEE_MULTIPLIER"] == "80"
     assert r["opened"] == 1 and len(cli.sessions()) == 2 and any("SDK nâng trần" in x for x in logs)
     cmd = cli.sessions()[0]["cmd"]
@@ -4092,7 +4092,7 @@ def test_normal_fee_runs_the_cli_without_the_sdk_patch(monkeypatch, three_miners
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
     env = cli.sessions()[0]["env"]
     assert r["opened"] == 1 and len(cli.sessions()) == 1 and "FLOP_MAX_FEE_MULTIPLIER" not in env
-    assert env["FLOP_TURN_TIMEOUT_MS"] == "600000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 600 s
+    assert env["FLOP_TURN_TIMEOUT_MS"] == "300000" and env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)   # mọi phiên: chờ lượt 300 s
 
 
 def test_every_session_runs_the_patched_sdk_by_default(monkeypatch, three_miners):
@@ -4102,7 +4102,7 @@ def test_every_session_runs_the_patched_sdk_by_default(monkeypatch, three_miners
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3))
     env = cli.sessions()[0]["env"]
     assert r["opened"] == 1 and len(cli.sessions()) == 1
-    assert env["FLOP_MAX_FEE_MULTIPLIER"] == "80" and env["FLOP_TURN_TIMEOUT_MS"] == "600000"
+    assert env["FLOP_MAX_FEE_MULTIPLIER"] == "80" and env["FLOP_TURN_TIMEOUT_MS"] == "300000"
     assert env["NODE_OPTIONS"].endswith(fd.FEE_HOOK_FILE)
 
 
@@ -4544,7 +4544,7 @@ def test_long_prompt_reaches_the_cli_and_slow_miners_are_skipped(monkeypatch):
 
 
 def test_prompt_max_chars_and_turn_timeout_defaults(monkeypatch):
-    assert fd.prompt_max_chars() == 24000 and fd.turn_timeout_ms() == 600000
+    assert fd.prompt_max_chars() == 24000 and fd.turn_timeout_ms() == 300000
     monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "999999")
     assert fd.prompt_max_chars() == 60000
 
