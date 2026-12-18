@@ -5,16 +5,27 @@
 // rồi thoát để CLI đóng kênh và settle. Không đọc bí mật nào ngoài token proxy cục bộ CLI cấp cho tiến trình con.
 import fs from "node:fs";
 
+// `flop launch` chỉ chuyển cho tiến trình con các biến trong danh sách cho phép (FLOP_MT_* bị bỏ): agent Python ghi
+// cấu hình vào $HOME/mt.json. Biến môi trường chỉ còn là dự phòng (chạy tay).
+let cfg = {};
+try {
+  cfg = JSON.parse(fs.readFileSync(`${process.env.HOME || "."}/mt.json`, "utf8")) || {};
+} catch (e) {
+  cfg = {};
+}
+const pick = (key, envName, dflt) => String(cfg[key] ?? process.env[envName] ?? dflt);
 const base = (process.env.ANTHROPIC_BASE_URL || "").replace(/\/$/, "");
 const token = process.env.ANTHROPIC_AUTH_TOKEN || "";
 const model = process.env.ANTHROPIC_MODEL || "";
-const turns = Math.max(1, Math.min(200, parseInt(process.env.FLOP_MT_TURNS || "15", 10) || 15));
-const maxTokens = Math.max(16, Math.min(8192, parseInt(process.env.FLOP_MT_MAX_TOKENS || "2048", 10) || 2048));
-const ctxChars = Math.max(4000, Math.min(200000, parseInt(process.env.FLOP_MT_CTX_CHARS || "40000", 10) || 40000));
-const turnMs = Math.max(30000, Math.min(900000, parseInt(process.env.FLOP_MT_TURN_MS || "600000", 10) || 600000));
-const promptsFile = process.env.FLOP_MT_PROMPTS || "";
+const turns = Math.max(1, Math.min(200, parseInt(pick("turns", "FLOP_MT_TURNS", "10"), 10) || 10));
+// CLI tự đặt CLAUDE_CODE_MAX_OUTPUT_TOKENS = mức model/kênh cho phép: không xin quá mức đó (proxy từ chối HTTP 400).
+const capTokens = parseInt(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS || "0", 10) || 8192;
+const maxTokens = Math.max(16, Math.min(8192, capTokens, parseInt(pick("max_tokens", "FLOP_MT_MAX_TOKENS", "1024"), 10) || 1024));
+const ctxChars = Math.max(4000, Math.min(200000, parseInt(pick("ctx_chars", "FLOP_MT_CTX_CHARS", "16000"), 10) || 16000));
+const turnMs = Math.max(30000, Math.min(900000, parseInt(pick("turn_ms", "FLOP_MT_TURN_MS", "600000"), 10) || 600000));
+const promptsFile = pick("prompts", "FLOP_MT_PROMPTS", "");
 // Không bắt đầu lượt mới sau chừng này giây: quá hạn kênh (offer ~1200 block) thì SDK mở kênh MỚI để chạy tiếp.
-const maxSec = Math.max(60, Math.min(7200, parseInt(process.env.FLOP_MT_MAX_SEC || "1500", 10) || 1500));
+const maxSec = Math.max(60, Math.min(7200, parseInt(pick("max_sec", "FLOP_MT_MAX_SEC", "1200"), 10) || 1200));
 const started = Date.now();
 
 function out(obj) {

@@ -1162,7 +1162,7 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212")
+                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens")
@@ -1176,7 +1176,7 @@ _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 _WALLET_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
                  "unknown_day", "fail_streak", "own_ok", "own_fail", "own_hist", "sessions", "last_used", "own_opens")
 # Trường cấp trên KHÔNG gắn với ví — giữ khi đổi ví.
-_WALLET_KEEP = ("rev", "image", "breaker_reset_seen", "gnpt", "prompt_idx", "miner_idx")
+_WALLET_KEEP = ("rev", "image", "breaker_reset_seen", "gnpt", "prompt_idx", "miner_idx", "mt_cfg_reset")
 
 
 def rebind_wallet(g: dict, addr: str, log=print) -> dict:
@@ -2313,6 +2313,11 @@ def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int,
                    "--indexer", indexer]
 
 
+_AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows at most")
+AGENT_REQ_BACKOFF_SEC = 30 * 60
+MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
+
+
 def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
@@ -2326,6 +2331,13 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
     pf = f"prompts-{name}.json"
     with open(os.path.join(work, pf), "w") as f:
         json.dump([str(x) for x in prompts], f)
+    # `flop launch` chỉ chuyển cho tiến trình con các biến trong danh sách cho phép (PATH, HOME, LANG...): FLOP_MT_* bị
+    # bỏ, agent con chạy với mặc định (15 lượt, 2048 token, ngữ cảnh 40 000) -> 18/12 mọi kênh qwen3-14b hỏng ngay lượt 1
+    # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
+    mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": mt_max_sec(),
+              "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}"}
+    with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
+        json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
         for d in dirs:
             try:
@@ -2740,6 +2752,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     ms = {k: dict(v) for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
     # Miner bị nghỉ vì SDK của CHÍNH MÌNH không nhận runtime chain (trước khi có nhánh cli_outdated, 30/11 07:17Z): không
     # phải lỗi miner -> gỡ nghỉ, chuỗi lỗi và mốc "lỗi gần nhất".
+    # 18/12: agent con của kênh nhiều lượt không nhận cấu hình (CLI bỏ biến FLOP_MT_*), xin 2048 token -> proxy từ chối,
+    # agent ghi "session failed" cho ~15 miner và tạm bỏ chúng. Không phải lỗi miner: gỡ một lần.
+    if g.get("mt_cfg_reset") != MT_CFG_RESET_TAG:
+        g["mt_cfg_reset"] = MT_CFG_RESET_TAG
+        for st_m in ms.values():
+            if str(st_m.get("wait_why") or "") == "session failed" or int(st_m.get("own_fail") or 0) >= 1797552000:
+                for f in ("wait_until", "wait_why", "fail_streak", "own_fail"):
+                    st_m.pop(f, None)
     for st_m in ms.values():
         if str(st_m.get("wait_why") or "") == "RUNTIME_INCOMPATIBLE":
             for f in ("wait_until", "wait_why", "fail_streak", "own_fail"):
@@ -3662,6 +3682,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"{m['miner'][:8]}…")
             last = ("rpc_down", msg)
             return "break"                                  # miner kế cũng dùng cùng RPC: thử lại cả lượt sau
+        if not has_ch and any(x in low for x in _AGENT_REQ_REFUSED):
+            # Proxy cục bộ của `flop launch` từ chối YÊU CẦU của agent (vd. xin quá số token model cho phép) trước khi
+            # có kênh: lỗi cấu hình của mình, không phải miner — không phạt miner, nghỉ chung một lúc.
+            g.update(wait_until=now + AGENT_REQ_BACKOFF_SEC, wait_why="agent request refused by launch proxy")
+            log(f"[direct] proxy của CLI từ chối yêu cầu của agent ({msg[:140]}) — lỗi cấu hình phía mình, không chặn "
+                f"miner {m['miner'][:8]}…; nghỉ chung {AGENT_REQ_BACKOFF_SEC // 60} phút")
+            last = ("agent_config", msg)
+            return "break"
         streak = int(st.get("fail_streak") or 0) + 1
         st["fail_streak"] = streak
         st["own_fail"] = now

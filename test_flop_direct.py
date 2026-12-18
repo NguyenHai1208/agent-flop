@@ -3434,7 +3434,7 @@ def test_orphan_found_and_refunded_releases_the_miner_hold_of_that_session():
 
 def test_a_new_cli_image_clears_every_miner_failure_once():
     # 30/11: 5 miner nghỉ tới 4h vì client cũ ("session failed"), không phải vì miner.
-    st = {fd.KEY: {"image": "ghcr.io/x/cli:old@sha256:" + "0" * 64, "wait_until": NOW + 3000, "wait_why": "CLI too old",
+    st = {fd.KEY: {"mt_cfg_reset": fd.MT_CFG_RESET_TAG, "image": "ghcr.io/x/cli:old@sha256:" + "0" * 64, "wait_until": NOW + 3000, "wait_why": "CLI too old",
                    "miners": {fd._mkey(MINER): {"wait_until": NOW + 4 * 3600, "wait_why": "session failed",
                                                 "fail_streak": 3, "own_fail": NOW - 60, "unknown_until": 0}}}}
     logs, cli = [], CLI()
@@ -4755,3 +4755,52 @@ def test_parallel_multiturn_sessions_use_separate_homes(monkeypatch, three_miner
     homes = {c["env"]["HOME"] for c in runs}
     assert len(runs) == 3 and len(homes) == 3, homes                       # khoá ví của SDK: mỗi phiên một HOME
     assert r["opened"] == 3 and len(st[fd.KEY]["pending"]) == 3
+
+
+def test_multiturn_config_goes_into_home_since_launch_drops_custom_env(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_TOKENS", "1024")
+    seen = {}
+
+    class Peek(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                work = cmd[cmd.index("-v") + 1].split(":")[0]
+                name = cmd[cmd.index("--agent-name") + 1]
+                with open(os.path.join(work, "home", name, "mt.json")) as f:
+                    seen.update(json.load(f))
+            return super().__call__(cmd, env, timeout)
+
+    step({}, Peek(), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert seen["max_tokens"] == 1024 and seen["turns"] == 10 and seen["ctx_chars"] == 16000
+    assert seen["prompts"].startswith("/work/prompts-mt-")
+
+
+def test_launch_proxy_refusal_is_not_blamed_on_the_miner(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    bad = ('turn 1: HTTP 400 {"error":{"type":"invalid_request_error","message":"Model \'qwen/qwen3-14b\' allows at '
+           'most 1024 output tokens.","code":"unsupported_capability"}}')
+
+    class Refuse(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                self.calls.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+                return 0, json.dumps({"mt": 1, "ev": "done", "turns": 0, "error": bad}), ""
+            return super().__call__(cmd, env, timeout)
+
+    st = {}
+    r = step(st, Refuse(), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert r["outcome"] == "agent_config", r
+    assert "fail_streak" not in mst(st) and "own_fail" not in mst(st)
+    assert st[fd.KEY]["wait_why"] == "agent request refused by launch proxy"
+
+
+def test_one_time_reset_clears_miners_benched_by_the_config_bug():
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): {"wait_until": NOW + 7000, "wait_why": "session failed",
+                                                "fail_streak": 2, "own_fail": NOW - 60}}}}
+    cli = CLI()
+    step(st, cli)
+    assert st[fd.KEY]["mt_cfg_reset"] == fd.MT_CFG_RESET_TAG
+    assert cli.sessions()                                   # miner dùng lại được ngay
