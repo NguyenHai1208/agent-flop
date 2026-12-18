@@ -2535,7 +2535,7 @@ def _turn_check_runner(runner, turn_env: dict, log):
 
     def run(cmd, env, timeout):
         rc, so, se = runner(cmd, env, timeout)
-        if env.get("FLOP_TURN_TIMEOUT_MS") and "session" in cmd:
+        if env.get("FLOP_TURN_TIMEOUT_MS") and ("session" in cmd or "launch" in cmd):
             if "[turn-timeout]" in f"{se or ''}":
                 log(f"[direct] SDK vá: chờ miner trả lời mỗi lượt {int(turn_env['FLOP_TURN_TIMEOUT_MS']) // 1000} s")
             else:

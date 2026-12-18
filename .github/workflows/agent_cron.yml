@@ -421,7 +421,7 @@ jobs:
           # dồn phần lẻ vào phiên cuối). Phiên 2048 token qwen3-8b ~32k GFLOP: hoà vốn ở giá >= ~0.00006 FLOP/GFLOP.
           # Miner minEscrow > 2 (euinfer 4.39, gpupark m2/m1) bị bỏ qua không tốn phí.
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '1' }}
+          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '1.25' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
           # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}
