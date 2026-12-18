@@ -4987,3 +4987,19 @@ def test_focus_miners_open_first(monkeypatch, three_miners):
     logs = []
     step({}, MultiCLI(), log=logs.append)
     assert any(f"chọn theo kết quả của ví (0 kênh/24h): {M3[:8]}" in x for x in logs), logs
+
+
+def test_focus_group_tries_high_escrow_miners_first(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    monkeypatch.setenv("FLOP_DIRECT_FOCUS_MINERS", f"{MINER[:8]} {M3[:8]}")
+    st = {fd.KEY: {"miners": {fd._mkey(M3): {"offer_min": [1.25, NOW - 60]},
+                              fd._mkey(MINER): {"offer_min": [0.5, NOW - 60]}}}}
+    logs = []
+    step(st, MultiCLI(), log=logs.append)
+    assert any(f"chọn theo kết quả của ví (0 kênh/24h): {M3[:8]}… chưa thử, {MINER[:8]}" in x for x in logs), logs
+
+
+def test_offer_min_is_remembered_and_expires():
+    st = {}
+    fd.note_offer_min(st, "2.75", NOW)
+    assert fd.offer_min_known(st, NOW + 60) == 2.75 and fd.offer_min_known(st, NOW + fd.OFFER_MIN_TTL_SEC + 1) == 0

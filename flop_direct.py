@@ -1965,6 +1965,32 @@ def focus_miners() -> list:
     return _prefixes(raw)
 
 
+OFFER_MIN_TTL_SEC = 24 * 3600
+
+
+def note_offer_min(st: dict, val, now: int):
+    """Nhớ cọc tối thiểu miner vừa đòi (offer đã ký, hoặc 'minEscrowFlop' trong lời từ chối 503)."""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return
+    if v > 0 and isinstance(st, dict):
+        st["offer_min"] = [round(v, 6), int(now)]
+
+
+def offer_min_known(st: dict, now: int) -> float:
+    """Cọc tối thiểu miner đòi gần đây (<= 24 giờ), 0 nếu chưa biết."""
+    om = (st or {}).get("offer_min") if isinstance(st, dict) else None
+    if isinstance(om, list) and len(om) == 2 and now - int(om[1] or 0) <= OFFER_MIN_TTL_SEC:
+        return float(om[0] or 0)
+    return 0.0
+
+
+def focus_high_escrow() -> bool:
+    """FLOP_DIRECT_FOCUS_HIGH_ESCROW (mặc định bật): trong nhóm ưu tiên, miner đòi cọc cao hơn được thử trước."""
+    return (_env("FLOP_DIRECT_FOCUS_HIGH_ESCROW") or "on").strip().lower() not in ("0", "off", "false", "no")
+
+
 def focus_auto() -> bool:
     return (_env("FLOP_DIRECT_FOCUS_MINERS") or "").strip().lower() == "auto"
 
@@ -3648,7 +3674,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Nhóm tập trung (FLOP_DIRECT_FOCUS_MINERS) đi trước mọi miner khác khi vừa trả / chưa thử với ví.
             idx = next((i for i, x in enumerate(focus) if m["miner"].startswith(x)), None)
             f = 0 if (idx is not None and k[0] in (0, 1)) else 1
-            return (f, k[0], idx if f == 0 else 0) + k[1:]       # trong nhóm: theo thứ tự liệt kê
+            # Trong nhóm: miner đòi cọc cao (offer gần đây) trước, rồi theo thứ tự liệt kê.
+            hi = -offer_min_known(mstate(m), now) if (f == 0 and focus_high_escrow()) else 0
+            return (f, hi, k[0], idx if f == 0 else 0) + k[1:]
         rr.sort(key=_own_key)
         tags = {0: "vừa trả", 1: "chưa thử", 2: "từng hỏng", 3: "đủ phần"}
         log(f"[direct] chọn theo kết quả của ví ({own_total} kênh/24h): "
@@ -4142,12 +4170,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             log(f"[direct] miner {m['miner'][:8]}… vừa có chỗ" + (f" (trước đó {ns})" if ns else "")
                                 + f" sau {watch['spent']} giây canh — mở ngay")
                             watch["keys"] = []
+                        note_offer_min(mstate(m), _flop(o0.get("minEscrow")), now)
                         log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
                     elif kind != "err":
                         rows = []
                 if kind == "err":
                     why_m = OFFER_STATUS.get(str(m.get("endpoint") or "").rstrip("/"))
+                    hm = re.search(r'"minEscrowFlop"\s*:\s*([0-9.]+)', str(why_m or ""))
+                    if hm:
+                        note_offer_min(mstate(m), Decimal(hm.group(1)), now)
                     if why_m:
                         log(f"[direct] miner {m['miner'][:8]}… không ký offer: {why_m}")
                     wait_s, wait_why = offer_refusal_wait(why_m)
