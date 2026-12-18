@@ -6091,6 +6091,23 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             d = r.json()
             return d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
 
+        def miner_history(miner):
+            # Kênh của MỘT miner (mọi agent) phủ tới 7 ngày, tối đa 2 trang — chấm độ ổn định (miner_stability).
+            rows = []
+            for page in range(2):
+                r = _explorer_get(f"{explorer}/api/compute-channels", headers={"User-Agent": UA}, timeout=15,
+                                  params={"miner": miner, "limit": "100", "offset": str(100 * page)})
+                r.raise_for_status()
+                d = r.json()
+                data = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
+                rows += data
+                if not data or not (d.get("pagination") or {}).get("hasMore"):
+                    break
+                oldest = min((flop_direct._ts_sec(x.get("openedAt")) or now for x in data), default=now)
+                if now - oldest > 7 * 86400:
+                    break
+            return rows
+
         def miner_info(miner):
             # Trạng thái miner trên explorer (availability / isActive / blacklisted) — chỉ để xếp miner hỏng rõ ràng xuống cuối.
             r = _explorer_get(f"{explorer}/api/miners/{miner}", headers={"User-Agent": UA}, timeout=15)
@@ -6240,7 +6257,8 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             return flop_direct.catalog_miners(_cat["rows"], model)
 
         try:
-            focus = direct_silk_focus(state, now)
+            # Chọn theo độ ổn định (mặc định): SilkNodes không tham gia xếp hạng.
+            focus = None if flop_direct.stable_select_on() else direct_silk_focus(state, now)
         except Exception as e:
             print(f"[direct] chọn nhóm ưu tiên từ SilkNodes lỗi ({type(e).__name__}) — dùng danh sách dự phòng")
             focus = None
@@ -6255,6 +6273,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
+            miner_history_fn=miner_history,
             miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),

@@ -5204,3 +5204,33 @@ def test_kv_level_one_shortens_errors_and_drops_expired_holds():
     assert [p["error"] for p in v["pending"]] == ["mt-orphan", "Li l:"]
     assert v["miners"] == {"a" * 64: {"own_ok": now}} and list(v["op_hold"]) == ["new.example"]
     assert fd.durable_view(g)["pending"][0]["error"] == fd.MT_ORPHAN_ERR[:60]             # mức 0 như cũ
+
+
+# --- chọn theo độ ổn định (FLOP_DIRECT_SELECT=stable) --------------------------------------------------------------
+
+def _paid_rows(n, pay="PAID", status="settled"):
+    return [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 600 - i) * 1000, "paymentStatus": pay, "status": status,
+             "observationHead": "finalized"} for i in range(n)]
+
+
+def test_stable_select_ranks_by_onchain_paid_and_skips_unstable(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _paid_rows(30, "REFUNDED", "timedout"), M2: _paid_rows(30), M3: _paid_rows(3)}
+    calls, logs, cli = [], [], MultiCLI()
+    st = {}
+    step(st, cli, log=logs.append, miner_history_fn=lambda a: calls.append(a) or hist[a])
+    assert set(calls) == {MINER, M2, M3}
+    line = next(x for x in logs if "xếp hạng ổn định" in x)
+    assert line.index(M2[:8]) < line.index(M3[:8]) and "tạm loại 1" in line, line
+    assert any("tạm loại miner" in x and MINER[:8] in x and "timeout" in x for x in logs), logs
+    assert mst(st, M2)["stab"]["net"]["recent"]["paid"] == 20
+    calls.clear()
+    step(st, MultiCLI(), now=NOW + 60, miner_history_fn=lambda a: calls.append(a) or hist[a])
+    assert calls == []                                                          # chưa tới hạn làm mới
+
+
+def test_own_select_mode_keeps_the_old_ordering(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    logs = []
+    step({}, MultiCLI(), log=logs.append, miner_history_fn=lambda a: [])
+    assert any("chọn theo kết quả của ví" in x for x in logs) and not any("xếp hạng ổn định" in x for x in logs)

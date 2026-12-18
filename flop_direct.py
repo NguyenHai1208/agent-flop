@@ -2038,6 +2038,20 @@ def own_select_on() -> bool:
     return _env("FLOP_DIRECT_SELECT").lower() not in ("network", "off", "0", "false", "no")
 
 
+# CHỌN THEO ĐỘ ỔN ĐỊNH (19/12, FLOP_DIRECT_SELECT=stable — mặc định): xếp miner theo miner_stability.score (PAID on-chain đã
+# finalized ở 3 cửa sổ: 20 kênh gần nhất / 24h / 7 ngày, trừ timeout & unknown, trộn kết quả của chính ví, trừ quá hạn &
+# chậm); miner bị loại tạm (timeout liên tục, PAID 24h thấp, ví hỏng nhiều lần) bị bỏ qua. Số liệu mạng mỗi miner làm
+# mới tối đa mỗi STAB_REFRESH_SEC, STAB_REFRESH_MAX miner mỗi lượt (cũ nhất trước); quá STAB_MAX_AGE_SEC thì không dùng.
+# SilkNodes/FLOP 24h không tham gia xếp hạng. "own" = cách cũ (nhóm ưu tiên + kết quả của ví).
+STAB_REFRESH_SEC = 1800
+STAB_REFRESH_MAX = 12
+STAB_MAX_AGE_SEC = 6 * 3600
+
+
+def stable_select_on() -> bool:
+    return own_select_on() and _env("FLOP_DIRECT_SELECT").lower() in ("", "stable")
+
+
 def own_day_channels() -> int:
     v = _env("FLOP_DIRECT_MAX_CHANNELS_PER_DAY")
     try:
@@ -2991,7 +3005,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None, focus=None) -> dict:
+             tick_fn=None, catalog_fn=None, focus=None, miner_history_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -3559,6 +3573,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     _health = {}
     _gate, _gate_logged = {}, set()
+    _stab_logged, _stab_cache = set(), {}
+
+    def _stab_net(m):
+        sv = mstate(m).get("stab")
+        if isinstance(sv, dict) and isinstance(sv.get("net"), dict) and 0 <= now - int(sv.get("at") or 0) <= STAB_MAX_AGE_SEC:
+            return sv["net"]
+        return None
+
+    def _stab_score(m):
+        k = _mkey(m["miner"])
+        if k not in _stab_cache:
+            import miner_stability
+            _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now)
+        return _stab_cache[k]
     _explorer = {"down": False}
 
     _big = []
@@ -3656,6 +3684,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "backoff"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
+        if stable_select_on():
+            ex = _stab_score(m)["excl"]
+            if ex:
+                if _mkey(m["miner"]) not in _stab_logged:
+                    _stab_logged.add(_mkey(m["miner"]))
+                    log(f"[direct] tạm loại miner {m['miner'][:8]}… (không ổn định): {ex}")
+                return "unstable"
         op = operator_key(m.get("endpoint") or "")
         oh = (g.get("op_hold") or {}).get(op) if op else None
         if isinstance(oh, dict) and int(oh.get("until") or 0) > now:
@@ -3890,7 +3925,31 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         ok_g = [m for m in rr if not gate(m)[0]]
         log(f"[direct] cổng chất lượng: {len(ok_g)}/{len(rr)} miner đạt"
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
-    if own_on and len(rr) > 1:
+    if stable_select_on() and len(rr) > 1:
+        import miner_stability
+        stale = sorted((m for m in rr if now - int((mstate(m).get("stab") or {}).get("at") or 0) >= STAB_REFRESH_SEC),
+                       key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
+        fresh_n = 0
+        if miner_history_fn is not None:
+            for m in stale[:STAB_REFRESH_MAX]:
+                if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
+                    break
+                try:
+                    rows = miner_history_fn(m["miner"])
+                except Exception:
+                    _explorer["down"] = True
+                    break
+                mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(rows, now)}
+                fresh_n += 1
+        _stab_cache.clear()
+        rr.sort(key=lambda m: (1 if _stab_score(m)["excl"] else 0, -_stab_score(m)["score"]))
+        top = [m for m in rr if not _stab_score(m)["excl"]]
+        log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật): "
+            + ", ".join(f"{m['miner'][:8]}… {_stab_score(m)['score']:.2f}"
+                        + (f" [{miner_stability.describe(_stab_net(m))}]" if i < 5 else "")
+                        for i, m in enumerate(top[:10]))
+            + (f" | tạm loại {len(rr) - len(top)}" if len(rr) > len(top) else ""))
+    elif own_on and len(rr) > 1:
         # Xếp CUỐI theo kết quả của chính ví (sort ổn định: cùng khoá giữ thứ tự nhóm ưu tiên / vòng xoay ở trên).
         focus = list(focus) if focus else focus_miners()
 
