@@ -1512,10 +1512,13 @@ def operator_key(endpoint: str) -> str:
     if not host or re.fullmatch(r"[0-9.]+", host):
         return host
     parts = host.split(".")
-    shared = ("ts.net", "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com", "duckdns.org", "nip.io",
-              "sslip.io", "loca.lt", "github.io")
-    n = 3 if ".".join(parts[-2:]) in shared else 2
-    return ".".join(parts[-n:])
+    shared = ("flop.surf.computer", "surf.computer", "ts.net", "ngrok.io", "ngrok-free.app", "ngrok.app",
+              "trycloudflare.com", "duckdns.org", "nip.io", "sslip.io", "loca.lt", "github.io")
+    for suf in shared:
+        if host.endswith("." + suf):
+            head = host[:-len(suf) - 1].split(".")
+            return f"{head[-1]}.{suf}"
+    return ".".join(parts[-2:])
 
 
 def recover_send_on() -> bool:
@@ -1946,6 +1949,11 @@ def own_opens(st: dict, now: int) -> list:
 def own_note_open(st: dict, now: int) -> None:
     if isinstance(st, dict):
         st["own_opens"] = (own_opens(st, now) + [int(now)])[-OWN_OPENS_KEEP:]
+
+
+def focus_miners() -> list:
+    """FLOP_DIRECT_FOCUS_MINERS: tiền tố địa chỉ miner (cách nhau khoảng trắng/dấu phẩy) được mở phiên trước nhất."""
+    return [x for x in re.split(r"[\s,;|]+", _env("FLOP_DIRECT_FOCUS_MINERS") or "") if len(x) >= 4]
 
 
 def own_select_key(st: dict, now: int, total_opens: int) -> tuple:
@@ -3616,7 +3624,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
     if own_on and len(rr) > 1:
         # Xếp CUỐI theo kết quả của chính ví (sort ổn định: cùng khoá giữ thứ tự nhóm ưu tiên / vòng xoay ở trên).
-        rr.sort(key=lambda m: own_select_key(mstate(m), now, own_total))
+        focus = focus_miners()
+
+        def _own_key(m):
+            k = own_select_key(mstate(m), now, own_total)
+            # Nhóm tập trung (FLOP_DIRECT_FOCUS_MINERS) đi trước mọi miner khác khi vừa trả / chưa thử với ví.
+            f = 0 if (focus and k[0] in (0, 1) and any(m["miner"].startswith(x) for x in focus)) else 1
+            return (f,) + k
+        rr.sort(key=_own_key)
         tags = {0: "vừa trả", 1: "chưa thử", 2: "từng hỏng", 3: "đủ phần"}
         log(f"[direct] chọn theo kết quả của ví ({own_total} kênh/24h): "
             + ", ".join(f"{m['miner'][:8]}… "

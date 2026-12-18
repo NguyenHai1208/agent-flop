@@ -4934,6 +4934,8 @@ def test_operator_key_groups_nodes_of_one_operator():
     assert fd.operator_key("https://m01-flop.quantnode.xyz:8443/x") == "quantnode.xyz"
     assert fd.operator_key("https://flop-miner.tail83baeb.ts.net") == "tail83baeb.ts.net"
     assert fd.operator_key("http://1.2.3.4:8080") == "1.2.3.4"
+    assert fd.operator_key("https://s0.k45tv9j2.flop.surf.computer") == "k45tv9j2.flop.surf.computer"
+    assert fd.operator_key("https://204-12-188-117.sslip.io") == "204-12-188-117.sslip.io"
 
 
 def test_catalog_miners_reads_price_sources():
@@ -4977,3 +4979,11 @@ def test_old_orphan_stops_blocking_its_miner_when_recovery_is_off(monkeypatch):
     cli = CLI()
     r = step(st, cli)
     assert r["outcome"] != "pending" and any("session" in c["cmd"] for c in cli.calls), r
+
+
+def test_focus_miners_open_first(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    monkeypatch.setenv("FLOP_DIRECT_FOCUS_MINERS", M3[:8])
+    logs = []
+    step({}, MultiCLI(), log=logs.append)
+    assert any(f"chọn theo kết quả của ví (0 kênh/24h): {M3[:8]}" in x for x in logs), logs
