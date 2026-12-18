@@ -3930,7 +3930,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         import miner_stability
         stale = sorted((m for m in rr if now - int((mstate(m).get("stab") or {}).get("at") or 0) >= STAB_REFRESH_SEC),
                        key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
-        fresh_n, errs = 0, 0
+        fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
             cold = sum(1 for m in stale if _stab_net(m) is None)
             for m in stale[:max(STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
@@ -3938,10 +3938,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     break
                 try:
                     rows = miner_history_fn(m["miner"])
-                except Exception:
+                except Exception as e:
                     # Lỗi của MỘT miner (dry run 18/12: 6/65 miner explorer trả lỗi) không dừng cả lượt làm mới;
                     # 3 lỗi liền nhau mới coi explorer sập.
                     errs += 1
+                    err_last = type(e).__name__
                     if errs >= 3:
                         _explorer["down"] = True
                         break
@@ -3955,7 +3956,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         rr.sort(key=lambda m: (1 if _stab_score(m)["excl"] else 0, 1 if _stab_net(m) is None else 0,
                                -_stab_score(m)["score"]))
         top = [m for m in rr if not _stab_score(m)["excl"]]
-        log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật): "
+        log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
+            + (f", explorer lỗi {err_last}" if err_last else "") + "): "
             + ", ".join(f"{m['miner'][:8]}… {_stab_score(m)['score']:.2f}"
                         + (f" [{miner_stability.describe(_stab_net(m))}]" if i < 5 else "")
                         for i, m in enumerate(top[:10]))
