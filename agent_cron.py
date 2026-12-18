@@ -5713,6 +5713,22 @@ def did_key_ss58(did: str):
     return flop_gateway.ss58_encode(raw[2:])
 
 
+DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
+                      False: "https://gateway.devnet.flop.network/v1/models"}
+
+
+def direct_catalog_rows(testnet: bool):
+    """Danh sách model của catalog gateway (CLI dùng để nhận miner: price_sources). Lỗi -> ném."""
+    url = os.environ.get("FLOP_DIRECT_CATALOG_URL", "").strip() or DIRECT_CATALOG_URL[bool(testnet)]
+    r = requests.get(url, timeout=20)
+    r.raise_for_status()
+    d = r.json()
+    rows = d.get("data") if isinstance(d, dict) else d
+    if not isinstance(rows, list):
+        raise ValueError("catalog không có danh sách model")
+    return rows
+
+
 def direct_deny_list(entries) -> list:
     """Danh sách miner bị chặn cho mua trực tiếp: địa chỉ SS58 giữ nguyên, did:key đổi sang ví SS58 của nó. Trước đây
     mục `did:` bị BỎ — fork cùng nhóm chạy miner bằng ví DID (FLOP_WALLET_USE_DID=on) không bị chặn, và agent có thể
@@ -6165,6 +6181,18 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             if out not in ("wait", "wait-slot", "off"):
                 print(f"[direct] giữa lượt: xin faucet -> {out}")
 
+        _cat = {}
+
+        def catalog(model):
+            # Catalog gateway (/v1/models, x-flop.price_sources): miner CLI chấp nhận cho model. Đọc 1 lần mỗi lượt.
+            if "rows" not in _cat:
+                try:
+                    _cat["rows"] = direct_catalog_rows(testnet)
+                except Exception as e:
+                    print(f"[direct] không đọc được catalog gateway ({type(e).__name__}) — không lọc miner theo catalog")
+                    _cat["rows"] = None
+            return flop_direct.catalog_miners(_cat["rows"], model)
+
         r = flop_direct.run_step(
             state, agent_key=private_key, now=now, prompts=prompts, network=network,
             fetch_channel=fetch_channel, book_fn=book if testnet else None, offers_fn=offers,
@@ -6179,7 +6207,8 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
-            ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult)
+            ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult,
+            catalog_fn=catalog)
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST

@@ -1185,7 +1185,7 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset")
+                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset", "op_hold")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens")
@@ -1479,6 +1479,43 @@ def recover_rpc(network: str) -> str:
     if v.startswith("wss://"):
         return v
     return cli_rpc() or RECOVER_RPC.get(network, "")
+
+
+def catalog_miners(rows, model: str):
+    """Từ catalog gateway (/v1/models): địa chỉ miner có giá cho `model` (x-flop.price_sources[].miner_address).
+    None = không biết (catalog lỗi / không có model này) -> không lọc."""
+    if not isinstance(rows, list) or not model:
+        return None
+    want = str(model).strip().lower()
+    for r in rows:
+        if not isinstance(r, dict) or str(r.get("id") or "").strip().lower() != want:
+            continue
+        xf = r.get("x-flop") if isinstance(r.get("x-flop"), dict) else {}
+        srcs = xf.get("price_sources")
+        if not isinstance(srcs, list):
+            return None
+        return [str(x.get("miner_address")) for x in srcs if isinstance(x, dict) and x.get("miner_address")]
+    return None
+
+
+# Lỗi phía miner cho thấy cả NHÀ VẬN HÀNH đang quá tải (18/12: 9 kênh flopmesh m06/m09/m19/m20/m37/m40/m51/m61 hỏng
+# lượt đầu "Pre-lock queue deadline"; 7 kênh quantnode m02/m03/m04/m07/m08 "TimeoutError: session …"). Bỏ từng nút
+# một thì agent đi lần lượt hết các nút cùng cụm -> tạm bỏ cả cụm (cùng tên miền) OP_HOLD_SEC.
+OP_HOLD_ERRORS = ("pre-lock queue deadline", "timeouterror: session")
+OP_HOLD_SEC = 3 * 3600
+
+
+def operator_key(endpoint: str) -> str:
+    """Nhà vận hành của endpoint miner = tên miền đăng ký (m51.flopmesh.com -> flopmesh.com). Tên miền dùng chung
+    nhiều người (ts.net, ngrok, trycloudflare…) giữ thêm một nhãn để không gộp người lạ."""
+    host = str(endpoint or "").split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].strip().lower().rstrip(".")
+    if not host or re.fullmatch(r"[0-9.]+", host):
+        return host
+    parts = host.split(".")
+    shared = ("ts.net", "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com", "duckdns.org", "nip.io",
+              "sslip.io", "loca.lt", "github.io")
+    n = 3 if ".".join(parts[-2:]) in shared else 2
+    return ".".join(parts[-n:])
 
 
 def recover_send_on() -> bool:
@@ -2456,7 +2493,7 @@ def mt_result(rc, so: str, se: str, chans: list) -> tuple:
         if turns:
             res["reply"] = f"{turns} turns"
         if err:
-            res["turn_error"] = str(err)[:300]
+            res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
     tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
             if x.strip() and not (x.strip().startswith("{") and '"mt"' in x)]
@@ -2517,7 +2554,7 @@ def _multiturn_runner(runner, work: str, name: str, log):
         for line in f"{so or ''}\n{se or ''}".splitlines():
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
-                log(f"[direct] kênh nhiều lượt: {x[:300]}")
+                log(f"[direct] kênh nhiều lượt: {x[:800]}")
         if rc is None:
             if chans:
                 log(f"[direct] kênh nhiều lượt bị ngắt khi quá giờ; journal: "
@@ -2688,7 +2725,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -3333,17 +3370,51 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _gate[k] = ("explorer lỗi, không chấm được chất lượng", 0, 0)
         return _gate[k]
 
+    _op_logged, _cat_logged, _cat_sane = set(), set(), {}
+    if isinstance(g.get("op_hold"), dict):
+        g["op_hold"] = {k: v for k, v in g["op_hold"].items()
+                        if isinstance(v, dict) and int(v.get("until") or 0) > now}
+
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
         st = mstate(m)
         if int(st.get("unknown_until") or 0) > now:
             return "hold_unknown"
-        if any(p.get("error") and fg.same_account(p.get("miner") or "", m["miner"]) for p in g["pending"]):
+        # Kênh lỗi của miner chặn miner tới khi kênh được giải quyết. Tắt lấy lại cọc (FLOP_DIRECT_RECOVER=0) thì kênh
+        # bỏ dở không bao giờ được giải quyết -> chỉ chặn trong OWN_COOLDOWN_SEC đầu, không chặn miner mãi mãi.
+        no_rec = not recover_send_on()
+        if any(p.get("error") and fg.same_account(p.get("miner") or "", m["miner"])
+               and not (no_rec and now - int(p.get("ts") or now) >= OWN_COOLDOWN_SEC) for p in g["pending"]):
             return "pending"
         if int(st.get("wait_until") or 0) > now:
             return "backoff"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
+        op = operator_key(m.get("endpoint") or "")
+        oh = (g.get("op_hold") or {}).get(op) if op else None
+        if isinstance(oh, dict) and int(oh.get("until") or 0) > now:
+            if op not in _op_logged:
+                _op_logged.add(op)
+                log(f"[direct] tạm bỏ cụm miner {op} tới {time.strftime('%H:%M', time.gmtime(int(oh['until'])))} UTC "
+                    f"— nút {str(oh.get('miner') or '')[:8]}… vừa hỏng: {str(oh.get('why') or '')[:80]}")
+            return "operator_hold"
+        if catalog_fn is not None:
+            try:
+                cat = catalog_fn(m["model"])
+            except Exception:
+                cat = None
+            if cat is not None and m["model"] not in _cat_sane:
+                # Catalog không khớp miner NÀO của danh sách (định dạng lạ / catalog rỗng tạm thời) -> không lọc theo nó,
+                # tránh chặn nhầm cả danh sách.
+                _cat_sane[m["model"]] = any(fg.same_account(x, mm["miner"]) for mm in cfg["miners"] for x in cat)
+                if not _cat_sane[m["model"]]:
+                    log(f"[direct] catalog gateway không có miner nào của danh sách cho {m['model']} — không lọc theo catalog")
+            if cat is not None and _cat_sane.get(m["model"]) and not any(fg.same_account(x, m["miner"]) for x in cat):
+                if _mkey(m["miner"]) not in _cat_logged:
+                    _cat_logged.add(_mkey(m["miner"]))
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — catalog gateway chưa có giá cho {m['model']} "
+                        "(CLI sẽ từ chối)")
+                return "not_in_catalog"
         if quality_gate_on() and miner_channels_fn is not None:
             gw = gate(m)[0]
             if gw:
@@ -3655,9 +3726,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         xr["error"] = MT_ORPHAN_ERR
                     g["pending"] = g["pending"] + [xr]
             if res.get("multiturn"):
+                te = re.sub(r'\\+"', '"', str(res.get("turn_error") or ""))
                 log(f"[direct] kênh nhiều lượt với miner {m['miner'][:8]}…: {res.get('turns')} lượt, "
                     f"{res.get('completion_tokens')} token, trạng thái {','.join(res.get('states') or [])}"
-                    + (f" — lượt hỏng: {res['turn_error'][:160]}" if res.get("turn_error") else ""))
+                    + (f" — lượt hỏng: {te[:600]}" if te else ""))
+                low_te = te.lower()
+                why_op = next((x for x in OP_HOLD_ERRORS if x in low_te), "")
+                op = operator_key(m.get("endpoint") or "")
+                if why_op and op:
+                    oh = dict(g.get("op_hold") or {})
+                    oh[op] = {"until": now + OP_HOLD_SEC, "miner": m["miner"], "why": why_op}
+                    g["op_hold"] = oh
+                    log(f"[direct] tạm bỏ cả cụm miner {op} {OP_HOLD_SEC // 3600}h — nút {m['miner'][:8]}… hỏng "
+                        f"lượt {int(res.get('turns') or 0) + 1}: {why_op}")
             out["opened"] += 1
             out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
             st["sessions"] = int(st.get("sessions") or 0) + 1

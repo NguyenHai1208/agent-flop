@@ -4595,9 +4595,10 @@ def test_agent_reads_fee_multiplier_and_balance_from_chain():
 class LaunchCLI(CLI):
     """CLI giả cho kênh nhiều lượt: `launch` ghi journal (như SDK) vào HOME của thư mục tạm và in dòng của mt_agent."""
 
-    def __init__(self, channels=(CH,), turns=3, state="closed", fail_first=None, rc=0):
+    def __init__(self, channels=(CH,), turns=3, state="closed", fail_first=None, rc=0, error=None):
         super().__init__()
         self.channels, self.turns, self.state, self.fail_first, self.rc = list(channels), turns, state, fail_first, rc
+        self.error = error
 
     def __call__(self, cmd, env, timeout):
         if "launch" not in cmd:
@@ -4615,7 +4616,7 @@ class LaunchCLI(CLI):
                                                    "turns": self.turns, "miner": MINER, "sessionSeed": "ab" * 32}
                                                   for c in self.channels]}, f)
         lines = [json.dumps({"mt": 1, "ev": "turn", "i": i + 1, "completion_tokens": 2048}) for i in range(self.turns)]
-        lines.append(json.dumps({"mt": 1, "ev": "done", "turns": self.turns, "error": None}))
+        lines.append(json.dumps({"mt": 1, "ev": "done", "turns": self.turns, "error": self.error}))
         return self.rc, "\n".join(lines) + "\nFLOP session closed: lifetime debit 1 atoms", ""
 
     def sessions(self):
@@ -4926,3 +4927,53 @@ def test_recover_off_by_default_reads_chain_without_seed(monkeypatch):
     assert any("KHÔNG gửi" in m for m in logs)
     monkeypatch.setenv("FLOP_DIRECT_RECOVER", "1")
     assert fd.recover_send_on() is True
+
+
+def test_operator_key_groups_nodes_of_one_operator():
+    assert fd.operator_key("https://m51.flopmesh.com") == "flopmesh.com"
+    assert fd.operator_key("https://m01-flop.quantnode.xyz:8443/x") == "quantnode.xyz"
+    assert fd.operator_key("https://flop-miner.tail83baeb.ts.net") == "tail83baeb.ts.net"
+    assert fd.operator_key("http://1.2.3.4:8080") == "1.2.3.4"
+
+
+def test_catalog_miners_reads_price_sources():
+    rows = [{"id": "qwen/qwen3-14b", "x-flop": {"price_sources": [{"miner_address": MINER}]}}]
+    assert fd.catalog_miners(rows, "Qwen/Qwen3-14B") == [MINER]
+    assert fd.catalog_miners(rows, "other") is None and fd.catalog_miners(None, "qwen/qwen3-14b") is None
+
+
+def test_miner_overload_holds_the_whole_operator(monkeypatch, three_miners):
+    """18/12: flopmesh hỏng lượt đầu 'Pre-lock queue deadline' ở 9 nút lần lượt -> tạm bỏ cả cụm cùng tên miền."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    err = 'turn 1: HTTP 422 {\\"error\\":\\"AbortError: Pre-lock queue deadline exceeded\\"}'
+    logs, st = [], {}
+    step(st, LaunchCLI(state="orphaned", turns=0, error=err), offers=[offer(min_escrow=5 * 10 ** 17)],
+         prompts=["Q?"], log=logs.append)
+    hold = st[fd.KEY]["op_hold"]
+    assert len(hold) == 1 and "pre-lock queue deadline" in list(hold.values())[0]["why"], logs
+    assert any("tạm bỏ cả cụm miner" in x for x in logs)
+    assert any('AbortError: Pre-lock queue deadline exceeded"' in x for x in logs), logs
+
+
+def test_miner_missing_from_gateway_catalog_is_skipped(three_miners):
+    logs, cli = [], CLI()
+    step({}, cli, catalog_fn=lambda model: [M2], log=logs.append)
+    assert any("bỏ qua miner" in x and "catalog gateway chưa có giá" in x for x in logs), logs
+    assert not any(c.get("miner") == MINER for c in getattr(cli, "opened", []))
+
+
+def test_catalog_matching_no_listed_miner_is_ignored(three_miners):
+    logs, cli = [], CLI()
+    step({}, cli, catalog_fn=lambda model: [], log=logs.append)
+    assert any("không lọc theo catalog" in x for x in logs) and any("session" in c["cmd"] for c in cli.calls), logs
+
+
+def test_old_orphan_stops_blocking_its_miner_when_recovery_is_off(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER", "0")
+    old = NOW - fd.OWN_COOLDOWN_SEC - 60
+    st = {fd.KEY: {"pending": [{"channel": CH, "ts": old, "network": "testnet", "miner": MINER, "max_flop": "1",
+                                "error": fd.MT_ORPHAN_ERR, "mt": True}]}}
+    cli = CLI()
+    r = step(st, cli)
+    assert r["outcome"] != "pending" and any("session" in c["cmd"] for c in cli.calls), r
