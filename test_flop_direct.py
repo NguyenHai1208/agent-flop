@@ -5017,3 +5017,139 @@ def test_catalog_only_learns_during_the_first_day(three_miners):
     logs = []
     step({}, CLI(), catalog_fn=lambda model: [M2], log=logs.append)
     assert not any("catalog gateway chưa có giá" in x for x in logs), logs
+
+
+# --- chốt lượt đã xong của kênh bỏ dở (flop_settle.mjs) + miner chậm -----------------------------------------------
+
+class SettleLaunchCLI(LaunchCLI):
+    """LaunchCLI + script chốt: lệnh node có FLOP_SETTLE_CHANNELS trả các dòng JSON trong `settle`; lượt có `secs`."""
+
+    def __init__(self, settle=None, secs=None, **kw):
+        super().__init__(**kw)
+        self.settle, self.secs, self.settle_calls = settle or {}, list(secs or []), []
+
+    def __call__(self, cmd, env, timeout):
+        if "--entrypoint" in cmd and "FLOP_SETTLE_CHANNELS" in env:
+            self.settle_calls.append({"cmd": list(cmd), "env": dict(env)})
+            ids = env["FLOP_SETTLE_CHANNELS"].split(",")
+            lines = [json.dumps({"channel": c, **self.settle[c]}) for c in ids if c in self.settle]
+            return 0, "\n".join(lines + [json.dumps({"done": True})]), ""
+        rc, so, se = super().__call__(cmd, env, timeout)
+        if "launch" in cmd and self.secs:
+            out = []
+            for line in so.splitlines():
+                d = json.loads(line) if line.startswith("{") else None
+                if d and d.get("ev") == "turn" and d["i"] <= len(self.secs):
+                    d["secs"] = self.secs[d["i"] - 1]
+                    line = json.dumps(d)
+                out.append(line)
+            so = "\n".join(out)
+        return rc, so, se
+
+
+_DEADLINE_ERR = 'turn 3: HTTP 504 {\\"error\\":\\"TimeoutError: session inference deadline exceeded\\"}'
+
+
+def _mt_env(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+
+
+def test_orphan_with_verified_turns_is_force_settled(monkeypatch):
+    _mt_env(monkeypatch)
+    ok = {"action": "settle", "state": "open", "ok": True, "tx": "0xf5" + "1" * 62, "challengeEnd": "900", "verified": 2}
+    cli = SettleLaunchCLI(state="orphaned", turns=2, error=_DEADLINE_ERR, settle={CH: ok})
+    logs, st = [], {}
+    step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+    c = cli.settle_calls[0]
+    name = cli.sessions()[0]["cmd"][cli.sessions()[0]["cmd"].index("--agent-name") + 1]
+    assert c["env"]["FLOP_SETTLE_DIR"] == f"/work/home/{name}/.flop/agents/wallet/{name}"
+    assert c["env"]["FLOP_SETTLE_CHANNELS"] == CH and c["env"]["FLOP_SETTLE_ADDR"] == ADDR
+    assert c["cmd"][c["cmd"].index("--entrypoint") + 1] == "node" and any(a.endswith(":/work") for a in c["cmd"])
+    secret = c["env"]["FLOP_SETTLE_SECRET"]
+    assert len(secret) == 66 and not any(secret in a for a in c["cmd"]) and "FLOP_SETTLE_DRY" not in c["env"]
+    p = st[fd.KEY]["pending"][0]
+    assert p["force"] is True and p["fs_tx"] == ok["tx"] and not p.get("error"), p
+    assert any("đã chốt 2 lượt đã xong" in x for x in logs), logs
+    assert not any("ab" * 32 in x for x in logs)
+
+
+def test_orphan_without_verified_turns_is_not_settled(monkeypatch):
+    _mt_env(monkeypatch)
+    cli = SettleLaunchCLI(state="orphaned", turns=0, error=_DEADLINE_ERR.replace("turn 3", "turn 1"))
+    st = {}
+    step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert cli.settle_calls == [] and st[fd.KEY]["pending"][0]["error"] == fd.MT_ORPHAN_ERR
+
+
+def test_failed_force_settle_keeps_the_orphan_for_refund(monkeypatch):
+    _mt_env(monkeypatch)
+    bad = {"action": "settle", "state": "open", "ok": False, "error": "RequiredToplocEvidenceMissing",
+           "keys": ["agent", "state"]}
+    cli = SettleLaunchCLI(state="orphaned", turns=2, error=_DEADLINE_ERR, settle={CH: bad})
+    logs, st = [], {}
+    step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+    p = st[fd.KEY]["pending"][0]
+    assert p["error"] == fd.MT_ORPHAN_ERR and not p.get("force")
+    assert any("không chốt được kênh bỏ dở" in x and "RequiredToplocEvidenceMissing" in x for x in logs), logs
+
+
+def test_settle_dry_mode_sends_no_secret_and_off_mode_runs_nothing(monkeypatch):
+    _mt_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_SETTLE_VERIFIED", "dry")
+    cli = SettleLaunchCLI(state="orphaned", turns=2, error=_DEADLINE_ERR,
+                          settle={CH: {"action": "settle", "state": "open", "payable": "1", "verified": 2}})
+    logs, st = [], {}
+    step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+    env = cli.settle_calls[0]["env"]
+    assert env["FLOP_SETTLE_DRY"] == "1" and "FLOP_SETTLE_SECRET" not in env
+    assert st[fd.KEY]["pending"][0]["error"] == fd.MT_ORPHAN_ERR
+    assert any("chỉ đọc" in x and "đủ điều kiện" in x for x in logs), logs
+    monkeypatch.setenv("FLOP_DIRECT_SETTLE_VERIFIED", "off")
+    cli2 = SettleLaunchCLI(state="orphaned", turns=2, error=_DEADLINE_ERR)
+    step({}, cli2, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert cli2.settle_calls == []
+
+
+def test_force_settled_orphan_waits_for_finalize_instead_of_refund():
+    old = NOW - fd.STUCK_OPEN_SEC - 600
+    st = {fd.KEY: {"pending": [{"channel": CH, "ts": old, "network": "testnet", "miner": MINER, "max_flop": "1",
+                                "force": True, "fs_tx": "0xf5", "mt": True}]}}
+    cli = RecoverCLI()
+    step(st, cli, explorer={CH: _locked()})
+    p = next(x for x in st[fd.KEY]["pending"] if x["channel"] == CH)
+    assert p.get("force") is True and cli.recover_calls == [], p
+
+
+def test_settle_script_only_force_settles_and_never_prints_the_claim():
+    src = open(fd.SETTLE_SCRIPT, encoding="utf-8").read()
+    assert "client.forceSettle(claim)" in src and "secret is not the agent wallet" in src and '"foreign"' in src
+    for bad in ("client.timeout(", "openChannel", "transfer", "finalize(", "sessionSeed"):
+        assert bad not in src
+    for line in src.splitlines():
+        if "out(" in line:
+            assert "claim" not in line.replace("bad_claim", ""), line
+
+
+def test_turn_speed_is_recorded_and_slow_miners_go_last(monkeypatch, three_miners):
+    _mt_env(monkeypatch)
+    st = {}
+    step(st, SettleLaunchCLI(turns=3, secs=[200, 180, 220]), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    s = mst(st)
+    assert s["turn_s"] == 200.0 and s["turn_max"] == 220.0 and fd.slow_why(s, NOW) == "200s/lượt"
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    logs = []
+    step(st, MultiCLI(), log=logs.append, now=NOW + 7200)
+    line = next(x for x in logs if "chọn theo kết quả của ví" in x)
+    assert line.index(MINER[:8]) > line.index(M2[:8]) and "chậm (200s/lượt)" in line, line
+
+
+def test_repeated_deadline_failures_mark_a_miner_slow():
+    s = {}
+    fd.note_turn_speed(s, [40, 50], NOW, failed=True)
+    assert fd.slow_why(s, NOW) == ""                                         # nhanh, mới quá hạn 1 lần
+    fd.note_turn_speed(s, [], NOW + 60, failed=True)
+    assert fd.slow_why(s, NOW + 60) == "2 lần quá hạn/24h"
+    assert fd.slow_why(s, NOW + 60 + fd.SLOW_FAIL_WINDOW_SEC) == ""          # hết cửa sổ 24 giờ
+    fd.note_turn_speed(s, [300], NOW)
+    assert fd.slow_why(s, NOW + fd.SLOW_SPEED_TTL_SEC + 10) == ""            # số đo cũ quá 3 ngày bỏ qua

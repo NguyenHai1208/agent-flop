@@ -301,6 +301,12 @@ RECOVER_RPC = {"testnet": "wss://testnet.flop.network", "devnet": "wss://rpc.dev
 RECOVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_recover.mjs")
 RECOVER_ENV = ("FLOP_RECOVER_SECRET", "FLOP_RECOVER_RPC", "FLOP_RECOVER_CHANNELS", "FLOP_RECOVER_ADDR",
                "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_DRY")
+# CHỐT LƯỢT ĐÃ XONG (19/12): kênh nhiều lượt hỏng giữa chừng (miner quá hạn ở lượt 3...) bị SDK bỏ dở -> các lượt đã xác
+# minh không được trả, không tính voucher, cọc chờ hoàn. flop_settle.mjs gửi force_settle bằng biên nhận SDK đã lưu trong
+# journal cho đúng các lượt đó (đọc journal TRONG container, biên nhận không ra log); luồng finalize sẵn có lo phần còn lại.
+SETTLE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_settle.mjs")
+SETTLE_ENV = ("FLOP_SETTLE_SECRET", "FLOP_SETTLE_RPC", "FLOP_SETTLE_DIR", "FLOP_SETTLE_CHANNELS", "FLOP_SETTLE_ADDR",
+              "FLOP_SETTLE_MIN_TURNS", "FLOP_SETTLE_RPC_TIMEOUT_MS", "FLOP_SETTLE_DRY")
 # EXPLORER SẬP (testnet 29-30/11: FLOPScan 503 "Era-T reader unavailable" hơn 20 giờ): kênh mồ côi không tìm được và
 # kênh lỗi đã biết id cũng không được lấy lại escrow (bước đối soát đọc explorer trước) -> 7 kênh × 0.5 FLOP nằm khoá ở
 # PendingAck quá hạn, ví cạn. flop_chainscan.mjs đọc THẲNG chain (không seed): các kênh ví đã mở trong KHUNG GIỜ của
@@ -1188,9 +1194,9 @@ _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", 
                 "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset", "op_hold")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
-                  "own_fail", "rate", "own_hist", "gate", "own_opens")
+                  "own_fail", "rate", "own_hist", "gate", "own_opens", "turn_s", "turn_at", "slow_fails")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
-                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt")
+                 "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt", "fs_tx")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
 
 
@@ -1565,6 +1571,61 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
     if not res:
         msg = str((last_json(so) or {}).get("error") or (se or "").strip()[-160:] or f"exit {rc}")[:160]
         log(f"[direct] lấy lại escrow: không có kết quả ({msg})")
+    return res
+
+
+def settle_verified_mode() -> str:
+    """FLOP_DIRECT_SETTLE_VERIFIED: on (mặc định) = gửi force_settle cho lượt đã xong của kênh bỏ dở; dry = chỉ đọc
+    (không seed, không gửi); off = không làm gì (kênh bỏ dở chờ hoàn cọc như cũ)."""
+    v = _env("FLOP_DIRECT_SETTLE_VERIFIED").lower()
+    if v in ("off", "0", "false", "no"):
+        return "off"
+    return "dry" if v == "dry" else "on"
+
+
+def settle_min_turns() -> int:
+    """FLOP_DIRECT_SETTLE_MIN_TURNS: chỉ chốt kênh bỏ dở có ít nhất chừng này lượt đã xác minh (mặc định 1)."""
+    return _int_env("FLOP_DIRECT_SETTLE_MIN_TURNS", 1, 1, 100)
+
+
+def settle_verified(work: str, name: str, channels, *, wkey, addr: str, network: str, runner, log=print) -> dict:
+    """Chạy flop_settle.mjs (image CLI, thư mục tạm gắn ở /work) cho các kênh bỏ dở của lượt `name` -> {channel: dòng
+    JSON} (action, ok, tx, challengeEnd, error). Biên nhận chốt chỉ đọc trong container; seed qua biến môi trường."""
+    res = {}
+    mode = settle_verified_mode()
+    rpc = recover_rpc(network)
+    if mode == "off" or not channels or not rpc or not re.match(r"^[A-Za-z0-9._-]+$", name or ""):
+        return res
+    base = recover_command(SETTLE_ENV)
+    if base is None:
+        return res
+    try:
+        with open(SETTLE_SCRIPT, encoding="utf-8") as f:
+            script = f.read()
+    except OSError as e:
+        log(f"[direct] thiếu {os.path.basename(SETTLE_SCRIPT)} ({type(e).__name__}) — không chốt được lượt đã xong")
+        return res
+    base = base[:-1] + ["-v", f"{work}:/work", base[-1]]
+    rpc_ms = rpc_timeout_ms()
+    env = {"FLOP_SETTLE_RPC": rpc, "FLOP_SETTLE_CHANNELS": ",".join(channels), "FLOP_SETTLE_ADDR": addr,
+           "FLOP_SETTLE_DIR": f"/work/home/{name}/.flop/agents/wallet/{name}",
+           "FLOP_SETTLE_MIN_TURNS": str(settle_min_turns()), "FLOP_SETTLE_RPC_TIMEOUT_MS": str(rpc_ms)}
+    if mode == "on":
+        env["FLOP_SETTLE_SECRET"] = "0x" + fg._raw_priv(wkey).hex()
+    else:
+        env["FLOP_SETTLE_DRY"] = "1"
+    rc, so, se = runner(base + ["--input-type=module", "-e", script], env, 120 + 90 * len(channels) + rpc_ms // 1000)
+    want = {str(c).lower() for c in channels}
+    for line in (so or "").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and str(d.get("channel") or "").lower() in want:
+            res[str(d["channel"]).lower()] = d
+    if not res:
+        msg = str((last_json(so) or {}).get("error") or (se or "").strip()[-160:] or f"exit {rc}")[:160]
+        log(f"[direct] chốt lượt đã xong: không có kết quả ({msg})")
     return res
 
 
@@ -1998,6 +2059,51 @@ def focus_auto() -> bool:
 
 def focus_fallback() -> list:
     return _prefixes(_env("FLOP_DIRECT_FOCUS_FALLBACK") or "")
+
+
+# MINER CHẬM (19/12): lỗi "session inference deadline exceeded" / "Pre-lock queue deadline" là miner quá tải, thường ngay
+# lượt 1 (không có gì để chốt). Ghi thời gian mỗi lượt của chính ví theo miner; miner trung bình >= SLOW_TURN_SEC giây/lượt
+# (19/12: lượt đủ 1024 token mất 26-65 s ở miner nhanh, 140-220 s ở miner chậm) hoặc >= SLOW_FAIL_MAX lần quá hạn trong
+# SLOW_FAIL_WINDOW_SEC bị xếp SAU các miner khác cùng nhóm (vẫn dùng khi không còn miner nào khác).
+SLOW_FAIL_ERRORS = ("deadline exceeded", "pre-lock queue")
+SLOW_FAIL_WINDOW_SEC = 24 * 3600
+SLOW_FAIL_MAX = 2
+SLOW_SPEED_TTL_SEC = 3 * 86400
+SPEED_EMA = 0.5
+
+
+def slow_turn_sec() -> float:
+    """FLOP_DIRECT_SLOW_TURN_SEC: giây/lượt trung bình từ đó miner bị coi là chậm (mặc định 150; 0 = tắt)."""
+    try:
+        return max(0.0, float(_env("FLOP_DIRECT_SLOW_TURN_SEC") or 150))
+    except ValueError:
+        return 150.0
+
+
+def note_turn_speed(st: dict, secs, now: int, failed: bool = False) -> None:
+    """Ghi thời gian các lượt vừa xong (trung bình trượt) và lần quá hạn phía miner."""
+    secs = [float(x) for x in (secs or []) if isinstance(x, (int, float)) and x > 0]
+    if secs:
+        avg = sum(secs) / len(secs)
+        old = st.get("turn_s") if now - int(st.get("turn_at") or 0) <= SLOW_SPEED_TTL_SEC else None
+        st["turn_s"] = round(avg if not isinstance(old, (int, float)) else old * (1 - SPEED_EMA) + avg * SPEED_EMA, 1)
+        st["turn_max"] = round(max(secs), 1)
+        st["turn_at"] = int(now)
+    if failed:
+        st["slow_fails"] = [int(t) for t in (st.get("slow_fails") or []) if now - int(t) < SLOW_FAIL_WINDOW_SEC][-5:] + [int(now)]
+
+
+def slow_why(st: dict, now: int) -> str:
+    """'' nếu miner không bị coi là chậm, ngược lại lý do ngắn."""
+    st = st if isinstance(st, dict) else {}
+    fails = [t for t in (st.get("slow_fails") or []) if now - int(t) < SLOW_FAIL_WINDOW_SEC]
+    if len(fails) >= SLOW_FAIL_MAX:
+        return f"{len(fails)} lần quá hạn/24h"
+    lim = slow_turn_sec()
+    ts = st.get("turn_s")
+    if lim and isinstance(ts, (int, float)) and ts >= lim and now - int(st.get("turn_at") or 0) <= SLOW_SPEED_TTL_SEC:
+        return f"{ts:.0f}s/lượt"
+    return ""
 
 
 def own_select_key(st: dict, now: int, total_opens: int) -> tuple:
@@ -2527,14 +2633,18 @@ def _mt_lines(text: str) -> list:
     return out
 
 
-def mt_result(rc, so: str, se: str, chans: list) -> tuple:
+def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
     """Quy kết quả `launch` + journal về dạng `session run` mà step() đã biết xử lý:
     - có kênh -> rc 0, JSON {channel (kênh đầu), extra_channels, completion_tokens, turns, cooperative};
     - không kênh -> rc 1, JSON ok:false (từ chối rõ ràng: journal ghi kênh TRƯỚC khi gửi giao dịch mở)."""
-    turns, tok, err = 0, 0, None
+    turns, tok, err, secs = 0, 0, None, []
     for d in _mt_lines(f"{so or ''}\n{se or ''}"):
         if d.get("ev") == "turn":
             tok += int(d.get("completion_tokens") or 0)
+            try:
+                secs.append(round(float(d.get("secs")), 1))
+            except (TypeError, ValueError):
+                pass
         elif d.get("ev") == "done":
             turns, err = int(d.get("turns") or 0), d.get("error")
     if chans:
@@ -2544,6 +2654,12 @@ def mt_result(rc, so: str, se: str, chans: list) -> tuple:
                "states": [str(c.get("state")) for c in chans]}
         if turns:
             res["reply"] = f"{turns} turns"
+        if secs:
+            res["turn_secs"] = secs
+        fs = {str(k).lower(): str(v.get("tx") or "") for k, v in (settled or {}).items()
+              if isinstance(v, dict) and v.get("ok") and v.get("tx")}
+        if fs:
+            res["force_settled"] = fs
         if err:
             res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
@@ -2590,8 +2706,36 @@ def _journal_channels_from_text(text: str) -> list:
     return out
 
 
-def _multiturn_runner(runner, work: str, name: str, log):
-    """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần."""
+def _settle_orphans(settle, chans: list, log) -> dict:
+    """Kênh bỏ dở có lượt đã xác minh -> gọi `settle` (force_settle phần đã xong), ghi log từng kênh."""
+    if settle is None:
+        return {}
+    cand = [c["channel"] for c in chans if str(c.get("state")) == "orphaned"
+            and int(c.get("turns") or 0) >= settle_min_turns()]
+    if not cand:
+        return {}
+    try:
+        got = settle(cand) or {}
+    except Exception as e:
+        log(f"[direct] chốt lượt đã xong lỗi: {type(e).__name__}: {str(e)[:160]}")
+        return {}
+    for cid, d in got.items():
+        n = d.get("verified") or d.get("turns")
+        if d.get("ok"):
+            log(f"[direct] đã chốt {n} lượt đã xong của kênh bỏ dở {cid[:12]}… (force_settle tx {str(d.get('tx'))[:14]}…, "
+                f"tranh chấp tới block {d.get('challengeEnd')}) — miner được trả, phần cọc còn lại về ví sau finalize")
+        elif d.get("action") == "settle" and "error" not in d:
+            log(f"[direct] chốt lượt đã xong (chỉ đọc): kênh {cid[:12]}… {n} lượt, trả {d.get('payable')} — đủ điều kiện")
+        else:
+            log(f"[direct] không chốt được kênh bỏ dở {cid[:12]}… ({d.get('action') or ''} {d.get('state') or ''}"
+                + (f", lỗi: {d.get('error')}" if d.get("error") else "") + (f", trường kênh: {d.get('keys')}"
+                                                                            if d.get("keys") and d.get("error") else "") + ")")
+    return got
+
+
+def _multiturn_runner(runner, work: str, name: str, log, settle=None):
+    """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần.
+    `settle(channels)`: chốt phần lượt đã xong của kênh bị bỏ dở (xem settle_verified)."""
     def run(cmd, env, timeout):
         t0 = time.monotonic()
         for i in range(4):
@@ -2607,13 +2751,14 @@ def _multiturn_runner(runner, work: str, name: str, log):
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
+        settled = _settle_orphans(settle, chans, log) if chans else {}
         if rc is None:
             if chans:
                 log(f"[direct] kênh nhiều lượt bị ngắt khi quá giờ; journal: "
                     + ", ".join(f"{c['channel'][:12]}… {c.get('state')} {c.get('turns')} lượt" for c in chans))
-                return mt_result(0, so, se, chans)
+                return mt_result(0, so, se, chans, settled)
             return rc, so, se
-        return mt_result(rc, so, se, chans)
+        return mt_result(rc, so, se, chans, settled)
     return run
 
 
@@ -3164,7 +3309,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if kind == "posted" and not p.get("force"):
                 p = {**p, "force": True}            # explorer cho thấy settle cưỡng bức (kênh mồ côi / khôi phục từ KV)
             if (p.get("force") and kind == "open" and age >= STUCK_OPEN_SEC and not p.get("fin_tx")
-                    and (p.get("mt") or MT_SINCE_TS <= int(p.get("ts") or 0) < MT_UNTIL_TS)):
+                    and not p.get("fs_tx") and (p.get("mt") or MT_SINCE_TS <= int(p.get("ts") or 0) < MT_UNTIL_TS)):
                 # Cờ "force" mà kênh vẫn LOCKED nhiều giờ (chưa ai gửi settle): không phải settle cưỡng bức đang chờ
                 # cửa sổ tranh chấp. 18/12: kênh nhiều lượt bị bỏ dở được ghi nhầm "force" (đóng không hợp tác) ->
                 # nằm chờ 7 ngày, không lấy lại cọc, chiếm hết chỗ chờ. Bỏ cờ, xử như kênh kẹt.
@@ -3687,14 +3832,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             f = 0 if (idx is not None and k[0] in (0, 1)) else 1
             # Trong nhóm: miner đòi cọc cao (offer gần đây) trước, rồi theo thứ tự liệt kê.
             hi = -offer_min_known(mstate(m), now) if (f == 0 and focus_high_escrow()) else 0
-            return (f, hi, k[0], idx if f == 0 else 0) + k[1:]
+            slow = 1 if slow_why(mstate(m), now) else 0          # miner chậm / hay quá hạn: sau các miner khác cùng nhóm
+            return (f, slow, hi, k[0], idx if f == 0 else 0) + k[1:]
         rr.sort(key=_own_key)
         tags = {0: "vừa trả", 1: "chưa thử", 2: "từng hỏng", 3: "đủ phần"}
         log(f"[direct] chọn theo kết quả của ví ({own_total} kênh/24h): "
             + ", ".join(f"{m['miner'][:8]}… "
                         + ("tạm bỏ" if own_cooldown(mstate(m), now)
                            else tags[own_select_key(mstate(m), now, own_total)[0]]
-                           + (lambda r: f" {r[0]}/{r[1]}" if r[1] else "")(own_rate(mstate(m), now)))
+                           + (lambda r: f" {r[0]}/{r[1]}" if r[1] else "")(own_rate(mstate(m), now))
+                           + (lambda w: f" chậm ({w})" if w else "")(slow_why(mstate(m), now)))
                         for m in rr[:10]))
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
@@ -3787,15 +3934,26 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             states = list(res.get("states") or [])
             if res.get("multiturn"):
                 rec["mt"] = True
+            fsd = res.get("force_settled") or {}
             if res.get("multiturn") and states and states[0] == "orphaned":
-                rec["error"] = MT_ORPHAN_ERR
+                if fsd.get(ch.lower()):
+                    rec.update(force=True, fs_tx=fsd[ch.lower()][:80])   # đã chốt lượt đã xong: chờ tranh chấp rồi finalize
+                else:
+                    rec["error"] = MT_ORPHAN_ERR
+            if res.get("multiturn"):
+                note_turn_speed(st, res.get("turn_secs") or [], now,
+                                failed=bool(res.get("turn_error")) and any(x in str(res.get("turn_error")).lower()
+                                                                           for x in SLOW_FAIL_ERRORS))
             g["pending"] = g["pending"] + [rec]
             for j, xc in enumerate(res.get("extra_channels") or []):   # SDK mở thêm kênh khi kênh đầu hết hạn
                 if _CHANNEL_RE.match(str(xc)):
                     xr = {"channel": str(xc), "ts": now, "network": network, "miner": m["miner"], "model": m["model"],
                           "max_flop": max_flop}
                     if j + 1 < len(states) and states[j + 1] == "orphaned":
-                        xr["error"] = MT_ORPHAN_ERR
+                        if fsd.get(str(xc).lower()):
+                            xr.update(force=True, fs_tx=fsd[str(xc).lower()][:80])
+                        else:
+                            xr["error"] = MT_ORPHAN_ERR
                     g["pending"] = g["pending"] + [xr]
             if res.get("multiturn"):
                 te = re.sub(r'\\+"', '"', str(res.get("turn_error") or ""))
@@ -4520,7 +4678,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
-            base_runner = _multiturn_runner(runner, work, mt_name, log) if mt_name else runner
+            base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
+                lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,
+                                                                 runner=runner, log=log)))
+                if mt_name else runner)
             if fee_patch_always():   # mọi phiên chạy SDK đã vá (trần phí + chờ lượt) ngay từ lần đầu
                 sess_runner = _turn_check_runner(base_runner, turn_env, log)
             else:                    # CLI trần 50x trước, chỉ chạy lại với SDK vá trần khi bị từ chối vì phí
