@@ -485,7 +485,7 @@ jobs:
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '600' }}
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '16000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
-          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '5' }}
+          FLOP_DIRECT_FEE_RESERVE: ${{ vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
           FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 2400, trần 2400): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
