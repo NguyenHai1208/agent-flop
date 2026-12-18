@@ -185,7 +185,7 @@ def tier(net: dict, now: int) -> tuple:
     n, p = int(r.get("decided") or 0), int(r.get("paid") or 0)
     to10 = int(net.get("recent10_timeouts") or 0)
     lp = net.get("last_paid")
-    age = (now - int(lp)) if lp else None
+    age = max(0, now - int(lp)) if lp else None          # giờ explorer có thể lệch vài phút so với runner
     why = ""
     for i, (name, rate, min_n, max_to, max_age) in enumerate(TIERS):
         if n < min_n:

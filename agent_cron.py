@@ -6092,9 +6092,11 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             return d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
 
         def miner_history(miner):
-            # Kênh của MỘT miner (mọi agent) phủ tới 7 ngày, tối đa 2 trang — chấm độ ổn định (miner_stability).
+            # Kênh của MỘT miner (mọi agent) phủ tới 7 ngày — chấm độ ổn định (miner_stability). Đọc tới khi có >= 60
+            # kênh đã mở quá 1 giờ (nấc tính trên 50 kênh đã quyết định; miner bận mở > 200 kênh/giờ: dry run 18/12 thấy
+            # 2 trang toàn kênh < 1 giờ -> "ít mẫu"), tối đa 5 trang.
             rows = []
-            for page in range(2):
+            for page in range(5):
                 r = _explorer_get(f"{explorer}/api/compute-channels", headers={"User-Agent": UA}, timeout=15,
                                   params={"miner": miner, "limit": "100", "offset": str(100 * page)})
                 r.raise_for_status()
@@ -6105,6 +6107,9 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
                     break
                 oldest = min((flop_direct._ts_sec(x.get("openedAt")) or now for x in data), default=now)
                 if now - oldest > 7 * 86400:
+                    break
+                mature = sum(1 for x in rows if now - (flop_direct._ts_sec(x.get("openedAt")) or now) >= 3600)
+                if mature >= 60:
                     break
             return rows
 
