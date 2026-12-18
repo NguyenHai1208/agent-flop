@@ -5713,6 +5713,50 @@ def did_key_ss58(did: str):
     return flop_gateway.ss58_encode(raw[2:])
 
 
+def direct_silk_focus(state: dict, now: int, get=None):
+    """FLOP_DIRECT_FOCUS_MINERS=auto: nhóm ưu tiên = tối đa 20 miner (có endpoint trong FLOP_DIRECT_MINERS) xếp theo bảng
+    công khai SilkNodes, làm mới mỗi 4 giờ (CHỈ ĐỌC trang HTML, không gọi API riêng của họ). Lỗi -> giữ danh sách cũ
+    hoặc dùng FLOP_DIRECT_FOCUS_FALLBACK. Không phải 'auto' -> None (run_step dùng danh sách tay)."""
+    import flop_direct
+    import silk_rank
+    if not flop_direct.focus_auto():
+        return None
+    get = get or (lambda url: requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0 (agent-flop reader)"}))
+    g = state.setdefault(flop_direct.KEY, {})
+    sf = g.get("silk_focus") if isinstance(g.get("silk_focus"), dict) else {}
+    fb = flop_direct.focus_fallback()
+    if sf.get("miners") and now - int(sf.get("next") or 0) < 0:
+        return list(sf["miners"])
+    model = os.environ.get("FLOP_DIRECT_SILK_MODEL", "qwen3-14b").strip() or "qwen3-14b"
+    pages, errs = [], []
+    for by in silk_rank.SILK_SORTS:
+        try:
+            r = get(f"{silk_rank.SILK_BASE}?by={by}&model={quote(model)}")
+            r.raise_for_status()
+            pages.append(r.text)
+        except Exception as e:
+            errs.append(f"{by}: {type(e).__name__}")
+    rows = silk_rank.merge(pages)
+    cfg, _ = flop_direct.config()
+    configured = [m["miner"] for m in (cfg or {}).get("miners") or []]
+    if not rows:
+        keep = list(sf.get("miners") or fb)
+        g["silk_focus"] = {"ts": int(sf.get("ts") or 0), "next": now + silk_rank.SILK_RETRY_SEC, "miners": keep,
+                           "src": sf.get("src") or "fallback"}
+        print(f"[direct] SilkNodes không đọc được ({', '.join(errs) or 'bảng trống'}) — giữ nhóm ưu tiên "
+              f"{len(keep)} miner, thử lại sau {silk_rank.SILK_RETRY_SEC // 60} phút")
+        return keep
+    sel = silk_rank.select(rows, configured, fb)
+    from_silk = [k for k in sel if any(r["miner"].startswith(k) for r in rows.values())]
+    g["silk_focus"] = {"ts": now, "next": now + silk_rank.SILK_EVERY_SEC, "miners": sel, "src": "silknodes"}
+    no_ep = [r["miner"][:8] for r in sorted(rows.values(), key=lambda r: -(r.get("gn_h") or 0))
+             if not any(r["miner"].startswith(c[:8]) for c in configured)][:8]
+    print(f"[direct] nhóm ưu tiên từ SilkNodes ({len(rows)} miner đọc được, {len(from_silk)} đạt & có endpoint, "
+          f"{len(sel) - len(from_silk)} từ danh sách dự phòng): {' '.join(sel)}"
+          + (f"; miner nhanh nhưng không có endpoint: {' '.join(no_ep)}" if no_ep else ""))
+    return sel
+
+
 DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
                       False: "https://gateway.devnet.flop.network/v1/models"}
 
@@ -6193,6 +6237,12 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
                     _cat["rows"] = None
             return flop_direct.catalog_miners(_cat["rows"], model)
 
+        try:
+            focus = direct_silk_focus(state, now)
+        except Exception as e:
+            print(f"[direct] chọn nhóm ưu tiên từ SilkNodes lỗi ({type(e).__name__}) — dùng danh sách dự phòng")
+            focus = None
+
         r = flop_direct.run_step(
             state, agent_key=private_key, now=now, prompts=prompts, network=network,
             fetch_channel=fetch_channel, book_fn=book if testnet else None, offers_fn=offers,
@@ -6208,7 +6258,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
             ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult,
-            catalog_fn=catalog)
+            catalog_fn=catalog, focus=focus)
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST

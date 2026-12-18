@@ -1951,9 +1951,26 @@ def own_note_open(st: dict, now: int) -> None:
         st["own_opens"] = (own_opens(st, now) + [int(now)])[-OWN_OPENS_KEEP:]
 
 
+def _prefixes(raw: str) -> list:
+    return [x for x in re.split(r"[\s,;|]+", raw or "") if len(x) >= 4]
+
+
 def focus_miners() -> list:
-    """FLOP_DIRECT_FOCUS_MINERS: tiền tố địa chỉ miner (cách nhau khoảng trắng/dấu phẩy) được mở phiên trước nhất."""
-    return [x for x in re.split(r"[\s,;|]+", _env("FLOP_DIRECT_FOCUS_MINERS") or "") if len(x) >= 4]
+    """FLOP_DIRECT_FOCUS_MINERS: tiền tố địa chỉ miner (cách nhau khoảng trắng/dấu phẩy) được mở phiên trước nhất.
+    'auto' = danh sách do agent_cron tính từ SilkNodes (truyền vào run_step qua `focus`); khi đó hàm này trả danh
+    sách dự phòng FLOP_DIRECT_FOCUS_FALLBACK."""
+    raw = _env("FLOP_DIRECT_FOCUS_MINERS") or ""
+    if raw.strip().lower() == "auto":
+        return focus_fallback()
+    return _prefixes(raw)
+
+
+def focus_auto() -> bool:
+    return (_env("FLOP_DIRECT_FOCUS_MINERS") or "").strip().lower() == "auto"
+
+
+def focus_fallback() -> list:
+    return _prefixes(_env("FLOP_DIRECT_FOCUS_FALLBACK") or "")
 
 
 def own_select_key(st: dict, now: int, total_opens: int) -> tuple:
@@ -2733,7 +2750,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None, focus=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -3624,7 +3641,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
     if own_on and len(rr) > 1:
         # Xếp CUỐI theo kết quả của chính ví (sort ổn định: cùng khoá giữ thứ tự nhóm ưu tiên / vòng xoay ở trên).
-        focus = focus_miners()
+        focus = list(focus) if focus else focus_miners()
 
         def _own_key(m):
             k = own_select_key(mstate(m), now, own_total)
