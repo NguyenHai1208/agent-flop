@@ -5208,46 +5208,111 @@ def test_kv_level_one_shortens_errors_and_drops_expired_holds():
 
 # --- chọn theo độ ổn định (FLOP_DIRECT_SELECT=stable) --------------------------------------------------------------
 
-def _paid_rows(n, pay="PAID", status="settled"):
-    return [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 4000 - i) * 1000, "paymentStatus": pay, "status": status,
-             "observationHead": "finalized"} for i in range(n)]
+def _paid_rows(n, pay="PAID", status="settled", age=4000, start=0):
+    return [{"channelId": f"0x{start + i:064x}", "openedAt": (NOW - age - i) * 1000, "paymentStatus": pay,
+             "status": status, "observationHead": "finalized"} for i in range(n)]
 
 
-def test_stable_select_ranks_by_onchain_paid_and_skips_unstable(monkeypatch, three_miners):
+def _any_offer(miner, mh):
+    return [offer(miner=miner, model_hash=mh or MH)]
+
+
+def test_stable_select_ranks_by_tier_and_skips_unstable(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
-    hist = {MINER: _paid_rows(30, "REFUNDED", "timedout"), M2: _paid_rows(30), M3: _paid_rows(3)}
+    hist = {MINER: _paid_rows(30, "REFUNDED", "timedout"), M2: _paid_rows(40, age=3700), M3: _paid_rows(3)}
     calls, logs, cli = [], [], MultiCLI()
     st = {}
-    step(st, cli, log=logs.append, miner_history_fn=lambda a: calls.append(a) or hist[a])
+    step(st, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: calls.append(a) or hist[a])
     assert set(calls) == {MINER, M2, M3}
     line = next(x for x in logs if "xếp hạng ổn định" in x)
-    assert line.index(M2[:8]) < line.index(M3[:8]) and "tạm loại 1" in line, line
-    assert any("tạm loại miner" in x and MINER[:8] in x and "timeout" in x for x in logs), logs
-    assert mst(st, M2)["stab"]["net"]["recent"]["paid"] == 20
+    assert f"{M2[:8]}… B" in line and M3[:8] not in line, line                 # 40/40 PAID, PAID gần nhất 61 phút -> B
+    assert "không đạt nấc 1" in line and "tạm loại 1" in line and "ví 24h: 0/0" in line, line
+    assert cli.miners() == [M2]                                               # chỉ miner đạt nấc được mở
+    assert mst(st, M2)["stab"]["net"]["r50"]["paid"] == 40
     calls.clear()
-    step(st, MultiCLI(), now=NOW + 60, miner_history_fn=lambda a: calls.append(a) or hist[a])
-    assert calls == []                                                          # chưa tới hạn làm mới
+    step(st, MultiCLI(), now=NOW + 60, offers_fn=_any_offer, miner_history_fn=lambda a: calls.append(a) or hist[a])
+    assert M3 not in calls and MINER not in calls                              # chưa tới hạn làm mới
+
+
+def test_stable_select_rescans_once_then_skips_the_run(monkeypatch, three_miners):
+    # Không miner nào đạt nấc: chờ STAB_RESCAN_SEC rồi đọc lại MỘT lần; vẫn không có thì không mở gì.
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    sleeps = []
+    monkeypatch.setattr(fd, "_sleep", lambda s: sleeps.append(s))
+    hist = {MINER: _paid_rows(25), M2: _paid_rows(10), M3: _paid_rows(3)}           # 25 < 30 mẫu nấc A/B, đạt C
+    hist[MINER] = _paid_rows(25, age=4 * 3600)                                      # ... nhưng PAID gần nhất 4h trước
+    logs, cli = [], MultiCLI()
+    step({}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+    assert cli.sessions() == [] and sleeps.count(fd.STAB_RESCAN_SEC) == 1
+    assert any("không miner nào đạt nấc — chờ" in x for x in logs), logs
+    assert any("quét lại: 0 miner đạt nấc — bỏ lượt" in x for x in logs), logs
+
+
+def test_stable_select_prefers_miner_that_just_paid_the_wallet(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _paid_rows(40, age=3700), M2: _paid_rows(40, age=3700), M3: _paid_rows(3)}
+    st = {}
+    fd.own_note(st.setdefault(fd.KEY, {}).setdefault("miners", {}), M2, True, NOW - 600) if False else None
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a], now=NOW)
+    first = cli.miners()[0]
+    other = M2 if first == MINER else MINER
+    # ví vừa được trả với `other` -> lượt sau `other` đi trước dù điểm mạng bằng nhau
+    mst(st, other)["own_hist"] = [[NOW - 100, 1]]
+    mst(st, first)["own_hist"] = []
+    cli2 = MultiCLI()
+    step(st, cli2, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a], now=NOW + 400)
+    assert cli2.miners()[0] == other
+
+
+def test_stable_select_rests_miner_after_one_own_failure(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _paid_rows(40, age=3700), M2: _paid_rows(40, age=3700), M3: _paid_rows(3)}
+    st, logs = {}, []
+    step(st, MultiCLI(), offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+    for m in (MINER, M2):
+        mst(st, m)["own_hist"] = []
+    mst(st, MINER)["own_hist"] = [[NOW + 300, 0]]                              # vừa hỏng 1 lần -> nghỉ 6 giờ
+    cli = MultiCLI()
+    step(st, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a], now=NOW + 400)
+    assert cli.miners() == [M2] and "tạm loại 1" in next(x for x in logs if "xếp hạng ổn định" in x)
+    assert __import__("miner_stability").own_rest(mst(st, MINER), NOW + 400).startswith("ví vừa hỏng 1 lần")
+
+
+def test_stable_select_needs_two_free_slots_when_known(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    busy = _paid_rows(3, "LOCKED", "open", age=300, start=500)                 # 3 kênh đang mở
+    hist = {MINER: _paid_rows(40, age=3700) + busy, M2: _paid_rows(30, "REFUNDED", "timedout"), M3: _paid_rows(3)}
+    st, logs = {}, []
+    fd_state = st.setdefault(fd.KEY, {})
+    step(st, MultiCLI(), offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])                    # nạp số liệu
+    mst(st, MINER)["busy_slots"] = "4/4"                                       # miner có 4 chỗ
+    for m in (MINER, M2):
+        mst(st, m)["own_hist"] = []
+        mst(st, m).pop("wait_until", None)
+    g = st[fd.KEY]
+    g["pending"] = []
+    cli = MultiCLI()
+    step(st, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a], now=NOW + 400)
+    assert cli.miners() == [] and any("chỉ còn 1 chỗ (3 kênh đang mở / 4 chỗ)" in x for x in logs), logs
 
 
 def test_own_select_mode_keeps_the_old_ordering(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
     logs = []
-    step({}, MultiCLI(), log=logs.append, miner_history_fn=lambda a: [])
+    step({}, MultiCLI(), log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: [])
     assert any("chọn theo kết quả của ví" in x for x in logs) and not any("xếp hạng ổn định" in x for x in logs)
 
 
-def test_stable_select_puts_unmeasured_miners_after_measured_ones(monkeypatch, three_miners):
-    # Miner chưa có số liệu mạng (explorer lỗi giữa chừng) không được vượt miner đã đo dù điểm mặc định cao hơn.
+def test_stable_select_does_not_open_unmeasured_miners(monkeypatch, three_miners):
+    # Miner chưa có số liệu mạng (explorer lỗi) không đạt nấc nào -> không mở, kể cả khi miner khác cũng không đạt.
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
-    rows = [{"channelId": f"0x{i:064x}", "openedAt": (NOW - 8 * 3600 - i) * 1000,
-             "paymentStatus": "PAID" if i % 5 > 1 else "REFUNDED", "status": "settled" if i % 5 > 1 else "refunded",
-             "observationHead": "finalized"} for i in range(30)]
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
 
     def hist(a):
         if a == M2:
-            return rows
+            return _paid_rows(40, age=3700)
         raise RuntimeError("explorer lỗi với miner này")
-    logs = []
-    step({}, MultiCLI(), log=logs.append, miner_history_fn=hist)
-    line = next(x for x in logs if "xếp hạng ổn định" in x)
-    assert line.index(M2[:8]) < min(line.index(MINER[:8]), line.index(M3[:8])), line
+    cli = MultiCLI()
+    step({}, cli, offers_fn=_any_offer, miner_history_fn=hist)
+    assert cli.miners() == [M2]

@@ -1194,7 +1194,7 @@ _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", 
                 "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset", "op_hold")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
-                  "own_fail", "rate", "own_hist", "gate", "own_opens", "turn_s", "turn_at", "slow_fails")
+                  "own_fail", "rate", "own_hist", "gate", "own_opens", "turn_s", "turn_at", "slow_fails", "busy_slots")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final", "no_blame", "mt", "fs_tx", "own_noted")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
@@ -1232,7 +1232,7 @@ def rebind_wallet(g: dict, addr: str, log=print) -> dict:
 # Các mức sau đó: bỏ dần kênh lỗi CŨ NHẤT (không phải kênh đang chờ finalize) — sao lưu thiếu vẫn hơn không sao lưu được.
 _SAFE_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
                "unknown_day", "fail_streak")
-_SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s")
+_SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s", "own_hist")
 _SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tries", "fin_at", "fin_tx", "max_flop",
                  "rec_tx", "hold", "mt", "fs_tx", "own_noted")
 _SLIM_DONE = 25
@@ -2045,6 +2045,9 @@ def own_select_on() -> bool:
 # SilkNodes/FLOP 24h không tham gia xếp hạng. "own" = cách cũ (nhóm ưu tiên + kết quả của ví).
 STAB_REFRESH_SEC = 3600
 STAB_REFRESH_MAX = 8
+STAB_FRESH_SEC = 300           # ngay trước khi mở: số liệu mạng của miner cũ hơn chừng này thì đọc lại (không dùng cache cũ)
+STAB_RESCAN_SEC = 90
+STAB_MIN_FREE_SLOTS = 2        # kênh nhiều lượt giữ chỗ lâu: cần >= 2 chỗ trống (khi biết số chỗ của miner)           # không miner nào đạt nấc: chờ chừng này rồi quét lại MỘT lần, vẫn không có thì bỏ lượt
 STAB_REFRESH_COLD = 24          # miner CHƯA có số liệu mạng (lượt đầu / sau 6h): làm mới nhiều hơn để xếp hạng đủ
 STAB_MAX_AGE_SEC = 6 * 3600
 
@@ -2157,11 +2160,11 @@ SPEED_EMA = 0.5
 
 
 def slow_turn_sec() -> float:
-    """FLOP_DIRECT_SLOW_TURN_SEC: giây/lượt trung bình từ đó miner bị coi là chậm (mặc định 150; 0 = tắt)."""
+    """FLOP_DIRECT_SLOW_TURN_SEC: giây/lượt trung bình từ đó miner bị coi là chậm (mặc định 120; 0 = tắt)."""
     try:
-        return max(0.0, float(_env("FLOP_DIRECT_SLOW_TURN_SEC") or 150))
+        return max(0.0, float(_env("FLOP_DIRECT_SLOW_TURN_SEC") or 120))
     except ValueError:
-        return 150.0
+        return 120.0
 
 
 def note_turn_speed(st: dict, secs, now: int, failed: bool = False) -> None:
@@ -2610,6 +2613,12 @@ def mt_turns() -> int:
     return _int_env("FLOP_DIRECT_MT_TURNS", 5, 1, 100)
 
 
+def mt_keep_turns() -> int:
+    """FLOP_DIRECT_MT_KEEP_TURNS: số câu trả lời trước giữ trong đề mỗi lượt (mặc định 2). Đề ngắn -> miner xử lý nhanh,
+    ít quá hạn ở lượt cuối; số token ra mỗi lượt không đổi."""
+    return _int_env("FLOP_DIRECT_MT_KEEP_TURNS", 2, 1, 50)
+
+
 def mt_max_sec() -> int:
     """FLOP_DIRECT_MT_MAX_SEC: không bắt đầu lượt mới sau chừng này giây (mặc định 600 = 10 phút, đủ cho 5 lượt ~1–2 phút). Kênh càng dài càng dễ
     gặp WS RPC đứt (17/12: đứt sau ~11 và ~38 phút) — CLI chết thì kênh không đóng hợp tác, miner không được trả."""
@@ -2656,7 +2665,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
     # bỏ, agent con chạy với mặc định (15 lượt, 2048 token, ngữ cảnh 40 000) -> 18/12 mọi kênh qwen3-14b hỏng ngay lượt 1
     # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
     mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": mt_max_sec(),
-              "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}"}
+              "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
+              "keep_turns": mt_keep_turns()}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
@@ -2682,7 +2692,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
             "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
-            "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "16000"}  # ~3 500 token vào: miner hết hạn ở ~8 000
+            "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "16000",
+            "FLOP_MT_KEEP_TURNS": str(mt_keep_turns())}  # ~3 500 token vào: miner hết hạn ở ~8 000
 
 
 def mt_journal_channels(work: str, name: str) -> list:
@@ -3588,6 +3599,48 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             import miner_stability
             _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now)
         return _stab_cache[k]
+
+    def _stab_stale(m):
+        sv = mstate(m).get("stab")
+        net = _stab_net(m)
+        return net is None or "r50" not in net or now - int((sv or {}).get("at") or 0) >= STAB_REFRESH_SEC
+
+    def _stab_read(m):
+        """Đọc lại kênh của miner từ explorer -> lưu số liệu mạng. True nếu đọc được."""
+        import miner_stability
+        rows = miner_history_fn(m["miner"])
+        mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(rows, now), "read": int(time.time())}
+        _stab_cache.pop(_mkey(m["miner"]), None)
+        return True
+
+    def _stab_sort():
+        import miner_stability
+        _stab_cache.clear()
+        rr.sort(key=lambda m: miner_stability.sort_key((m, _stab_score(m))))
+
+    def _stab_recheck(m):
+        """Ngay trước khi mở: số liệu mạng cũ hơn STAB_FRESH_SEC thì đọc lại; '' nếu miner vẫn đạt nấc và còn >= 2 chỗ
+        (khi biết số chỗ), không thì lý do. Explorer lỗi -> dùng số liệu đã có (đã đạt nấc lúc xếp hạng)."""
+        sv = mstate(m).get("stab") or {}
+        if miner_history_fn is not None and not _explorer["down"] and \
+                time.time() - int(sv.get("read") or sv.get("at") or 0) > STAB_FRESH_SEC:
+            try:
+                _stab_read(m)
+            except Exception:
+                pass
+        r = _stab_score(m)
+        if r["excl"]:
+            return f"không ổn định (số liệu mới): {r['excl']}"
+        if r.get("tier") is None:
+            return f"số liệu mới: {r['tier_why']}"
+        net = _stab_net(m) or {}
+        mm = re.match(r"(\d+)/(\d+)$", str(mstate(m).get("busy_slots") or ""))
+        busy_n = net.get("open_now")
+        if mm and isinstance(busy_n, int) and int(mm.group(2)) - busy_n < STAB_MIN_FREE_SLOTS:
+            mstate(m).update(wait_until=now + SLOT_WATCH_EVERY * 4, wait_why="chỉ còn ít chỗ")
+            return (f"chỉ còn {max(0, int(mm.group(2)) - busy_n)} chỗ ({busy_n} kênh đang mở / {mm.group(2)} chỗ) — "
+                    f"kênh {mt_turns()} lượt cần ít nhất {STAB_MIN_FREE_SLOTS} chỗ trống")
+        return ""
     _explorer = {"down": False}
 
     _big = []
@@ -3692,6 +3745,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _stab_logged.add(_mkey(m["miner"]))
                     log(f"[direct] tạm loại miner {m['miner'][:8]}… (không ổn định): {ex}")
                 return "unstable"
+            if _stab_score(m).get("tier") is None:
+                return "no_tier"
         op = operator_key(m.get("endpoint") or "")
         oh = (g.get("op_hold") or {}).get(op) if op else None
         if isinstance(oh, dict) and int(oh.get("until") or 0) > now:
@@ -3928,7 +3983,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
     if stable_select_on() and len(rr) > 1:
         import miner_stability
-        stale = sorted((m for m in rr if now - int((mstate(m).get("stab") or {}).get("at") or 0) >= STAB_REFRESH_SEC),
+        stale = sorted((m for m in rr if _stab_stale(m)),
                        key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
         fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
@@ -3937,7 +3992,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
                     break
                 try:
-                    rows = miner_history_fn(m["miner"])
+                    _stab_read(m)
                 except Exception as e:
                     # Lỗi của MỘT miner (dry run 18/12: 6/65 miner explorer trả lỗi) không dừng cả lượt làm mới;
                     # 3 lỗi liền nhau mới coi explorer sập.
@@ -3948,20 +4003,26 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         break
                     continue
                 errs = 0
-                mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(rows, now)}
                 fresh_n += 1
-        _stab_cache.clear()
-        # Miner chưa có số liệu mạng (chưa kịp đọc / explorer lỗi) xếp SAU mọi miner đã đo mà không bị loại: điểm mặc định
-        # 0.5 không được vượt miner đã chứng minh (lượt 20:25 18/12: 4 miner chưa đo đứng top 5).
-        rr.sort(key=lambda m: (1 if _stab_score(m)["excl"] else 0, 1 if _stab_net(m) is None else 0,
-                               -_stab_score(m)["score"]))
-        top = [m for m in rr if not _stab_score(m)["excl"]]
+        # Xếp: không bị loại -> nấc cao (A > B > C) -> ví vừa được trả với miner -> điểm. Miner không đạt nấc nào (kể cả
+        # chưa có số liệu mạng) không được mở (blocked "no_tier").
+        _stab_sort()
+        names = [t[0] for t in miner_stability.TIERS]
+        top = [m for m in rr if not _stab_score(m)["excl"] and _stab_score(m).get("tier") is not None]
+        n_ex = sum(1 for m in rr if _stab_score(m)["excl"])
+        cnt = {nm: sum(1 for m in top if _stab_score(m)["tier"] == i) for i, nm in enumerate(names)}
+        op_, on_ = 0, 0
+        for m in rr:
+            a, b = miner_stability.own_counts(mstate(m), now)
+            op_, on_ = op_ + a, on_ + b
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
-            + (f", explorer lỗi {err_last}" if err_last else "") + "): "
-            + ", ".join(f"{m['miner'][:8]}… {_stab_score(m)['score']:.2f}"
-                        + (f" [{miner_stability.describe(_stab_net(m))}]" if i < 5 else "")
-                        for i, m in enumerate(top[:10]))
-            + (f" | tạm loại {len(rr) - len(top)}" if len(rr) > len(top) else ""))
+            + (f", explorer lỗi {err_last}" if err_last else "") + f"; ví 24h: {op_}/{on_} kênh được trả"
+            + "; nấc " + " ".join(f"{k}={v}" for k, v in cnt.items())
+            + f", không đạt nấc {len(rr) - len(top) - n_ex}, tạm loại {n_ex}): "
+            + (", ".join(f"{m['miner'][:8]}… {names[_stab_score(m)['tier']]} {_stab_score(m)['score']:.2f}"
+                         + (" (ví vừa được trả)" if _stab_score(m).get("own_paid") else "")
+                         + (f" [{_stab_score(m)['tier_why']}]" if i < 5 else "")
+                         for i, m in enumerate(top[:10])) or "không miner nào đạt nấc"))
     elif own_on and len(rr) > 1:
         # Xếp CUỐI theo kết quả của chính ví (sort ổn định: cùng khoá giữ thứ tự nhóm ưu tiên / vòng xoay ở trên).
         focus = list(focus) if focus else focus_miners()
@@ -4358,6 +4419,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return stop
 
     watch = {"spent": 0, "keys": [], "logged": False, "extra": 0}   # canh chỗ trống (slot_watch_sec)
+    rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
     def busy_list():
         return [x for x in rr if blocked(x) == "backoff" and str(mstate(x).get("wait_why") or "") == BUSY_WHY
@@ -4414,6 +4476,26 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         offer_cache.pop(kx, None)
                         asked.pop(kx, None)
                     continue
+                if (stable_select_on() and not rescan["done"] and not out["opened"] and not flights
+                        and miner_history_fn is not None and not _explorer["down"]
+                        and (deadline is None or clock() + STAB_RESCAN_SEC + cfg["timeout"] + 30 <= deadline)
+                        and not any(blocked(x) in ("", "backoff") for x in rr)
+                        and any(blocked(x) == "no_tier" for x in rr)):
+                    # Không miner nào đạt nấc: không mở bừa — chờ rồi đọc lại các miner gần đạt nhất, quét lại MỘT lần.
+                    rescan["done"] = True
+                    near = [x for x in rr if blocked(x) == "no_tier"][:STAB_REFRESH_MAX]
+                    log(f"[direct] không miner nào đạt nấc — chờ {STAB_RESCAN_SEC} giây rồi quét lại {len(near)} miner")
+                    _sleep(STAB_RESCAN_SEC)
+                    for x in near:
+                        try:
+                            _stab_read(x)
+                        except Exception:
+                            break
+                    _stab_sort()
+                    ok_n = sum(1 for x in rr if not blocked(x))
+                    log(f"[direct] quét lại: {ok_n} miner đạt nấc" + ("" if ok_n else " — bỏ lượt này, không mở bừa"))
+                    watch["extra"] += len(rr)
+                    continue
                 if not out["opened"] and not flights:
                     cnt, soon = {}, None
                     for mm in miners:
@@ -4450,6 +4532,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {nr}; thử miner khác, kiểm lại sau "
                         f"{NOT_READY_BACKOFF_SEC // 60} phút")
                     last = ("not_ready", f"miner {m['miner'][:8]}…: {nr}")
+                    continue
+            if stable_select_on():
+                fw = _stab_recheck(m)
+                if fw:
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {fw}")
+                    last = ("unstable", f"miner {m['miner'][:8]}…: {fw}")
                     continue
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").

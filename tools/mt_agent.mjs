@@ -22,6 +22,8 @@ const turns = Math.max(1, Math.min(200, parseInt(pick("turns", "FLOP_MT_TURNS", 
 const capTokens = parseInt(process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS || "0", 10) || 8192;
 const maxTokens = Math.max(16, Math.min(8192, capTokens, parseInt(pick("max_tokens", "FLOP_MT_MAX_TOKENS", "1024"), 10) || 1024));
 const ctxChars = Math.max(4000, Math.min(200000, parseInt(pick("ctx_chars", "FLOP_MT_CTX_CHARS", "16000"), 10) || 16000));
+// Số lượt trước (câu trả lời) tối đa giữ trong đề: lượt 5 mang cả 4 lượt trước -> miner prefill lâu, dễ quá hạn (19/12).
+const keepTurns = Math.max(1, Math.min(50, parseInt(pick("keep_turns", "FLOP_MT_KEEP_TURNS", "2"), 10) || 2));
 const turnMs = Math.max(30000, Math.min(900000, parseInt(pick("turn_ms", "FLOP_MT_TURN_MS", "600000"), 10) || 600000));
 const promptsFile = pick("prompts", "FLOP_MT_PROMPTS", "");
 // Không bắt đầu lượt mới sau chừng này giây: quá hạn kênh (offer ~1200 block) thì SDK mở kênh MỚI để chạy tiếp.
@@ -69,7 +71,8 @@ function trim(history) {
     budget -= n;
     j -= 1;
   }
-  while (j >= 1) {
+  let kept = 1;
+  while (j >= 1 && kept < keepTurns) {
     const u = mid[j];
     const a = mid[j - 1];
     const need = u.content.length + a.content.length;
@@ -78,6 +81,7 @@ function trim(history) {
     keep.unshift(a);
     budget -= need;
     j -= 2;
+    kept += 1;
   }
   return [first, ...keep, last];
 }

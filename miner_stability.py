@@ -43,7 +43,14 @@ OWN_W_MAX = 0.6
 OWN_PRIOR_N = 4
 OWN_FAIL_PENALTY = 0.10              # mỗi lần quá hạn phía miner (24 giờ) của chính ví
 SLOW_PENALTY = 0.10
-SLOW_TURN_SEC = 150
+SLOW_TURN_SEC = 120
+RATE_N = 50                          # tỉ lệ cho NẤC tính trên tối đa 50 kênh đã quyết định gần nhất
+# NẤC (19/12): (tên, PAID tối thiểu, số kênh đã quyết định tối thiểu, timeout tối đa trong 10 kênh gần nhất,
+# giây tối đa từ lần PAID gần nhất). Dùng nấc cao nhất còn miner mở được; không đạt nấc nào thì không mở.
+# Không hạ dưới 80%: kênh 5 lượt khó hơn kênh thường (mỗi lượt cần ~96% để cả kênh đạt 80%).
+TIERS = (("A", 0.90, 30, 0, 3600), ("B", 0.85, 30, 1, 7200), ("C", 0.80, 20, 1, 3 * 3600))
+OWN_FAIL_REST_SEC = 6 * 3600         # ví hỏng 1 lần với miner -> nghỉ 6 giờ
+OWN_FAIL2_REST_SEC = DAY             # hỏng 2 lần / 24 giờ -> nghỉ 24 giờ
 EXCL_RECENT_TIMEOUTS = (10, 3)       # >= 3 timeout trong 10 kênh đã quyết định gần nhất
 EXCL_DAY_RATE = (10, 0.40)           # >= 10 kênh đã quyết định 24h mà PAID < 40%
 EXCL_OWN_FAILS = 2                   # ví hỏng >= 2 lần trong 24h, 0 lần được trả
@@ -112,12 +119,29 @@ def net_stats(rows, now: int) -> dict:
     decided = [k for _, k in mature if k != "pending"]
     paid_ts = [t for t, k in items if k == "paid"]
     return {"recent": _count(decided[:RECENT_N]),
+            "r50": _count(decided[:RATE_N]),
             "recent10_timeouts": sum(1 for k in decided[:EXCL_RECENT_TIMEOUTS[0]] if k == "timeout"),
             "d1": _count(k for t, k in mature if now - t <= DAY),
             "d7": _count(k for _, k in mature),
             "young": sum(1 for t, _ in items if now - t < MATURE_SEC),
+            "open_now": open_now(rows, now),
             "last_paid": max(paid_ts) if paid_ts else None,
             "oldest": items[-1][0] if items else None, "n_rows": len(items)}
+
+
+def open_now(rows, now: int, window: int = 3600) -> int:
+    """Số kênh đang mở (LOCKED / open, mở trong `window` giây) của miner — ước lượng số chỗ đang bận."""
+    n, seen = 0, set()
+    for r in rows or []:
+        if not isinstance(r, dict) or r.get("channelId") in seen:
+            continue
+        seen.add(r.get("channelId"))
+        t = _ts(r.get("openedAt"))
+        if t is None or not (0 <= now - t <= window):
+            continue
+        if str(r.get("paymentStatus") or "").upper() == "LOCKED" or str(r.get("status") or "").lower() == "open":
+            n += 1
+    return n
 
 
 def bayes(p: int, n: int, prior: float = PRIOR, k: int = PRIOR_N) -> float:
@@ -128,6 +152,56 @@ def own_counts(st: dict, now: int) -> tuple:
     hist = [h for h in ((st or {}).get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
     recent = [h for h in hist if 0 <= now - int(h[0] or 0) <= DAY]
     return sum(1 for h in recent if h[1]), len(recent)
+
+
+def _own_fails(st: dict, now: int, window: int = DAY) -> list:
+    return sorted(int(h[0]) for h in ((st or {}).get("own_hist") or [])
+                  if isinstance(h, list) and len(h) == 2 and not h[1] and 0 <= now - int(h[0] or 0) <= window)
+
+
+def own_rest(st: dict, now: int) -> str:
+    """'' hoặc lý do nghỉ theo kết quả của CHÍNH VÍ: 2 lần hỏng cách nhau <= 24h -> nghỉ 24h tính từ lần thứ 2;
+    hỏng 1 lần -> nghỉ 6h."""
+    f = _own_fails(st, now, 2 * DAY)
+    if len(f) >= 2 and f[-1] - f[-2] <= DAY and now - f[-1] < OWN_FAIL2_REST_SEC:
+        return f"ví hỏng 2 lần/24h (nghỉ tới {time.strftime('%H:%M', time.gmtime(f[-1] + OWN_FAIL2_REST_SEC))} UTC)"
+    if f and now - f[-1] < OWN_FAIL_REST_SEC:
+        return f"ví vừa hỏng 1 lần (nghỉ tới {time.strftime('%H:%M', time.gmtime(f[-1] + OWN_FAIL_REST_SEC))} UTC)"
+    return ""
+
+
+def own_recent_paid(st: dict, now: int) -> bool:
+    """Kết cục GẦN NHẤT của ví với miner (24h) là được trả -> ưu tiên dùng lại."""
+    h = [x for x in ((st or {}).get("own_hist") or []) if isinstance(x, list) and len(x) == 2
+         and 0 <= now - int(x[0] or 0) <= DAY]
+    return bool(h) and bool(max(h, key=lambda x: int(x[0]))[1])
+
+
+def tier(net: dict, now: int) -> tuple:
+    """(chỉ số nấc 0..len(TIERS)-1 | None, mô tả). Chỉ dùng số liệu mạng; luật của ví nằm trong score()["excl"]."""
+    if not net:
+        return None, "không có số liệu mạng"
+    r = net.get("r50") or net.get("recent") or {}
+    n, p = int(r.get("decided") or 0), int(r.get("paid") or 0)
+    to10 = int(net.get("recent10_timeouts") or 0)
+    lp = net.get("last_paid")
+    age = (now - int(lp)) if lp else None
+    why = ""
+    for i, (name, rate, min_n, max_to, max_age) in enumerate(TIERS):
+        if n < min_n:
+            why = f"ít mẫu ({n} kênh)"
+            continue
+        if p < rate * n:
+            why = f"PAID {p}/{n}"
+            continue
+        if to10 > max_to:
+            why = f"{to10} timeout/10 kênh gần nhất"
+            continue
+        if age is None or age > max_age:
+            why = "không PAID trong " + (f"{age // 60} phút" if age is not None else "7 ngày")
+            continue
+        return i, f"nấc {name}: PAID {p}/{n}, TO {to10}/10, PAID gần nhất {age // 60} phút"
+    return None, f"không đạt nấc nào ({why})"
 
 
 def score(net: dict, st: dict, now: int) -> dict:
@@ -161,8 +235,9 @@ def score(net: dict, st: dict, now: int) -> dict:
     if on:
         w = OWN_W_MAX * on / (on + OWN_PRIOR_N)
         s = (1 - w) * s + w * bayes(op, on, k=OWN_PRIOR_N)
-        if on - op >= EXCL_OWN_FAILS and op == 0 and not excl:
-            excl = f"ví hỏng {on - op}/{on} kênh 24h"
+    rest = own_rest(st, now)
+    if rest and not excl:
+        excl = rest
     sf = [t for t in (st.get("slow_fails") or []) if 0 <= now - int(t) < DAY]
     if sf:
         s -= OWN_FAIL_PENALTY * len(sf)
@@ -173,15 +248,24 @@ def score(net: dict, st: dict, now: int) -> dict:
     if isinstance(ts_, (int, float)) and ts_ >= SLOW_TURN_SEC and now - int(st.get("turn_at") or 0) <= 3 * DAY:
         s -= SLOW_PENALTY
         flags.append(f"chậm {ts_:.0f}s/lượt")
-    return {"score": round(max(0.0, min(1.0, s)), 4), "excl": excl, "flags": flags, "own": (op, on)}
+    ti, tw = tier(net, now)
+    return {"score": round(max(0.0, min(1.0, s)), 4), "excl": excl, "flags": flags, "own": (op, on),
+            "tier": ti, "tier_why": tw, "own_paid": own_recent_paid(st, now)}
 
 
 def rank(miners, nets: dict, states: dict, now: int = None) -> list:
     """[(miner, kết quả score)] xếp: không bị loại trước, điểm cao trước. `nets`/`states` theo địa chỉ miner."""
     now = int(time.time()) if now is None else now
     out = [(m, score(nets.get(m), states.get(m) or {}, now)) for m in miners]
-    out.sort(key=lambda x: (1 if x[1]["excl"] else 0, -x[1]["score"]))
+    out.sort(key=sort_key)
     return out
+
+
+def sort_key(item) -> tuple:
+    """(miner, score) -> khoá: không bị loại, nấc cao, ví vừa được trả, điểm cao trước."""
+    r = item[1]
+    t = r.get("tier")
+    return (1 if r["excl"] else 0, len(TIERS) if t is None else t, 0 if r.get("own_paid") else 1, -r["score"])
 
 
 def describe(net: dict) -> str:

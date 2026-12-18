@@ -117,8 +117,11 @@ def main() -> int:
     for i, (a, r) in enumerate(ok_ready[:20], 1):
         host = re.sub(r"^https?://", "", info[a]["endpoint"])[:38]
         op, on = r["own"]
-        print(f"{i:2d}. {a[:8]}… điểm {r['score']:.3f} | {ms.describe(nets[a])} | ví {op}/{on} | {host}"
+        tn = ms.TIERS[r["tier"]][0] if r.get("tier") is not None else "-"
+        print(f"{i:2d}. {a[:8]}… nấc {tn} điểm {r['score']:.3f} | {r['tier_why']} | {ms.describe(nets[a])} | ví {op}/{on} | {host}"
               + (f" | {', '.join(r['flags'])}" if r["flags"] else "") + (" | có trên SilkNodes" if info[a]["silk"] else ""))
+    cnt = {t[0]: sum(1 for _, r in ok_ready if r.get("tier") == i) for i, t in enumerate(ms.TIERS)}
+    print(f"\n[stab] miner sẵn sàng theo nấc: {cnt}, không đạt nấc: {sum(1 for _, r in ok_ready if r.get('tier') is None)}")
     print("\n=== BỊ LOẠI TẠM ===")
     for a, r in ranked:
         if r["excl"]:

@@ -43,7 +43,7 @@ def test_own_results_blend_in_and_repeated_own_failures_exclude():
     net = ms.net_stats([row(i, "PAID", age=4000 + i) for i in range(30)], NOW)
     st = {"own_hist": [[NOW - 100, 0], [NOW - 50, 0]]}
     r = ms.score(net, st, NOW)
-    assert r["excl"] == "ví hỏng 2/2 kênh 24h" and r["score"] < ms.score(net, {}, NOW)["score"]
+    assert r["excl"].startswith("ví hỏng 2 lần/24h") and r["score"] < ms.score(net, {}, NOW)["score"]
     st2 = {"slow_fails": [NOW - 10, NOW - 20]}
     assert ms.score(net, st2, NOW)["excl"] == "quá hạn 2 lần/24h"
 
@@ -70,3 +70,42 @@ def test_stuck_locked_channels_count_against_the_miner():
     rows = [row(i, "LOCKED", "open", age=3 * 3600 + i) for i in range(5)] + [row(10 + i, "PAID") for i in range(5)]
     st = ms.net_stats(rows, NOW)
     assert st["recent"]["decided"] == 10 and st["recent"]["unknown"] == 5 and st["recent"]["paid"] == 5
+
+
+def test_tiers_relax_step_by_step_but_never_below_80_percent():
+    a = ms.net_stats([row(i, "PAID", age=3700 + i) for i in range(40)] + [row(99, "PAID", age=600)], NOW)
+    assert ms.tier(a, NOW)[0] == 0                                         # A: 100%, 0 TO, PAID 10 phút trước
+    b = ms.net_stats([row(i, "PAID", age=4000 + i) for i in range(34)] +
+                     [row(100 + i, "REFUNDED", "refunded", age=5000 + i) for i in range(6)], NOW)
+    assert ms.tier(b, NOW)[0] == 1                                         # 85%, PAID 67 phút trước -> B
+    c = ms.net_stats([row(i, "PAID", age=2 * 3600 + i) for i in range(17)] +
+                     [row(100 + i, "REFUNDED", "refunded", age=3 * 3600 + i) for i in range(4)], NOW)
+    assert ms.tier(c, NOW)[0] == 2                                         # 81% trên 21 kênh -> C
+    d = ms.net_stats([row(i, "PAID", age=3700 + i) for i in range(30)] +
+                     [row(100 + i, "REFUNDED", "refunded", age=5000 + i) for i in range(10)], NOW)
+    t, why = ms.tier(d, NOW)
+    assert t is None and "PAID 30/40" in why                               # 75% -> không nấc nào
+    e = ms.net_stats([row(i, "PAID", age=3700 + i) for i in range(40)] +
+                     [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(2)], NOW)
+    assert ms.tier(e, NOW)[0] is None                                      # 2 timeout / 10 gần nhất
+
+
+def test_own_failures_rest_the_miner_6h_then_24h():
+    one = {"own_hist": [[NOW - 3600, 0]]}
+    assert ms.own_rest(one, NOW).startswith("ví vừa hỏng 1 lần")
+    assert ms.own_rest(one, NOW + 6 * 3600) == ""
+    two = {"own_hist": [[NOW - 20 * 3600, 0], [NOW - 3600, 0]]}
+    assert ms.own_rest(two, NOW + 10 * 3600).startswith("ví hỏng 2 lần/24h")
+    assert ms.score(None, one, NOW)["excl"]
+
+
+def test_wallet_success_breaks_ties_inside_a_tier():
+    net = ms.net_stats([row(i, "PAID", age=3700 + i) for i in range(40)], NOW)
+    paid = ms.score(net, {"own_hist": [[NOW - 600, 1]]}, NOW)
+    plain = ms.score(net, {}, NOW)
+    assert paid["own_paid"] and ms.sort_key(("x", paid)) < ms.sort_key(("y", plain))
+
+
+def test_open_now_counts_live_channels():
+    rows = [row(i, "LOCKED", "open", age=300 + i) for i in range(3)] + [row(9, "PAID", age=300)]
+    assert ms.net_stats(rows, NOW)["open_now"] == 3
