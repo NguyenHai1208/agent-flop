@@ -4881,7 +4881,12 @@ def _explorer_get(url, **kw):
     kw.setdefault("headers", {"User-Agent": UA})
     kw.setdefault("timeout", 15)
     host = str(url).split("/")[2] if str(url).count("/") >= 2 else str(url)
-    down = _EXPLORER_DOWN.get(host)
+    # 5xx đánh dấu theo NHÓM API (host + 2 đoạn đầu đường dẫn, vd. testnet.flopscan.io/api/accounts): 18/12 FLOPScan
+    # /api/accounts trả 503 nhiều giờ trong khi /api/compute-channels vẫn trả bình thường — đánh dấu cả host làm mọi lượt
+    # không đọc được kênh nào, 20 kênh chờ mãi và agent ngừng mở phiên. Lỗi mạng (không kết nối được) vẫn theo host.
+    path = str(url).split("?")[0].split("/")[3:5]
+    fam = host + "/" + "/".join(path)
+    down = _EXPLORER_DOWN.get(host) or _EXPLORER_DOWN.get(fam)
     if down and time.time() < down[0]:
         if down[1] == "exc":
             raise requests.ConnectionError(f"explorer {host} đang lỗi — bỏ qua trong lượt này")
@@ -4898,11 +4903,15 @@ def _explorer_get(url, **kw):
         else:
             if r.status_code < 500:
                 _EXPLORER_DOWN.pop(host, None)
+                _EXPLORER_DOWN.pop(fam, None)
                 return r
             last = r
         if i < EXPLORER_TRIES - 1 and EXPLORER_RETRY_PAUSE > 0:
             time.sleep(EXPLORER_RETRY_PAUSE * (i + 1))
-    _EXPLORER_DOWN[host] = (time.time() + EXPLORER_DOWN_SEC, "exc" if isinstance(last, Exception) else "5xx")
+    if isinstance(last, Exception):
+        _EXPLORER_DOWN[host] = (time.time() + EXPLORER_DOWN_SEC, "exc")
+    else:
+        _EXPLORER_DOWN[fam] = (time.time() + EXPLORER_DOWN_SEC, "5xx")
     if isinstance(last, Exception):
         raise last
     return last
