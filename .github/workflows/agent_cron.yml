@@ -438,7 +438,7 @@ jobs:
           # 16/12: cổng chất lượng — chỉ dùng miner có >= 90% PAID trong 50 kênh hoàn tất gần nhất (toàn mạng), 10 kênh gần
           # nhất không hết giờ, có PAID trong 60 phút, đang sẵn sàng; xếp theo tỉ lệ PAID. "off" = tắt.
           FLOP_DIRECT_QUALITY_GATE: ${{ vars.FLOP_DIRECT_QUALITY_GATE }}
-          FLOP_DIRECT_SELECT: ${{ vars.FLOP_DIRECT_SELECT || 'own' }}
+          FLOP_DIRECT_SELECT: ${{ vars.FLOP_DIRECT_SELECT || 'stable' }}
           FLOP_DIRECT_MAX_CHANNELS_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_CHANNELS_PER_DAY || '0' }}
           FLOP_DIRECT_RECENT_FAIL_CHECK: ${{ vars.FLOP_DIRECT_RECENT_FAIL_CHECK }}
           FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL || '4' }}
