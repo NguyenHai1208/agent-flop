@@ -5053,6 +5053,12 @@ _DEADLINE_ERR = 'turn 3: HTTP 504 {\\"error\\":\\"TimeoutError: session inferenc
 def _mt_env(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_SETTLE_VERIFIED", "on")
+
+
+def test_settle_verified_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("FLOP_DIRECT_SETTLE_VERIFIED", raising=False)
+    assert fd.settle_verified_mode() == "off"
 
 
 def test_orphan_with_verified_turns_is_force_settled(monkeypatch):

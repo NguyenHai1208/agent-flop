@@ -1643,12 +1643,13 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
 
 
 def settle_verified_mode() -> str:
-    """FLOP_DIRECT_SETTLE_VERIFIED: on (mặc định) = gửi force_settle cho lượt đã xong của kênh bỏ dở; dry = chỉ đọc
-    (không seed, không gửi); off = không làm gì (kênh bỏ dở chờ hoàn cọc như cũ)."""
+    """FLOP_DIRECT_SETTLE_VERIFIED: off (mặc định từ 18/12 19:15Z) | on = gửi force_settle cho lượt đã xong của kênh bỏ
+    dở | dry = chỉ đọc (không seed, không gửi). Tắt vì chain từ chối cả 3 lần thử đầu tiên (RequiredToplocEvidenceMissing:
+    miner chưa nộp bằng chứng TOPLOC cho kênh) mà giao dịch hỏng vẫn tốn phí."""
     v = _env("FLOP_DIRECT_SETTLE_VERIFIED").lower()
-    if v in ("off", "0", "false", "no"):
-        return "off"
-    return "dry" if v == "dry" else "on"
+    if v in ("on", "1", "true", "yes"):
+        return "on"
+    return "dry" if v == "dry" else "off"
 
 
 def settle_min_turns() -> int:
