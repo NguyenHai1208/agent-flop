@@ -4827,3 +4827,38 @@ def test_stale_rpc_head_on_turn_one_is_not_blamed_on_the_miner(monkeypatch):
     ms = {fd._mkey(MINER): {}}
     fd._close_refunded(g, ms, next(p for p in g["pending"] if p.get("no_blame")), NOW)
     assert "own_hist" not in ms[fd._mkey(MINER)]
+
+
+def _no_indexer(miner, mh):
+    raise RuntimeError("404 session-offers")
+
+
+def test_slot_watch_retries_busy_miners_and_opens_when_one_frees(monkeypatch, three_miners):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def req(endpoint):
+        calls["n"] += 1
+        if endpoint.startswith("https://m2") and calls["n"] > 3:            # M2 có chỗ ở lần canh đầu
+            return [offer(miner=M2, model_hash=MH)]
+        fd.OFFER_STATUS[endpoint.rstrip("/")] = ('HTTP 503 {"error":"no free capacity for another offer '
+                                                 '(2 outstanding offer(s)/2 slots)"}')
+        return []
+
+    logs, st, cli = [], {}, MultiCLI()
+    r = step(st, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
+    assert cli.miners() == [M2] and r["outcome"] == "opened"
+    assert any("canh chỗ trống" in x for x in logs) and any("vừa có chỗ (trước đó 2/2) sau 30 giây canh" in x for x in logs), logs
+
+
+def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
+
+    def req(endpoint):
+        fd.OFFER_STATUS[endpoint.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+
+    logs, cli = [], MultiCLI()
+    step({}, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
+    assert not cli.miners() and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), logs

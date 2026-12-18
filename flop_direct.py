@@ -587,6 +587,29 @@ def min_miner_fee_ceiling() -> float:
         return 50.0
 
 
+# CANH CHỖ TRỐNG trong lượt (FLOP_DIRECT_SLOT_WATCH_SEC, mặc định 180, 0 = tắt): khi mọi miner dùng được đều vừa báo
+# HẾT CHỖ ("no free capacity"), không kết thúc lượt mà mỗi SLOT_WATCH_EVERY giây xin offer lại từ tối đa SLOT_WATCH_N
+# miner đó (nhóm tốt hơn trước). Xin offer là HTTP tới miner, không tốn FLOP; miner chỉ ký khi còn chỗ và offer đã ký
+# giữ chỗ cho ví (miner đếm offer chưa dùng vào số chỗ) -> không gửi giao dịch nào khi chỗ đã bị lấy.
+SLOT_WATCH_EVERY = 30
+SLOT_WATCH_N = 5
+BUSY_WHY = "miner hết chỗ nhận phiên"
+
+
+def slot_watch_sec() -> int:
+    v = _env("FLOP_DIRECT_SLOT_WATCH_SEC")
+    try:
+        return max(0, min(900, int(v))) if v else 180
+    except ValueError:
+        return 180
+
+
+def busy_slots(why: str) -> str:
+    """'n/m' (offer đang giữ / số chỗ) từ thông báo hết chỗ của miner, hoặc ''."""
+    mm = re.search(r"(\d+)\s*outstanding offer\(s\)\s*/\s*(\d+)\s*slots?", str(why or ""))
+    return f"{mm.group(1)}/{mm.group(2)}" if mm else ""
+
+
 def offer_refusal_wait(why: str) -> tuple:
     """(giây nghỉ, lý do) khi miner không ký offer. Từ chối vì PHÍ CHAIN vượt trần của miner hay vì HẾT CHỖ là tạm thời:
     nghỉ ngắn rồi thử lại, trong lượt thì mở phiên với miner kế tiếp còn ký (13/12 22:25Z: phí 61x, nhiều miner trần 50x)."""
@@ -602,7 +625,7 @@ def offer_refusal_wait(why: str) -> tuple:
     if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
         return 300, "miner từ chối vì phí chain vượt trần phí của miner"
     if "no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w:
-        return 180, "miner hết chỗ nhận phiên"
+        return 180, BUSY_WHY
     if "temporarily_paused" in w or "paused" in w:
         return 300, "miner đang tạm dừng"
     if w.startswith("http 404"):
@@ -3821,8 +3844,24 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 pass
         return stop
 
+    watch = {"spent": 0, "keys": [], "logged": False, "extra": 0}   # canh chỗ trống (slot_watch_sec)
+
+    def busy_list():
+        return [x for x in rr if blocked(x) == "backoff" and str(mstate(x).get("wait_why") or "") == BUSY_WHY
+                and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights)][:SLOT_WATCH_N]
+
+    def can_watch():
+        room = deadline is None or clock() + SLOT_WATCH_EVERY + cfg["timeout"] + 30 <= deadline
+        ok = room and watch["spent"] + SLOT_WATCH_EVERY <= slot_watch_sec() and bool(busy_list())
+        if not ok and watch["logged"] and not watch.get("ended") and watch["keys"]:
+            watch["ended"] = True
+            log(f"[direct] canh chỗ {watch['spent']}s không miner nào có chỗ"
+                + ("" if room else " (sắp hết giờ của lượt)"))
+        return ok
+
     try:
-        while out["opened"] + len(flights) < cfg["per_run"] and tried < len(miners) * cfg["per_run"]:
+        while out["opened"] + len(flights) < cfg["per_run"] and (
+                tried < len(miners) * cfg["per_run"] + watch["extra"] or can_watch()):
             if dirty:
                 save()                                                # kết quả phiên trước (kênh mới) xuống đĩa
                 dirty = False
@@ -3830,16 +3869,38 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 last = ("run_budget", "không đủ thời gian của lượt cho thêm một phiên (CLI có thể chờ hạn on-chain)")
                 break
             pick = None
-            for i in range(len(miners)):
-                m = rr[(tried + i) % len(rr)]
+            # Đang canh chỗ: chỉ xét các miner đang canh, theo thứ tự nhóm (tốt hơn trước).
+            order = ([x for x in rr if _mkey(x["miner"]) in watch["keys"]] if watch["keys"]
+                     else [rr[(tried + i) % len(rr)] for i in range(len(rr))])
+            exhausted = tried >= len(miners) * cfg["per_run"] + watch["extra"]
+            for i in range(0 if exhausted else len(order)):
+                m = order[i]
                 why = ("đang chạy phiên song song" if any(_mkey(f.ctx["m"]["miner"]) == _mkey(m["miner"]) for f in flights)
                        else blocked(m))
                 if not why:
                     pick = m
-                    tried += i + 1
+                    tried += 1 if watch["keys"] else i + 1
                     break
                 last = (why, f"miner {m['miner'][:8]}…: {why}")
             if pick is None:
+                busy = busy_list()
+                if can_watch():
+                    if not watch["logged"]:
+                        watch["logged"] = True
+                        log(f"[direct] mọi miner tốt đều kín chỗ — canh chỗ trống {len(busy)} miner, mỗi "
+                            f"{SLOT_WATCH_EVERY}s, tối đa {slot_watch_sec()}s: "
+                            + ", ".join(f"{x['miner'][:8]}…" for x in busy))
+                    _sleep(SLOT_WATCH_EVERY)
+                    watch["spent"] += SLOT_WATCH_EVERY
+                    watch["keys"] = [_mkey(x["miner"]) for x in busy]
+                    watch["extra"] += len(busy)
+                    for x in busy:
+                        kx = _mkey(x["miner"])
+                        mstate(x).pop("wait_until", None)
+                        mstate(x).pop("wait_why", None)
+                        offer_cache.pop(kx, None)
+                        asked.pop(kx, None)
+                    continue
                 if not out["opened"] and not flights:
                     cnt, soon = {}, None
                     for mm in miners:
@@ -3906,6 +3967,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     if asked[k]:
                         kind, rows = "ok", asked[k]
                         o0 = asked[k][0].get("offer") or {}
+                        if k in watch["keys"]:
+                            ns = str(mstate(m).pop("busy_slots", "") or "")
+                            log(f"[direct] miner {m['miner'][:8]}… vừa có chỗ" + (f" (trước đó {ns})" if ns else "")
+                                + f" sau {watch['spent']} giây canh — mở ngay")
+                            watch["keys"] = []
                         log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
                     elif kind != "err":
@@ -3916,6 +3982,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         log(f"[direct] miner {m['miner'][:8]}… không ký offer: {why_m}")
                     wait_s, wait_why = offer_refusal_wait(why_m)
                     st.update(wait_until=now + wait_s, wait_why=wait_why)
+                    if wait_why == BUSY_WHY and busy_slots(why_m):
+                        st["busy_slots"] = busy_slots(why_m)
                     last = ("offer_lookup_error", f"không đọc được session-offers ({rows})")
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {wait_why}; thử miner kế tiếp, "
                         f"kiểm lại miner này sau {max(1, wait_s // 60)} phút")
