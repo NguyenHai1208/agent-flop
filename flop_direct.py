@@ -4853,7 +4853,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     size = model_size_b(m["model"])
                     gnpt = float(learned) if isinstance(learned, (int, float)) and learned > 0 else (
                         2.0 * size if size else DEFAULT_GN_PER_TOKEN)
-                    if fit_lifetime() and info["min_duration"]:
+                    if not cap and not os.environ.get("FLOP_DIRECT_DEFAULT_CAP_GFS", "").strip():
+                        # 19/12: explorer lỗi / miner tự tìm chưa có số liệu công suất -> mức giả định 10 GFLOP/s quá
+                        # thấp (GPU chạy qwen3-14b cỡ hàng trăm GFLOP/s), agent tính "chỉ kịp 16 token" rồi bỏ oan cả
+                        # loạt miner ổn định. Không biết công suất thì không thu token, không loại: nấc ổn định đã lọc
+                        # miner chậm, còn lượt quá lâu thì hạn chờ lượt (turn timeout) cắt.
+                        pass
+                    elif fit_lifetime() and info["min_duration"]:
                         # 16/12: đề dài + nhiều token — thu theo thời hạn kênh (giới hạn thật của SDK), an toàn 0.7.
                         secs = int(info["min_duration"])
                         tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs,

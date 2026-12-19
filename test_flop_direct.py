@@ -4543,6 +4543,27 @@ def test_long_prompt_reaches_the_cli_and_slow_miners_are_skipped(monkeypatch):
     assert cli.sessions() == [] and any("chỉ kịp" in x and "đề dài" in x for x in logs)
 
 
+def test_unknown_capacity_does_not_skip_or_shrink(monkeypatch):
+    # 19/12: explorer lỗi -> không có cap -> trước đây dùng 10 GFLOP/s, "chỉ kịp 16 token" và bỏ miner.
+    import long_prompts as lp
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_TOKENS", "1024")
+    monkeypatch.setenv("FLOP_DIRECT_MODEL", "qwen/qwen3-14b")
+    long_p = lp.build(0, NOW)
+    logs, cli = [], CLI()
+    r = step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: None, prompts=[long_p],
+             log=logs.append)
+    run = cli.sessions()[0]["cmd"]
+    assert r["outcome"] == "opened" and run[run.index("--max-tokens") + 1] == "1024"
+    assert not any("chỉ kịp" in x for x in logs)
+    # Người dùng tự đặt công suất mặc định -> vẫn ước tính và loại như trước.
+    monkeypatch.setenv("FLOP_DIRECT_DEFAULT_CAP_GFS", "10")
+    logs, cli = [], CLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], miner_cap_fn=lambda m: None, prompts=[long_p],
+         log=logs.append)
+    assert cli.sessions() == [] and any("chỉ kịp" in x for x in logs)
+
+
 def test_prompt_max_chars_and_turn_timeout_defaults(monkeypatch):
     assert fd.prompt_max_chars() == 24000 and fd.turn_timeout_ms() == 300000
     monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "999999")
