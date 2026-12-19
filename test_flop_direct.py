@@ -5356,3 +5356,22 @@ def test_extra_miners_are_appended_after_configured_ones(monkeypatch, three_mine
     ms = fd.miners_config([])
     assert [m["miner"] for m in ms][-1] == extra and len(ms) == 4
     assert next(m for m in ms if m["miner"] == M2)["endpoint"] == "https://m2.example"      # mục cấu hình thắng
+
+
+def test_stable_select_uses_snapshot_time_when_explorer_is_down(monkeypatch, three_miners):
+    # Explorer sập vài giờ: số liệu chụp lúc trước (<= 12h) vẫn dùng, "PAID gần đây" chấm theo lúc chụp.
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    hist = {MINER: _paid_rows(30, "REFUNDED", "timedout"), M2: _paid_rows(40, age=3700), M3: _paid_rows(3)}
+    st = {}
+    step(st, MultiCLI(), offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+    for m in (MINER, M2, M3):
+        mst(st, m)["own_hist"] = []
+        mst(st, m).pop("wait_until", None)
+    st[fd.KEY]["pending"] = []
+
+    def down(a):
+        raise RuntimeError("explorer 503")
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_any_offer, miner_history_fn=down, now=NOW + 8 * 3600)
+    assert cli.miners() == [M2]

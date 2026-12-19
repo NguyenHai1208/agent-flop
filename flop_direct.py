@@ -2187,6 +2187,7 @@ STAB_RESCAN_SEC = 90
 STAB_MIN_FREE_SLOTS = 2        # kênh nhiều lượt giữ chỗ lâu: cần >= 2 chỗ trống (khi biết số chỗ của miner)           # không miner nào đạt nấc: chờ chừng này rồi quét lại MỘT lần, vẫn không có thì bỏ lượt
 STAB_REFRESH_COLD = 24          # miner CHƯA có số liệu mạng (lượt đầu / sau 6h): làm mới nhiều hơn để xếp hạng đủ
 STAB_MAX_AGE_SEC = 6 * 3600
+STAB_STALE_MAX_SEC = 12 * 3600     # explorer đang lỗi: dùng số liệu chụp tới chừng này, chấm "PAID gần đây" theo lúc chụp
 
 
 def stable_select_on() -> bool:
@@ -3728,7 +3729,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     def _stab_net(m):
         sv = mstate(m).get("stab")
-        if isinstance(sv, dict) and isinstance(sv.get("net"), dict) and 0 <= now - int(sv.get("at") or 0) <= STAB_MAX_AGE_SEC:
+        lim = STAB_STALE_MAX_SEC if _explorer["down"] else STAB_MAX_AGE_SEC
+        if isinstance(sv, dict) and isinstance(sv.get("net"), dict) and 0 <= now - int(sv.get("at") or 0) <= lim:
             return sv["net"]
         return None
 
@@ -3736,7 +3738,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         k = _mkey(m["miner"])
         if k not in _stab_cache:
             import miner_stability
-            _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now)
+            sv = mstate(m).get("stab") or {}
+            net_now = int(sv.get("at") or now) if _explorer["down"] else None
+            _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now, net_now=net_now)
         return _stab_cache[k]
 
     def _stab_stale(m):

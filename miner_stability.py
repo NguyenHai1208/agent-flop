@@ -204,7 +204,7 @@ def tier(net: dict, now: int) -> tuple:
     return None, f"không đạt nấc nào ({why})"
 
 
-def score(net: dict, st: dict, now: int) -> dict:
+def score(net: dict, st: dict, now: int, net_now: int = None) -> dict:
     """{"score", "excl" (lý do loại tạm | ""), "flags" [...], "parts"} cho một miner. `net` có thể None (explorer lỗi)."""
     st = st if isinstance(st, dict) else {}
     flags, excl = [], ""
@@ -248,7 +248,9 @@ def score(net: dict, st: dict, now: int) -> dict:
     if isinstance(ts_, (int, float)) and ts_ >= SLOW_TURN_SEC and now - int(st.get("turn_at") or 0) <= 3 * DAY:
         s -= SLOW_PENALTY
         flags.append(f"chậm {ts_:.0f}s/lượt")
-    ti, tw = tier(net, now)
+    # net_now: thời điểm chụp số liệu mạng khi explorer đang lỗi (đánh giá "PAID gần đây" theo lúc chụp, không theo giờ
+    # hiện tại — kẻo explorer sập vài giờ là mọi miner rớt nấc vì số liệu cũ).
+    ti, tw = tier(net, net_now or now)
     return {"score": round(max(0.0, min(1.0, s)), 4), "excl": excl, "flags": flags, "own": (op, on),
             "tier": ti, "tier_why": tw, "own_paid": own_recent_paid(st, now)}
 
