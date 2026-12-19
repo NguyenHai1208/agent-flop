@@ -48,7 +48,8 @@ RATE_N = 50                          # tỉ lệ cho NẤC tính trên tối đa
 # NẤC (19/12): (tên, PAID tối thiểu, số kênh đã quyết định tối thiểu, timeout tối đa trong 10 kênh gần nhất,
 # giây tối đa từ lần PAID gần nhất). Dùng nấc cao nhất còn miner mở được; không đạt nấc nào thì không mở.
 # Không hạ dưới 80%: kênh 5 lượt khó hơn kênh thường (mỗi lượt cần ~96% để cả kênh đạt 80%).
-TIERS = (("A", 0.90, 30, 0, 3600), ("B", 0.85, 30, 1, 7200), ("C", 0.80, 20, 1, 3 * 3600))
+TIERS = (("A", 0.90, 30, 0, 3600), ("B", 0.85, 30, 1, 7200), ("C", 0.80, 20, 1, 3 * 3600),
+         ("D", 0.80, 20, 2, 3 * 3600))     # D (19/12): mức cuối — như C nhưng cho 2 timeout / 10 kênh gần nhất
 OWN_FAIL_REST_SEC = 6 * 3600         # ví hỏng 1 lần với miner -> nghỉ 6 giờ
 OWN_FAIL2_REST_SEC = DAY             # hỏng 2 lần / 24 giờ -> nghỉ 24 giờ
 EXCL_RECENT_TIMEOUTS = (10, 3)       # >= 3 timeout trong 10 kênh đã quyết định gần nhất

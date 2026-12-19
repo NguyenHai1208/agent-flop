@@ -86,8 +86,8 @@ def test_tiers_relax_step_by_step_but_never_below_80_percent():
     t, why = ms.tier(d, NOW)
     assert t is None and "PAID 30/40" in why                               # 75% -> không nấc nào
     e = ms.net_stats([row(i, "PAID", age=3700 + i) for i in range(40)] +
-                     [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(2)], NOW)
-    assert ms.tier(e, NOW)[0] is None                                      # 2 timeout / 10 gần nhất
+                     [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(3)], NOW)
+    assert ms.tier(e, NOW)[0] is None                                      # 3 timeout / 10 gần nhất
 
 
 def test_own_failures_rest_the_miner_6h_then_24h():
@@ -109,3 +109,11 @@ def test_wallet_success_breaks_ties_inside_a_tier():
 def test_open_now_counts_live_channels():
     rows = [row(i, "LOCKED", "open", age=300 + i) for i in range(3)] + [row(9, "PAID", age=300)]
     assert ms.net_stats(rows, NOW)["open_now"] == 3
+
+
+def test_tier_d_allows_two_recent_timeouts_but_not_three():
+    base = [row(i, "PAID", age=3700 + i) for i in range(40)]
+    two = ms.net_stats(base + [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(2)], NOW)
+    assert ms.TIERS[ms.tier(two, NOW)[0]][0] == "D"
+    three = ms.net_stats(base + [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(3)], NOW)
+    assert ms.tier(three, NOW)[0] is None
