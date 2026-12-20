@@ -2,6 +2,7 @@
 miner, model, trạng thái sẵn sàng; tuỳ chọn in trang tổng hợp (vd. flopmesh.com/live). Chỉ đọc, không seed."""
 import json
 import os
+import secrets
 import sys
 import urllib.request
 
@@ -66,6 +67,18 @@ def main():
                 print(f"{ep} HTTP {st} không phải JSON: {txt[:200]!r}")
         except Exception as e:
             print(f"{ep} LỖI {e!r}"[:300])
+        # POST /session/info-proof (thử thách ngẫu nhiên, như agent tự tìm miner): ví + model đăng ký + ready.
+        try:
+            body = json.dumps({"challenge": secrets.token_hex(32)}).encode()
+            req = urllib.request.Request(ep + "/session/info-proof", data=body, method="POST",
+                                         headers={"User-Agent": UA, "content-type": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = json.loads(r.read(64 * 1024).decode("utf-8", "replace"))
+            got = {k: d.get(k) for k in ("account_id", "registry_model", "ready", "model", "model_hash",
+                                         "capacity_free_slots", "version") if isinstance(d, dict) and k in d}
+            print(f"{ep} info-proof {json.dumps(got, ensure_ascii=False)[:400]}")
+        except Exception as e:
+            print(f"{ep} info-proof LỖI {e!r}"[:300])
     return 0
 
 
