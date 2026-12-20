@@ -77,6 +77,12 @@ def main():
             got = {k: d.get(k) for k in ("account_id", "registry_model", "ready", "model", "model_hash",
                                          "capacity_free_slots", "version") if isinstance(d, dict) and k in d}
             print(f"{ep} info-proof {json.dumps(got, ensure_ascii=False)[:400]}")
+            flat = {}
+            for k, v in find(d, {"registry_model", "model", "model_id", "modelId", "served_model", "model_name",
+                                 "account_id", "ready", "registry_model_hash", "model_hash"}):
+                flat.setdefault(k, v)
+            print(f"{ep} info-proof (lồng) {json.dumps(flat, ensure_ascii=False)[:500]}")
+            print(f"{ep} info-proof khoá: {sorted(d)[:40] if isinstance(d, dict) else type(d).__name__}")
         except Exception as e:
             print(f"{ep} info-proof LỖI {e!r}"[:300])
     return 0
