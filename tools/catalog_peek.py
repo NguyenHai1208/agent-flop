@@ -30,6 +30,14 @@ def main():
             print("  sample:", json.dumps(s, ensure_ascii=False)[:600])
         other = {k: v for k, v in xf.items() if k != "price_sources"}
         print("  x-flop khác:", json.dumps(other, ensure_ascii=False)[:800])
+        if "14b" in str(row.get("id") or "").lower() or os.environ.get("CATALOG_FULL"):
+            print("  FULL row (trừ price_sources):", json.dumps(
+                {k: v for k, v in row.items() if k != "x-flop"}, ensure_ascii=False)[:3000])
+            print("  FULL x-flop:", json.dumps(other, ensure_ascii=False)[:6000])
+            for s in srcs:
+                extra = {k: v for k, v in s.items() if k not in ("miner_address", "version", "source", "effective_at",
+                                                               "expires_at", "ratified_at", "flop_usd", "rounding")}
+                print("  SRC", str(s.get("miner_address"))[:8], json.dumps(extra, ensure_ascii=False)[:300])
     return 0
 
 
