@@ -46,8 +46,9 @@ jobs:
             done
           done
       - name: Peek
+        continue-on-error: true
         env:
-          PEEK_RPC: wss://testnet.flop.network
+          PEEK_RPC: wss://flop-testnet-rpc.publicnode.com
           PEEK_ADDR: ${{ inputs.addr }}
           PEEK_CHANNELS: ${{ inputs.channels }}
         run: |
