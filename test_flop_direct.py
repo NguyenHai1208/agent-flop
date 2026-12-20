@@ -5219,10 +5219,40 @@ def test_turn_speed_is_recorded_and_slow_miners_go_last(monkeypatch, three_miner
     s = mst(st)
     assert s["turn_s"] == 200.0 and s["turn_max"] == 220.0 and fd.slow_why(s, NOW) == "200s/lượt"
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    monkeypatch.setenv("FLOP_DIRECT_SLOW_EXCLUDE_SEC", "0")                    # tắt loại hẳn -> chỉ xếp sau
     logs = []
     step(st, MultiCLI(), log=logs.append, now=NOW + 7200)
     line = next(x for x in logs if "chọn theo kết quả của ví" in x)
     assert line.index(MINER[:8]) > line.index(M2[:8]) and "chậm (200s/lượt)" in line, line
+
+
+def test_slow_miners_are_excluded_for_a_day(monkeypatch, three_miners):
+    # 20/12: đề 120 KB -> miner chậm theo số đo của ví bị LOẠI 24 giờ, không chỉ xếp sau.
+    _mt_env(monkeypatch)
+    st = {}
+    step(st, SettleLaunchCLI(turns=3, secs=[200, 180, 220]), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    slow = next(m for m in (MINER, M2, M3) if (st[fd.KEY]["miners"].get(fd._mkey(m)) or {}).get("turn_s") == 200.0)
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    logs, cli = [], SettleLaunchCLI(turns=3, secs=[30, 30, 30])
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append, prompts=["Q?"], now=NOW + 7200)
+    assert any("loại miner chậm" in x and slow[:8] in x and "200s/lượt" in x for x in logs), logs
+    assert cli.sessions() and all(slow not in " ".join(map(str, c["cmd"])) for c in cli.sessions())
+    assert fd.slow_block(mst(st, slow), NOW + 86400 + 60) == ""               # hết 24 giờ -> dùng lại
+
+
+def test_slow_block_rules(monkeypatch):
+    s = {}
+    fd.note_turn_speed(s, [40], NOW, failed=True)
+    fd.note_turn_speed(s, [], NOW + 60, failed=True)
+    assert "2 lần quá hạn" in fd.slow_block(s, NOW + 60)
+    assert fd.slow_block(s, NOW + 60 + fd.SLOW_FAIL_WINDOW_SEC) == ""
+    assert fd.slow_block({"cap": 30.0}, NOW) == ""                             # ngưỡng công suất mặc định tắt
+    monkeypatch.setenv("FLOP_DIRECT_MIN_CAP_GFS", "100")
+    assert "công suất 30 GFLOP/s < 100" in fd.slow_block({"cap": 30.0}, NOW)
+    assert fd.slow_block({"cap": 500.0}, NOW) == ""
+    monkeypatch.setenv("FLOP_DIRECT_SLOW_EXCLUDE_SEC", "0")
+    assert fd.slow_block({"turn_s": 300, "turn_at": NOW}, NOW) == ""
 
 
 def test_repeated_deadline_failures_mark_a_miner_slow():

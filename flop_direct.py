@@ -2332,6 +2332,39 @@ def slow_why(st: dict, now: int) -> str:
     return ""
 
 
+def slow_exclude_sec() -> int:
+    """FLOP_DIRECT_SLOW_EXCLUDE_SEC (20/12, mặc định 86400; 0 = tắt): miner chậm theo số đo của CHÍNH ví bị loại hẳn
+    chừng này giây (trước đây chỉ bị xếp sau)."""
+    return _int_env("FLOP_DIRECT_SLOW_EXCLUDE_SEC", 86400, 0, 7 * 86400)
+
+
+def min_cap_gfs() -> float:
+    """FLOP_DIRECT_MIN_CAP_GFS (mặc định 0 = tắt): miner đã biết công suất hiệu chuẩn thấp hơn mức này thì loại."""
+    try:
+        return max(0.0, float(_env("FLOP_DIRECT_MIN_CAP_GFS") or 0))
+    except ValueError:
+        return 0.0
+
+
+def slow_block(st: dict, now: int) -> str:
+    """Lý do LOẠI miner vì chậm (đề dài 120 KB: miner yếu quá hạn gần như chắc chắn), hoặc ''."""
+    st = st if isinstance(st, dict) else {}
+    hold = slow_exclude_sec()
+    if hold:
+        fails = [t for t in (st.get("slow_fails") or []) if now - int(t) < min(hold, SLOW_FAIL_WINDOW_SEC)]
+        if len(fails) >= SLOW_FAIL_MAX:
+            return f"{len(fails)} lần quá hạn trong {min(hold, SLOW_FAIL_WINDOW_SEC) // 3600}h"
+        lim = slow_turn_sec()
+        ts = st.get("turn_s")
+        if lim and isinstance(ts, (int, float)) and ts >= lim and now - int(st.get("turn_at") or 0) <= hold:
+            return f"trung bình {ts:.0f}s/lượt >= {lim:g}s (đo {(now - int(st.get('turn_at') or 0)) // 60} phút trước)"
+    mc = min_cap_gfs()
+    cap = st.get("cap")
+    if mc and isinstance(cap, (int, float)) and 0 < cap < mc:
+        return f"công suất {cap:g} GFLOP/s < {mc:g}"
+    return ""
+
+
 def own_select_key(st: dict, now: int, total_opens: int) -> tuple:
     """Khoá xếp (nhỏ = thử trước) theo kết quả của chính ví. Sort ổn định: cùng khoá thì giữ thứ tự cũ."""
     st = st if isinstance(st, dict) else {}
@@ -3870,7 +3903,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _gate[k] = ("explorer lỗi, không chấm được chất lượng", 0, 0)
         return _gate[k]
 
-    _op_logged, _cat_logged, _cat_sane = set(), set(), {}
+    _op_logged, _cat_logged, _cat_sane, _slow_logged = set(), set(), {}, set()
     if isinstance(g.get("op_hold"), dict):
         g["op_hold"] = {k: v for k, v in g["op_hold"].items()
                         if isinstance(v, dict) and int(v.get("until") or 0) > now}
@@ -3890,6 +3923,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "backoff"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
+        sw = slow_block(st, now)
+        if sw:
+            if _mkey(m["miner"]) not in _slow_logged:
+                _slow_logged.add(_mkey(m["miner"]))
+                log(f"[direct] loại miner chậm {m['miner'][:8]}… ({m.get('endpoint') or '?'}): {sw}")
+            return "slow"
         if stable_select_on():
             ex = _stab_score(m)["excl"]
             if ex:
