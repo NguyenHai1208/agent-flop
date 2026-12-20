@@ -58,7 +58,7 @@ jobs:
       - name: Công suất miner on-chain
         if: ${{ inputs.caps != '' }}
         env:
-          CAPS_RPC: wss://flop-testnet-rpc.publicnode.com
+          CAPS_RPCS: wss://flop-testnet-rpc.publicnode.com,wss://testnet.flop.network
           CAPS_IN: ${{ inputs.caps }}
         run: |
           IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
@@ -68,5 +68,5 @@ jobs:
             CAPS_MINERS="$CAPS_IN"
           fi
           export CAPS_MINERS
-          docker run --rm -w /app --entrypoint node -e CAPS_RPC -e CAPS_MINERS "$IMG" \
+          docker run --rm -w /app --entrypoint node -e CAPS_RPCS -e CAPS_MINERS "$IMG" \
             --input-type=module -e "$(cat tools/miner_caps.mjs)"

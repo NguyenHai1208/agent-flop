@@ -5063,3 +5063,34 @@ def test_direct_discover_runs_every_6h_and_exports_extra_miners(monkeypatch):
     ac.direct_discover(state, 1_800_000_000 + 7 * 3600, True, catalog_rows=lambda: None)
     assert len(calls) == 2 and len(state[flop_direct.KEY]["discover"]["miners"]) == 1
     __import__('os').environ.pop("FLOP_DIRECT_MINERS_EXTRA", None)
+
+
+def test_direct_chain_caps_reads_every_10_min_and_applies(monkeypatch, capsys):
+    import flop_direct
+    m1 = flop_direct.fg.ss58_encode(bytes([7]) * 32)
+    m2 = flop_direct.fg.ss58_encode(bytes([8]) * 32)
+    monkeypatch.setenv("FLOP_DIRECT_MINERS", f"{m1} https://a.example qwen/qwen3-14b; {m2} https://b.example qwen/qwen3-14b")
+    monkeypatch.delenv("FLOP_DIRECT_MINERS_EXTRA", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://rpc.example/KEY123")
+    calls = []
+
+    def run(cmd, env, timeout):
+        calls.append((cmd, env))
+        return ('[cap-meta] {"block":"10","lease":"5","n":2}\n'
+                f'[cap] {{"miner":"{m1}","cap":"1000","live":true,"rate":"100","free":"50","n":9,"fits":false}}\n'
+                f'[cap] {{"miner":"{m2}","cap":"0","live":false,"rate":"0","free":"0","n":0,"fits":false}}\n')
+    state, now = {}, 1_800_000_000
+    ac.direct_chain_caps(state, now, run=run)
+    cmd, env = calls[0]
+    assert "KEY123" not in " ".join(cmd) and "KEY123" in env["CAPS_RPCS"]          # khoá RPC chỉ qua biến môi trường
+    assert env["CAPS_RPCS"].endswith("wss://testnet.flop.network") and m1 in env["CAPS_MINERS"]
+    g = state[flop_direct.KEY]
+    s1 = g["miners"][flop_direct._mkey(m1)]
+    assert s1["cap"] == 1000.0 and flop_direct.chain_cap_block(s1, now) == "chain_full"
+    assert flop_direct.chain_cap_block(g["miners"][flop_direct._mkey(m2)], now) == "uncalibrated"
+    assert "1 chưa hiệu chuẩn, 1 kín chỗ" in capsys.readouterr().out
+    ac.direct_chain_caps(state, now + 300, run=run)
+    assert len(calls) == 1                                                       # chưa tới 10 phút
+    monkeypatch.setenv("FLOP_DIRECT_CHAIN_CAPS", "off")
+    ac.direct_chain_caps(state, now + 3600, run=run)
+    assert len(calls) == 1

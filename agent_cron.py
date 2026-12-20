@@ -5764,6 +5764,34 @@ DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
 DISCOVER_VERSION = 2          # đổi cách lọc -> dò lại ngay ở lượt sau (2: không bỏ miner vắng một lần đọc catalog)
 
 
+def direct_chain_caps(state: dict, now: int, run=None) -> None:
+    """Đọc công suất hiệu chuẩn + chỗ trống on-chain của mọi miner trong danh sách (tools/miner_caps.mjs trong image
+    CLI) tối đa mỗi CHAIN_CAPS_EVERY_SEC; ghi vào trạng thái miner để run_step lọc / xếp."""
+    import flop_direct
+    if not flop_direct.chain_caps_on():
+        return
+    g = state.setdefault(flop_direct.KEY, {})
+    if now - int(g.get("ccap_at") or 0) < flop_direct.CHAIN_CAPS_EVERY_SEC:
+        return
+    miners = [m["miner"] for m in flop_direct.miners_config([])]
+    if not miners:
+        return
+    t0 = time.monotonic()
+    try:
+        out = flop_direct.read_chain_caps(miners, run=run)
+    except Exception as e:
+        print(f"[direct] đọc công suất on-chain lỗi ({type(e).__name__}) — không lọc theo công suất lượt này")
+        return
+    meta, rows = flop_direct.parse_chain_caps(out)
+    if not rows:
+        why = meta.get("error") or "không có kết quả"
+        print(f"[direct] đọc công suất on-chain: {why} — không lọc theo công suất lượt này")
+        return
+    st = flop_direct.apply_chain_caps(g, rows, now)
+    print(f"[direct] công suất on-chain: {st['read']}/{len(set(miners))} miner, {st['uncal']} chưa hiệu chuẩn, "
+          f"{st['full']} kín chỗ (block {meta.get('block')}, {time.monotonic() - t0:.0f}s)")
+
+
 def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> None:
     """Tự tìm miner mới (flop_direct.discover_miners) mỗi DISCOVER_EVERY_SEC; kết quả lưu trong state và đưa vào
     FLOP_DIRECT_MINERS_EXTRA cho run_step. Chỉ đọc (info-proof công khai), không ký."""
@@ -6312,6 +6340,10 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             direct_discover(state, now, testnet, catalog_rows=_cat_rows)
         except Exception as e:
             print(f"[direct] tự tìm miner lỗi ({type(e).__name__}) — dùng danh sách đã có")
+        try:
+            direct_chain_caps(state, now)
+        except Exception as e:
+            print(f"[direct] đọc công suất on-chain lỗi ({type(e).__name__})")
 
         try:
             # Chọn theo độ ổn định (mặc định): SilkNodes không tham gia xếp hạng.

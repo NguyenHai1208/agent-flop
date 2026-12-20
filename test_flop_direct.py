@@ -5241,6 +5241,36 @@ def test_slow_miners_are_excluded_for_a_day(monkeypatch, three_miners):
     assert fd.slow_block(mst(st, slow), NOW + 86400 + 60) == ""               # hết 24 giờ -> dùng lại
 
 
+def test_chain_caps_parse_apply_block_and_rank():
+    out = ('noise\n[cap-meta] {"block":"5"}\n'
+           f'[cap] {{"miner":"{MINER}","cap":"80000","live":true,"rate":"10000","free":"60000","n":2,"fits":true}}\n'
+           f'[cap] {{"miner":"{M2}","error":"boom"}}\n[cap] not json\n')
+    meta, rows = fd.parse_chain_caps(out)
+    assert meta == {"block": "5"} and list(rows) == [MINER]
+    g = {}
+    st = fd.apply_chain_caps(g, rows, NOW)
+    s = g["miners"][fd._mkey(MINER)]
+    assert st == {"read": 1, "uncal": 0, "full": 0} and s["cap"] == 80000.0 and fd.chain_cap_block(s, NOW) == ""
+    assert fd.chain_load_rank(s, NOW) == 0 and fd.chain_load_rank(s, NOW + fd.CHAIN_CAPS_FRESH_SEC + 1) == 1
+    s["ccap"] = [NOW, 1, 0, 0.01, 30]
+    assert fd.chain_cap_block(s, NOW) == "chain_full" and fd.chain_load_rank(s, NOW) == 2
+    assert fd.chain_cap_block(s, NOW + fd.CHAIN_CAPS_FRESH_SEC + 1) == ""      # số liệu kín chỗ cũ -> không chặn
+    s["ccap"] = [NOW, 0, 0, 0.0, 0]
+    assert fd.chain_cap_block(s, NOW + 3600) == "uncalibrated"
+    assert fd.chain_cap_block(s, NOW + fd.CHAIN_CAPS_KEEP_SEC + 1) == ""
+
+
+def test_chain_caps_skip_uncalibrated_and_full_miners(monkeypatch, three_miners):
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): {"ccap": [NOW, 0, 0, 0.0, 0]},
+                              fd._mkey(M2): {"ccap": [NOW, 1, 0, 0.0, 12]}}}}
+    logs, cli = [], MultiCLI()
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
+    assert cli.miners() and set(cli.miners()) == {M3}
+    assert any("chưa có hiệu chuẩn" in x and MINER[:8] in x for x in logs)
+    assert any("kín chỗ trên chain (12 kênh" in x and M2[:8] in x for x in logs)
+
+
 def test_slow_block_rules(monkeypatch):
     s = {}
     fd.note_turn_speed(s, [40], NOW, failed=True)

@@ -2332,6 +2332,112 @@ def slow_why(st: dict, now: int) -> str:
     return ""
 
 
+# ---- Công suất on-chain (20/12): hwCalibration.benchmarkBurstCaps + computeChannel.minerCapacityReservations, đọc
+# bằng tools/miner_caps.mjs trong image CLI trước mỗi lượt. Không cần explorer.
+CHAIN_CAPS_EVERY_SEC = 600          # đọc lại tối đa mỗi chừng này giây
+CHAIN_CAPS_FRESH_SEC = 900          # số liệu "kín chỗ" chỉ dùng khi còn mới chừng này
+CHAIN_CAPS_KEEP_SEC = 6 * 3600      # "không hiệu chuẩn" còn dùng chừng này (hiệu chuẩn đổi chậm)
+
+
+def chain_caps_on() -> bool:
+    """FLOP_DIRECT_CHAIN_CAPS (mặc định on): đọc công suất/chỗ trống của miner trên chain trước mỗi lượt."""
+    return _env("FLOP_DIRECT_CHAIN_CAPS").lower() not in ("off", "0", "false", "no")
+
+
+def parse_chain_caps(text: str) -> tuple:
+    """(meta, {miner: dict}) từ đầu ra tools/miner_caps.mjs."""
+    meta, rows = {}, {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        for tag in ("[cap-meta] ", "[cap] "):
+            if line.startswith(tag):
+                try:
+                    d = json.loads(line[len(tag):])
+                except ValueError:
+                    d = None
+                if isinstance(d, dict):
+                    if tag == "[cap] " and d.get("miner") and "error" not in d:
+                        rows[str(d["miner"])] = d
+                    elif tag == "[cap-meta] ":
+                        meta = d
+    return meta, rows
+
+
+CHAIN_CAPS_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "miner_caps.mjs")
+CHAIN_CAPS_PUBLIC_RPCS = ("wss://flop-testnet-rpc.publicnode.com", "wss://testnet.flop.network")
+
+
+def chain_caps_rpcs() -> list:
+    """RPC WSS để đọc: RPC của CLI (có thể chứa khoá — chỉ truyền qua biến môi trường, không in) rồi RPC công khai."""
+    out = []
+    for v in [cli_rpc(), *CHAIN_CAPS_PUBLIC_RPCS]:
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def read_chain_caps(miners, *, run=None, timeout: int = 150) -> str:
+    """Chạy tools/miner_caps.mjs trong image CLI (chỉ đọc chain) cho các địa chỉ `miners`; -> stdout ('' nếu lỗi)."""
+    import subprocess
+    image = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
+    if image_problem(image):
+        image = DEFAULT_IMAGE
+    with open(CHAIN_CAPS_JS, encoding="utf-8") as f:
+        script = f.read()
+    env = {k: v for k, v in os.environ.items() if k in _CHILD_ENV_KEEP or k.startswith(_CHILD_ENV_PREFIXES)}
+    env.update(CAPS_RPCS=",".join(chain_caps_rpcs()), CAPS_MINERS=" ".join(sorted(set(miners))))
+    cmd = ["docker", "run", "--rm", "--network", "bridge", "-w", "/app", "--entrypoint", "node",
+           "-e", "CAPS_RPCS", "-e", "CAPS_MINERS", image, "--input-type=module", "-e", script]
+    if run is not None:
+        return run(cmd, env, timeout)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+    return r.stdout or ""
+
+
+def apply_chain_caps(g: dict, rows: dict, now: int) -> dict:
+    """Ghi vào trạng thái từng miner: cap (GFLOP/s, còn hạn) và ccap = [lúc đọc, còn hạn, vừa thêm kênh, tỉ lệ trống,
+    số kênh đang giữ]. -> thống kê."""
+    ms = g.setdefault("miners", {})
+    stats = {"read": 0, "uncal": 0, "full": 0}
+    for addr, d in (rows or {}).items():
+        try:
+            cap, free = int(d.get("cap") or 0), int(d.get("free") or 0)
+        except (TypeError, ValueError):
+            continue
+        live = bool(d.get("live")) and cap > 0
+        st = ms.setdefault(_mkey(addr), {})
+        if live:
+            st["cap"] = float(cap)
+        st["ccap"] = [int(now), 1 if live else 0, 1 if d.get("fits") else 0,
+                      round(free / cap, 3) if cap > 0 else 0.0, int(d.get("n") or 0)]
+        stats["read"] += 1
+        stats["uncal"] += 0 if live else 1
+        stats["full"] += 1 if live and not d.get("fits") else 0
+    g["ccap_at"] = int(now)
+    return stats
+
+
+def chain_cap_block(st: dict, now: int) -> str:
+    """Lý do bỏ qua miner theo số liệu on-chain, hoặc ''."""
+    c = (st or {}).get("ccap")
+    if not isinstance(c, list) or len(c) < 5:
+        return ""
+    age = now - int(c[0] or 0)
+    if not c[1] and age <= CHAIN_CAPS_KEEP_SEC:
+        return "uncalibrated"
+    if c[1] and not c[2] and age <= CHAIN_CAPS_FRESH_SEC:
+        return "chain_full"
+    return ""
+
+
+def chain_load_rank(st: dict, now: int) -> int:
+    """0 = còn nhiều chỗ (>= 50% công suất trống), 1 = chưa biết / vừa, 2 = gần kín (< 15%)."""
+    c = (st or {}).get("ccap")
+    if not isinstance(c, list) or len(c) < 5 or not c[1] or now - int(c[0] or 0) > CHAIN_CAPS_FRESH_SEC:
+        return 1
+    return 0 if c[3] >= 0.5 else (1 if c[3] >= 0.15 else 2)
+
+
 def slow_exclude_sec() -> int:
     """FLOP_DIRECT_SLOW_EXCLUDE_SEC (20/12, mặc định 86400; 0 = tắt): miner chậm theo số đo của CHÍNH ví bị loại hẳn
     chừng này giây (trước đây chỉ bị xếp sau)."""
@@ -3801,7 +3907,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def _stab_sort():
         import miner_stability
         _stab_cache.clear()
-        rr.sort(key=lambda m: miner_stability.sort_key((m, _stab_score(m))))
+        def _key(m):
+            k = miner_stability.sort_key((m, _stab_score(m)))
+            return k[:3] + (chain_load_rank(mstate(m), now),) + k[3:]      # cùng nấc: miner còn nhiều chỗ trước
+        rr.sort(key=_key)
 
     def _stab_recheck(m):
         """Ngay trước khi mở: số liệu mạng cũ hơn STAB_FRESH_SEC thì đọc lại; '' nếu miner vẫn đạt nấc và còn >= 2 chỗ
@@ -3923,6 +4032,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "backoff"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
+        cb = chain_cap_block(st, now)
+        if cb:
+            if _mkey(m["miner"]) not in _slow_logged:
+                _slow_logged.add(_mkey(m["miner"]))
+                log(f"[direct] bỏ qua miner {m['miner'][:8]}… ({m.get('endpoint') or '?'}): "
+                    + ("chưa có hiệu chuẩn công suất còn hạn trên chain — SDK không mở được kênh" if cb == "uncalibrated"
+                       else f"kín chỗ trên chain ({(st.get('ccap') or [0, 0, 0, 0, 0])[4]} kênh đang giữ chỗ)"))
+            return cb
         sw = slow_block(st, now)
         if sw:
             if _mkey(m["miner"]) not in _slow_logged:

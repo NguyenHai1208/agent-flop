@@ -1,43 +1,58 @@
 // miner_caps.mjs — CHỈ ĐỌC chain (không seed, không ký): công suất hiệu chuẩn của từng miner lưu on-chain
-// (hwCalibration.benchmarkBurstCaps: capGflopsPerSec + acceptedAt, còn hạn trong calibrationLeaseBlocks) và phần đang
-// bị các kênh giữ chỗ (computeChannel.minerCapacityReservations). Không cần explorer.
-// Chạy trong image CLI: docker run --rm -w /app --entrypoint node -e CAPS_RPC -e CAPS_MINERS <image> --input-type=module -e "<file>"
-// In mỗi miner một dòng: [cap] {"miner","cap","accepted","live","reserved","free","n"}.
+// (hwCalibration.benchmarkBurstCaps: capGflopsPerSec + acceptedAt, còn hạn trong calibrationLeaseBlocks), mức giữ chỗ
+// mỗi kênh (computeChannel.minerCapacityReservationRate; trống = cả cap) và phần các kênh đang giữ
+// (computeChannel.minerCapacityReservations). Không cần explorer. Mở kênh mới chỉ vừa khi free >= rate (như SDK).
+// Chạy trong image CLI: docker run --rm -w /app --entrypoint node -e CAPS_RPCS -e CAPS_MINERS <image> --input-type=module -e "<file>"
+// CAPS_RPCS: các wss:// ngăn dấu phẩy, thử lần lượt (URL có thể chứa khoá — không in ra).
+// In mỗi miner một dòng: [cap] {"miner","cap","accepted","live","rate","reserved","free","n","fits"}.
 import { connectFlopApi } from "@flop-labs/sdk";
 const env = process.env;
 const big = (v) => { try { return BigInt((v ?? 0).toString()); } catch { return 0n; } };
 const pick = (o, ...ks) => { for (const k of ks) if (o && o[k] !== undefined) return o[k]; return undefined; };
-const miners = (env.CAPS_MINERS || "").split(/[\s,;]+/).map((s) => s.trim()).filter((s) => /^5[1-9A-HJ-NP-Za-km-z]{47}$/.test(s));
-const api = await connectFlopApi(env.CAPS_RPC || "wss://testnet.flop.network", undefined, { timeoutMs: 60000 });
+const miners = [...new Set((env.CAPS_MINERS || "").split(/[\s,;]+/).map((s) => s.trim())
+  .filter((s) => /^5[1-9A-HJ-NP-Za-km-z]{47}$/.test(s)))];
+const rpcs = (env.CAPS_RPCS || env.CAPS_RPC || "wss://flop-testnet-rpc.publicnode.com").split(",").map((s) => s.trim())
+  .filter((s) => s.startsWith("wss://"));
+let api = null, used = -1;
+for (let i = 0; i < rpcs.length && !api; i++) {
+  try { api = await connectFlopApi(rpcs[i], undefined, { timeoutMs: 30000 }); used = i; } catch (e) { api = null; }
+}
+if (!api) { console.log("[cap-meta] " + JSON.stringify({ error: "rpc_unreachable", tried: rpcs.length })); process.exit(0); }
 try {
   const head = await api.rpc.chain.getFinalizedHead();
   const at = await api.at(head);
   const block = big((await api.rpc.chain.getHeader(head)).number);
   const calib = at.query.hwCalibration;
+  const cc = at.query.computeChannel;
   const lease = big(api.consts.hwCalibration?.calibrationLeaseBlocks);
-  console.log("[cap-meta] " + JSON.stringify({ block: block.toString(), lease: lease.toString(), n: miners.length,
-    has_caps: typeof calib?.benchmarkBurstCaps === "function",
-    has_res: typeof at.query.computeChannel?.minerCapacityReservations === "function" }));
-  for (const m of miners) {
+  console.log("[cap-meta] " + JSON.stringify({ block: block.toString(), lease: lease.toString(), n: miners.length, rpc: used,
+    has_caps: typeof calib?.benchmarkBurstCaps === "function", has_res: typeof cc?.minerCapacityReservations === "function" }));
+  const one = async (m) => {
     try {
       const raw = await calib.benchmarkBurstCaps(m);
       const j = raw?.isSome ? raw.unwrap().toJSON() : null;
       const cap = j ? big(pick(j, "capGflopsPerSec", "cap_gflops_per_sec")) : 0n;
       const acc = j ? big(pick(j, "acceptedAt", "accepted_at")) : 0n;
-      const live = !!j && (lease === 0n || block - acc < lease);
-      let reserved = 0n, n = 0;
-      if (at.query.computeChannel?.minerCapacityReservations) {
-        const list = (await at.query.computeChannel.minerCapacityReservations(m)).toJSON() || [];
-        for (const r of list) {
+      const live = !!j && cap > 0n && (lease === 0n || block - acc < lease);
+      let reserved = 0n, n = 0, rate = cap;
+      if (cc?.minerCapacityReservations) {
+        const [rr, list] = await Promise.all([cc.minerCapacityReservationRate ? cc.minerCapacityReservationRate(m) : null,
+                                              cc.minerCapacityReservations(m)]);
+        if (rr?.isSome) rate = big(rr.unwrap());
+        for (const r of list.toJSON() || []) {
           if (big(pick(r, "lapsesAt", "lapses_at")) > block) { reserved += big(pick(r, "rateGnPerSec", "rate_gn_per_sec")); n += 1; }
         }
       }
       const capLive = live ? cap : 0n;
-      console.log("[cap] " + JSON.stringify({ miner: m, cap: cap.toString(), accepted: acc.toString(), live,
-        reserved: reserved.toString(), free: (capLive > reserved ? capLive - reserved : 0n).toString(), n }));
+      const free = capLive > reserved ? capLive - reserved : 0n;
+      return { miner: m, cap: cap.toString(), accepted: acc.toString(), live, rate: rate.toString(),
+               reserved: reserved.toString(), free: free.toString(), n, fits: live && rate > 0n && free >= rate };
     } catch (e) {
-      console.log("[cap] " + JSON.stringify({ miner: m, error: String(e?.message || e).slice(0, 160) }));
+      return { miner: m, error: String(e?.message || e).slice(0, 160) };
     }
+  };
+  for (let i = 0; i < miners.length; i += 16) {
+    for (const r of await Promise.all(miners.slice(i, i + 16).map(one))) console.log("[cap] " + JSON.stringify(r));
   }
 } finally { await api.disconnect().catch(() => {}); }
 process.exit(0);
