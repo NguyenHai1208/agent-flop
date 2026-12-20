@@ -475,7 +475,8 @@ jobs:
           # Đề dài ~3 000 từ (long_prompts.py); "off" = đề ngắn như cũ. Độ dài đề tối đa đưa CLI (ký tự).
           FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
           FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS || '6000' }}
-          FLOP_DIRECT_PROMPT_MAX_CHARS: ${{ vars.FLOP_DIRECT_PROMPT_MAX_CHARS || '60000' }}
+          FLOP_DIRECT_PROMPT_MAX_CHARS: ${{ vars.FLOP_DIRECT_PROMPT_MAX_CHARS || '130000' }}
+          FLOP_DIRECT_LONG_PROMPT_BYTES: ${{ vars.FLOP_DIRECT_LONG_PROMPT_BYTES || '120000' }}
           FLOP_DIRECT_FIT_LIFETIME: ${{ vars.FLOP_DIRECT_FIT_LIFETIME }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
           # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
@@ -496,7 +497,7 @@ jobs:
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '5' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '900' }}
-          FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '120000' }}
+          FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '130000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
           FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}

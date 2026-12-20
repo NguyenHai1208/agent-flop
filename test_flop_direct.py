@@ -4525,6 +4525,21 @@ def test_long_prompts_are_about_1500_words_and_distinct():
     assert "Additional focus: Q one?" in ps[0] and "twelve numbered sections" in ps[0]
 
 
+def test_long_prompts_by_size_are_120kb_distinct_and_cite_cases(monkeypatch):
+    import long_prompts as lp
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPT_BYTES", "120000")
+    ps = lp.build_all(NOW, extras=["Q one?"])
+    assert len(ps) == len(lp.TOPICS) and len(set(ps)) == len(ps)
+    assert all(118000 <= len(p) <= 120000 for p in ps)
+    assert "Case 1." in ps[0] and "[Case 12]" in ps[0] and ps[0].endswith(lp.INSTRUCTIONS)
+    assert all(lp.PARAGRAPHS[0] in p for p in ps)                    # đủ mọi đoạn nền một lần
+    assert lp.build(0, NOW) != lp.build(0, NOW + 3600)               # giờ khác -> hồ sơ khác
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPT_BYTES", "999999")
+    assert lp.target_bytes() == 200000
+    monkeypatch.delenv("FLOP_DIRECT_LONG_PROMPT_BYTES")
+    assert lp.target_bytes() == 0 and 1400 <= len(lp.build(0, NOW).split()) <= 1700
+
+
 def test_long_prompt_reaches_the_cli_and_slow_miners_are_skipped(monkeypatch):
     import long_prompts as lp
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")
@@ -4567,7 +4582,7 @@ def test_unknown_capacity_does_not_skip_or_shrink(monkeypatch):
 def test_prompt_max_chars_and_turn_timeout_defaults(monkeypatch):
     assert fd.prompt_max_chars() == 24000 and fd.turn_timeout_ms() == 300000
     monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "999999")
-    assert fd.prompt_max_chars() == 60000
+    assert fd.prompt_max_chars() == 200000
 
 
 def test_parallel_small_fixed_escrow_holds_fee_for_every_session(monkeypatch, three_miners):

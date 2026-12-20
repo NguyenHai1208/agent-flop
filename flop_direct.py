@@ -1611,10 +1611,10 @@ def fee_patch_always() -> bool:
 
 
 def prompt_max_chars() -> int:
-    """FLOP_DIRECT_PROMPT_MAX_CHARS (mặc định 24000, kẹp 1000..60000): độ dài đề tối đa đưa CLI. Trước 16/12 cố định
+    """FLOP_DIRECT_PROMPT_MAX_CHARS (mặc định 24000, kẹp 1000..200000; 20/12: đề 120 KB): độ dài đề tối đa đưa CLI. Trước 16/12 cố định
     4000 ký tự; voucher giờ tính theo compute thật nên đề dài (~3 000 từ ≈ 20 000 ký tự) mới có ích."""
     try:
-        return max(1000, min(60000, int(_env("FLOP_DIRECT_PROMPT_MAX_CHARS") or 24000)))
+        return max(1000, min(200000, int(_env("FLOP_DIRECT_PROMPT_MAX_CHARS") or 24000)))
     except ValueError:
         return 24000
 

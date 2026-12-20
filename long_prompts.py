@@ -10,30 +10,31 @@ import time
 DEFAULT_WORDS = 1500
 
 TOPICS = [
-    "How should an autonomous agent that pays per inference session decide which compute provider to use, how much "
-    "to deposit per session, and when to stop trusting a provider?",
-    "Explain how payment channels between an agent and a compute provider can fail at each stage (open, serve, settle, "
-    "dispute, timeout), and what each side should do to avoid losing funds.",
-    "Compare spot-led and perpetual-futures-led crypto rallies: which signals distinguish them, and what risks does each "
-    "pose for leveraged traders and for lending protocols?",
-    "Describe how a stablecoin depeg propagates through decentralized exchanges, lending markets and bridges in the "
-    "first hours, and which monitoring signals give the earliest warning.",
-    "Design a robust price-oracle strategy for a lending protocol that lists long-tail assets, covering data sources, "
-    "aggregation, manipulation resistance and emergency procedures.",
-    "Explain how rollup fees relate to base-layer gas prices, data availability costs and sequencer behaviour, and how "
-    "users and applications adapt when fees spike.",
-    "How can one detect wash trading and other artificial volume in on-chain markets using only public data, and what "
-    "are the false-positive risks of each heuristic?",
-    "Analyse the economics of a decentralized compute marketplace where miners stake, publish offers and get paid per "
-    "verified unit of work: incentives, attacks and pricing dynamics.",
-    "Explain how proof-of-stake finality, block production and RPC infrastructure interact, and why an application "
-    "might see stale or inconsistent data from different RPC endpoints.",
-    "Write a field guide for operating a long-running autonomous agent on a blockchain testnet: wallets, fees, retries, "
-    "monitoring, failure recovery and safe defaults.",
-    "Discuss how liquidity fragmentation across many chains and layer-2 networks affects price discovery, arbitrage "
-    "and the user experience, and which designs reduce it.",
-    "Explain the trade-offs between optimistic and validity (zero-knowledge) proofs for verifying off-chain computation, "
-    "including latency, cost, trust assumptions and failure handling.",
+    # Bộ đề mới (20/12): mỗi đề hỏi về CHÍNH tập hồ sơ vận hành kèm theo, nên miner phải đọc hết tài liệu.
+    "Using every case record below, rank the providers by how safe it is to open the next paid session with them. "
+    "Justify each position with the case numbers that support it and say which evidence would change the ranking.",
+    "Reconstruct, from the case records below, the most common chain of events that ends with an unpaid or abandoned "
+    "channel. For each step, name the earliest observable signal and the cheapest action that would have avoided it.",
+    "Estimate from the case records below how deposit size, number of turns, prompt length and fee multiplier relate to "
+    "the probability of a cooperative settlement. State your assumptions and show the arithmetic.",
+    "Design a provider-selection policy for an agent with a small balance, calibrated on the case records below: "
+    "thresholds, sample sizes, rest periods after failures, and how to recover when every provider looks unreliable.",
+    "Audit the operating log below as if you were reviewing another team's agent: list every decision that cost money "
+    "without producing paid work, group them by root cause, and propose concrete rule changes with expected savings.",
+    "Using the case records below, compare failures that happen before a channel opens with failures that happen mid "
+    "session. Which are free, which lock funds, and how should retries, holds and alerts differ between them?",
+    "From the case records below, derive a timing model for one turn (queueing, prefill of the long context, "
+    "generation) and use it to choose turn timeouts, channel lifetimes and the maximum context size per turn.",
+    "Write an incident review of the worst three hours visible in the case records below: timeline, impact, causes, "
+    "what went well, what went badly, and a prioritised list of follow-up actions.",
+    "Treat the case records below as a dataset. Describe the data quality problems you see (missing fields, "
+    "inconsistent units, survivorship bias, stale snapshots) and explain how each one could mislead a ranking.",
+    "Using the case records below, explain how an operator cluster (several providers run by the same team) should be "
+    "treated differently from independent providers when one of its members fails, and quantify the trade-off.",
+    "Propose a budget plan for the next 24 hours for the agent described in the case records below: how many sessions, "
+    "which providers, what deposit and context size, how much fee reserve, and what to do when faucet income stops.",
+    "Using the background notes and the case records below, write a field manual for a new operator of a paid "
+    "inference agent: daily routine, metrics to watch, red flags, and the ten rules you would never break.",
 ]
 
 PARAGRAPHS = [
@@ -194,17 +195,83 @@ PARAGRAPHS = [
 ]
 
 INSTRUCTIONS = (
-    "Instructions for your answer. Write a thorough, well-structured report of at least 5,000 words. Use the background "
-    "material above where it is relevant, but add your own reasoning, concrete numbers, worked examples and "
-    "counter-arguments. Organise the report into twelve numbered sections with descriptive headings: (1) executive "
-    "summary; (2) key concepts and definitions; (3) how the system works step by step; (4) incentives of each "
-    "participant; (5) failure modes, with a table of cause, symptom, detection and mitigation; (6) quantitative example "
-    "with explicit assumptions and calculations; (7) monitoring metrics and alert thresholds; (8) decision rules an "
-    "autonomous agent could implement, written as numbered rules; (9) edge cases and how to handle them; (10) common "
-    "mistakes and misconceptions; (11) open questions and areas of uncertainty; (12) a final checklist. Within each "
-    "section write several full paragraphs, not just bullet points. Do not stop early: continue until every section is "
-    "complete and detailed."
+    "Instructions for your answer. Base every claim on the case records and background notes above and cite case "
+    "numbers in square brackets, for example [Case 12]. Write a thorough, well-structured report organised into twelve "
+    "numbered sections with descriptive headings: (1) executive summary; (2) what the records show, with counts; "
+    "(3) how the system works step by step; (4) incentives of each participant; (5) failure modes, with a table of "
+    "cause, symptom, detection and mitigation; (6) quantitative example with explicit assumptions and calculations; "
+    "(7) monitoring metrics and alert thresholds; (8) decision rules an autonomous agent could implement, written as "
+    "numbered rules; (9) edge cases and how to handle them; (10) common mistakes and misconceptions; (11) open "
+    "questions and areas of uncertainty; (12) a final checklist. Within each section write full paragraphs, not just "
+    "bullet points. If the conversation continues, carry on from where you stopped instead of starting again."
 )
+
+
+PROVIDER_PREFIX = ("Aster", "Birch", "Cobalt", "Delta", "Ember", "Fjord", "Garnet", "Harbor", "Iris", "Juniper",
+                   "Kestrel", "Lumen", "Maple", "Nimbus", "Onyx", "Pine", "Quartz", "Raven", "Sable", "Tundra")
+REGIONS = ("Frankfurt", "Helsinki", "Amsterdam", "Warsaw", "Singapore", "Tokyo", "Virginia", "Oregon", "Sao Paulo",
+           "Johannesburg", "Mumbai", "Sydney")
+OUTCOMES = (
+    ("paid", "All turns completed, the channel closed cooperatively and the provider was paid in full; the unused part "
+             "of the deposit, if any, returned to the agent after finalization."),
+    ("paid", "The provider answered every turn, the agent closed the channel, and the explorer showed the channel as "
+             "paid {settle} minutes later, after the finality window had passed."),
+    ("deadline", "Turn {bad} failed with 'session inference deadline exceeded': the provider accepted the request but "
+                 "did not finish within the {timeout}-second turn limit, so the SDK abandoned the channel."),
+    ("queue", "Turn {bad} failed with 'pre-lock queue deadline exceeded': the provider had too many sessions in its "
+              "queue and never started the work, which left the channel open until its lifetime ran out."),
+    ("rpc", "The WebSocket connection to the RPC node dropped during turn {bad}; the agent reconnected, but the CLI had "
+            "already exited, so the channel was neither closed nor settled and waited for its timeout."),
+    ("evidence", "All {turns} turns completed, yet the channel ended as orphaned because the provider did not publish "
+                 "the evidence needed for settlement; only a later force-settle could pay the verified turns."),
+    ("refused", "The provider refused before any channel existed ('no free capacity for another offer'), so nothing "
+                "was locked and the only cost was {wait} seconds of the agent's run budget."),
+    ("catalog", "The gateway catalog did not admit the provider for this model at that moment, so the session was "
+                "refused before opening; a retry two minutes later {retry}."),
+)
+LESSONS = (
+    "The lesson recorded by the operator was to prefer providers with a paid session in the last hour.",
+    "The operator noted that a long context made prefill the dominant part of the turn time.",
+    "The operator decided to rest this provider for six hours after a failure of this kind.",
+    "The operator flagged that the same team ran three other providers that failed in the same hour.",
+    "The operator observed that the fee multiplier was high, so the opening fee was a large share of the deposit.",
+    "The operator concluded that the ranking snapshot was stale because the explorer had been unavailable.",
+    "The operator added a check of free slots immediately before signing the next offer.",
+    "The operator recorded that the provider had completed forty-eight of its last fifty sessions network-wide.",
+)
+
+
+def case_record(rng, n: int) -> str:
+    """Một hồ sơ vận hành dạng văn xuôi (số liệu giả lập, sinh từ `rng`): đủ đa dạng để mỗi đề là duy nhất."""
+    prov = f"{rng.choice(PROVIDER_PREFIX)}-{rng.randint(1, 64):02d}"
+    turns = rng.randint(2, 6)
+    kind, text = rng.choice(OUTCOMES)
+    bad = rng.randint(1, turns)
+    t1 = [rng.randint(18, 240) for _ in range(turns)]
+    shown = ", ".join(f"{x} s" for x in t1[:bad if kind in ("deadline", "queue", "rpc") else turns])
+    fee = rng.choice((1.0, 1.5, 2.0, 4.0, 10.0, 25.0, 50.0, 100.0))
+    ctx = rng.choice((8, 16, 24, 40, 72, 96, 120))
+    body = text.format(bad=bad, turns=turns, timeout=rng.choice((60, 120, 300)), settle=rng.randint(6, 55),
+                       wait=rng.randint(2, 40), retry=rng.choice(("succeeded", "failed again", "was not attempted")))
+    started = "" if kind in ("refused", "catalog") else (
+        f" The agent planned {turns} turns of {rng.choice((256, 512, 1024))} output tokens each with a {ctx} KB "
+        f"context; observed turn times were {shown}.")
+    return (f"Case {n}. {rng.choice(('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'))} "
+            f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d} UTC. Provider {prov} ({rng.choice(REGIONS)}, "
+            f"{rng.randint(1, 8)} advertised slots, {rng.randint(0, 6)} in use) ranked {rng.randint(1, 40)} of "
+            f"{rng.randint(40, 220)} with {rng.randint(70, 100)} percent of its last {rng.choice((20, 30, 50))} "
+            f"sessions paid and {rng.randint(0, 3)} timeouts in its last ten. The agent offered a deposit of "
+            f"{rng.choice((0.43, 0.99, 1.15, 1.25, 2.0, 5.0))} units for up to {rng.choice((1200, 1800, 2400, 3600))} "
+            f"blocks at a fee multiplier of {fee:g}x.{started} Outcome: {body} {rng.choice(LESSONS)}")
+
+
+def target_bytes() -> int:
+    """FLOP_DIRECT_LONG_PROMPT_BYTES (20/12): độ dài đề tính theo ký tự (0/trống = theo số từ). Kẹp 2000..200000."""
+    try:
+        n = int(os.environ.get("FLOP_DIRECT_LONG_PROMPT_BYTES") or 0)
+    except ValueError:
+        n = 0
+    return 0 if n <= 0 else max(2000, min(200000, n))
 
 
 def target_words() -> int:
@@ -212,21 +279,68 @@ def target_words() -> int:
         n = int(os.environ.get("FLOP_DIRECT_LONG_PROMPT_WORDS") or DEFAULT_WORDS)
     except ValueError:
         n = DEFAULT_WORDS
-    return max(300, min(6000, n))
+    return max(300, min(20000, n))
 
 
 def enabled() -> bool:
     return os.environ.get("FLOP_DIRECT_LONG_PROMPTS", "").strip().lower() not in ("off", "0", "false", "no")
 
 
-def build(i: int, now: int, words: int = None, extra: str = "") -> str:
-    """Đề dài thứ `i`: chủ đề TOPICS[i], tài liệu nền là các đoạn bắt đầu ở vị trí khác nhau theo `i` (bước 7, nguyên tố
-    cùng nhau với số đoạn -> thứ tự khác nhau), lặp lại vòng nếu cần cho đủ `words` từ."""
+def build(i: int, now: int, words: int = None, extra: str = "", size: int = None) -> str:
+    """Đề thứ i: câu hỏi + tài liệu nền (các đoạn xoay vòng) + yêu cầu trả lời. `size` (ký tự, mặc định
+    FLOP_DIRECT_LONG_PROMPT_BYTES) > 0 -> đủ mọi đoạn nền một lần rồi thêm hồ sơ vận hành (sinh theo i + giờ) tới đúng
+    `size` ký tự; không thì đủ `words` từ như cũ."""
+    size = target_bytes() if size is None else size
+    if not words and size:
+        return _build_sized(i, now, extra, size)
+    return _build_words(i, now, words, extra)
+
+
+def _head(i: int, now: int, extra: str) -> str:
+    stamp = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
+    return (f"Research request #{i + 1} ({stamp}).\n\nMain question: {TOPICS[i % len(TOPICS)]}\n"
+            + (f"\nAdditional focus: {extra}\n" if extra else "") + "\nBackground material:\n")
+
+
+def _build_sized(i: int, now: int, extra: str, size: int) -> str:
+    import random
+    head = _head(i, now, extra)
+    tail = "\n\n" + INSTRUCTIONS
+    n = len(PARAGRAPHS)
+    step = 7 if n % 7 else 5
+    start = (i * 11) % n
+    parts, used = [], len(head) + len(tail)
+    for k in range(n):
+        p = f"[{len(parts) + 1}] {PARAGRAPHS[(start + k * step) % n]}"
+        if used + len(p) + 2 > size:
+            break
+        parts.append(p)
+        used += len(p) + 2
+    body = "\n\n".join(parts)
+    rng = random.Random(f"{i}:{int(now) // 60}")
+    cases, c = [], 1
+    hdr = "\n\nOperating log (case records):\n"
+    used += len(hdr)
+    while True:
+        rec = case_record(rng, c)
+        if used + len(rec) + 1 > size:
+            room = size - used - 1
+            if room > 200:                                   # phần đầu hồ sơ cuối, cắt ở cuối câu cho tròn
+                cut = rec[:room]
+                dot = cut.rfind(". ")
+                cases.append(cut[:dot + 1] if dot > 100 else cut)
+            break
+        cases.append(rec)
+        used += len(rec) + 1
+        c += 1
+    return head + body + (hdr + "\n".join(cases) if cases else "") + tail
+
+
+def _build_words(i: int, now: int, words: int = None, extra: str = "") -> str:
+    """Theo số từ (cách cũ): đoạn nền xoay vòng, lặp lại vòng nếu cần cho đủ `words` từ."""
     words = words or target_words()
     n = len(PARAGRAPHS)
-    stamp = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
-    head = (f"Research request #{i + 1} ({stamp}).\n\nMain question: {TOPICS[i % len(TOPICS)]}\n"
-            + (f"\nAdditional focus: {extra}\n" if extra else "") + "\nBackground material:\n")
+    head = _head(i, now, extra)
     tail = "\n\n" + INSTRUCTIONS
     budget = words - len(head.split()) - len(tail.split())
     parts, used, k = [], 0, 0
