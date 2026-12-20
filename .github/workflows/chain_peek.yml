@@ -12,6 +12,9 @@ on:
       images:
         description: 'Image CLI cần kiểm (ngăn dấu cách): in phiên bản + runtime spec mà SDK chấp nhận'
         default: ''
+      caps:
+        description: 'Công suất on-chain của miner: all = mọi miner trong danh sách agent, hoặc địa chỉ ngăn dấu cách'
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -51,3 +54,18 @@ jobs:
           IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
           docker run --rm -w /app --entrypoint node -e PEEK_RPC -e PEEK_ADDR -e PEEK_CHANNELS "$IMG" \
             --input-type=module -e "$(cat tools/chain_peek.mjs)"
+      - name: Công suất miner on-chain
+        if: ${{ inputs.caps != '' }}
+        env:
+          CAPS_RPC: wss://testnet.flop.network
+          CAPS_IN: ${{ inputs.caps }}
+        run: |
+          IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
+          if [ "$CAPS_IN" = "all" ]; then
+            CAPS_MINERS=$(grep -oE "FLOP_DIRECT_MINERS: .*" .github/workflows/agent_cron.yml | grep -oE "5[1-9A-HJ-NP-Za-km-z]{47}" | sort -u | tr '\n' ' ')
+          else
+            CAPS_MINERS="$CAPS_IN"
+          fi
+          export CAPS_MINERS
+          docker run --rm -w /app --entrypoint node -e CAPS_RPC -e CAPS_MINERS "$IMG" \
+            --input-type=module -e "$(cat tools/miner_caps.mjs)"
