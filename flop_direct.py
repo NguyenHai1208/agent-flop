@@ -2274,8 +2274,9 @@ def offer_min_known(st: dict, now: int) -> float:
 
 
 def focus_high_escrow() -> bool:
-    """FLOP_DIRECT_FOCUS_HIGH_ESCROW (mặc định bật): trong nhóm ưu tiên, miner đòi cọc cao hơn được thử trước."""
-    return (_env("FLOP_DIRECT_FOCUS_HIGH_ESCROW") or "on").strip().lower() not in ("0", "off", "false", "no")
+    """FLOP_DIRECT_FOCUS_HIGH_ESCROW (mặc định TẮT từ 20/12): bật thì trong nhóm ưu tiên, miner đòi cọc cao hơn được
+    thử trước. Voucher tính theo compute thật, không theo cọc -> cọc cao chỉ tốn thêm FLOP."""
+    return (_env("FLOP_DIRECT_FOCUS_HIGH_ESCROW") or "off").strip().lower() in ("1", "on", "true", "yes")
 
 
 def focus_auto() -> bool:

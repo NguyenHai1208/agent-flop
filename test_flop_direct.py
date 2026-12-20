@@ -5014,6 +5014,7 @@ def test_focus_miners_open_first(monkeypatch, three_miners):
 def test_focus_group_tries_high_escrow_miners_first(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "own")
     monkeypatch.setenv("FLOP_DIRECT_FOCUS_MINERS", f"{MINER[:8]} {M3[:8]}")
+    monkeypatch.setenv("FLOP_DIRECT_FOCUS_HIGH_ESCROW", "on")
     st = {fd.KEY: {"miners": {fd._mkey(M3): {"offer_min": [1.25, NOW - 60]},
                               fd._mkey(MINER): {"offer_min": [0.5, NOW - 60]}}}}
     logs = []
