@@ -2783,6 +2783,11 @@ STUCK_OPEN_SEC = 2 * 3600          # kênh còn khoá (LOCKED) quá chừng này
 STUCK_RETRY_SEC = 30 * 60
 STUCK_MAX_TRIES = 48
 _AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows at most")
+# 20/12: miner/catalog từ chối TRƯỚC khi có kênh (không mất cọc, không phải miner hỏng giữa kênh): không tính chuỗi lỗi,
+# không vào cầu dao, không ghi lần hỏng của ví — chỉ tạm bỏ miner đó rồi thử ngay miner kế tiếp trong lượt.
+PRE_OPEN_SOFT = (("not admitted for this model", 6 * 3600, "catalog chưa nhận miner cho model này"),
+                 ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
+                 ("info proof refused", 15 * 60, "miner từ chối info-proof"))
 AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
 
@@ -2979,7 +2984,10 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             rc, so, se = runner(cmd, env, max(60, left))
             chans = _mt_read_journal(runner, work, name)
             txt = f"{so}\n{se}"
-            if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i == 3 or left < 600:
+            # "not admitted for this model": catalog không nhận miner — thử lại 1 lần (catalog có thể đang làm mới),
+            # không 3 lần như lỗi đọc catalog.
+            last_try = 1 if "not admitted for this model" in txt else 3
+            if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i >= last_try or left < 600:
                 break
             log("[direct] catalog gateway chập chờn (thiếu model/giá miner) — thử lại sau 10 s")
             _sleep(10)
@@ -4442,6 +4450,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"miner {m['miner'][:8]}…; nghỉ chung {AGENT_REQ_BACKOFF_SEC // 60} phút")
             last = ("agent_config", msg)
             return "break"
+        soft = next((x for x in PRE_OPEN_SOFT if x[0] in low), None) if (refused and not has_ch) else None
+        if soft:
+            st.update(wait_until=now + soft[1], wait_why=soft[0][:60])
+            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {soft[2]} (chưa mở kênh, không mất cọc); thử miner kế tiếp, "
+                f"kiểm lại miner này sau {soft[1] // 60} phút")
+            last = ("error", msg)
+            return "continue"
         streak = int(st.get("fail_streak") or 0) + 1
         st["fail_streak"] = streak
         st["own_fail"] = now

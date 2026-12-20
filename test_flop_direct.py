@@ -4683,6 +4683,44 @@ def test_multiturn_no_channel_is_a_clean_refusal_and_catalog_flake_retries(monke
     assert r["outcome"] != "opened" and not st[fd.KEY].get("pending")
 
 
+@pytest.mark.parametrize("msg,hold", [
+    ("FLOP turn failed: no miner-signed offer or pinned enclave key to bind a bare open", 15 * 60),
+    ("FLOP turn failed: info proof refused: HTTP 502", 15 * 60),
+    ("the live catalog has no unique price for miner X on qwen/qwen3-14b; it is not admitted for this model", 6 * 3600)])
+def test_pre_open_refusal_skips_to_next_miner_without_penalty(monkeypatch, three_miners, msg, hold):
+    # 20/12: miner/catalog từ chối trước khi có kênh -> tạm bỏ miner đó, mở ngay miner kế tiếp trong lượt; không chuỗi
+    # lỗi, không cầu dao, không ghi lần hỏng của ví.
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    logs, st = [], {}
+
+    class Fail2(LaunchCLI):                     # catalog vẫn từ chối ở lần thử lại
+        n = 0
+
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd and self.n < 2:
+                self.n += 1
+                self.fail_first = msg
+            return super().__call__(cmd, env, timeout)
+
+    cli = Fail2()
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
+    assert r["outcome"] == "opened"
+    sessions = cli.sessions()
+    failed = [m for m in (MINER, M2, M3) if fd._mkey(m) in st[fd.KEY]["miners"]
+              and st[fd.KEY]["miners"][fd._mkey(m)].get("wait_until")]
+    assert len(failed) == (1 if "not admitted" in msg else 2)
+    for x in failed:
+        ms = st[fd.KEY]["miners"][fd._mkey(x)]
+        assert ms["wait_until"] - NOW == hold and not ms.get("fail_streak") and not ms.get("own_fail")
+    assert not (st[fd.KEY].get("fail_run") or {}).get("n")
+    assert any("thử miner kế tiếp" in x and "không mất cọc" in x for x in logs)
+    # "not admitted": thử lại catalog đúng 1 lần (2 lần launch cho miner đó) rồi mở miner kế; lỗi khác: 1 lần rồi
+    # miner kế (lần launch thứ 2 cũng lỗi, nên miner thứ hai cũng bị bỏ và miner thứ ba mở).
+    assert len(sessions) == 3
+
+
 def test_mt_result_maps_states():
     rc, so, se = fd.mt_result(1, '{"mt":1,"ev":"done","turns":2,"error":"turn 3: fetch failed"}', "",
                               [{"channel": CH, "state": "open"}])
