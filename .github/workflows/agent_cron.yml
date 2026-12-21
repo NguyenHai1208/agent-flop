@@ -476,7 +476,7 @@ jobs:
           FLOP_DIRECT_LONG_PROMPTS: ${{ vars.FLOP_DIRECT_LONG_PROMPTS }}
           FLOP_DIRECT_LONG_PROMPT_WORDS: ${{ vars.FLOP_DIRECT_LONG_PROMPT_WORDS || '6000' }}
           FLOP_DIRECT_PROMPT_MAX_CHARS: ${{ vars.FLOP_DIRECT_PROMPT_MAX_CHARS || '130000' }}
-          FLOP_DIRECT_LONG_PROMPT_BYTES: ${{ vars.FLOP_DIRECT_LONG_PROMPT_BYTES || '72000' }}
+          FLOP_DIRECT_LONG_PROMPT_BYTES: ${{ vars.FLOP_DIRECT_LONG_PROMPT_BYTES || '100000' }}
           FLOP_DIRECT_FIT_LIFETIME: ${{ vars.FLOP_DIRECT_FIT_LIFETIME }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
           # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
