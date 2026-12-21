@@ -57,6 +57,40 @@ EXCL_DAY_RATE = (10, 0.40)           # >= 10 kênh đã quyết định 24h mà 
 EXCL_OWN_FAILS = 2                   # ví hỏng >= 2 lần trong 24h, 0 lần được trả
 EXCL_SLOW_FAILS = 2                  # >= 2 lần quá hạn phía miner trong 24h (chính ví)
 
+# Nới luật timeout TẠM THỜI (21/12): chain chốt block chậm 30–126 s sáng 21/12 làm kênh cả mạng timeout hàng loạt -> 74
+# miner bị loại vì timeout không do miner. Trong khung FLOP_DIRECT_TO_RELAX_UNTIL (giờ UTC ISO hoặc unix): cho tới
+# FLOP_DIRECT_TO_RELAX_MAX timeout / 10 kênh (loại khi vượt) và nấc D nhận tới mức đó. Hết khung -> tự về luật cũ.
+def relax_max_to(now: int):
+    """Số timeout tối đa / 10 kênh khi đang nới, None khi không nới."""
+    import os
+    raw = (os.environ.get("FLOP_DIRECT_TO_RELAX_UNTIL") or "").strip()
+    if not raw:
+        return None
+    try:
+        import calendar
+        until = int(raw) if raw.isdigit() else calendar.timegm(time.strptime(raw.rstrip("Z"), "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+    if now >= until:
+        return None
+    try:
+        return max(2, min(6, int(os.environ.get("FLOP_DIRECT_TO_RELAX_MAX") or 4)))
+    except ValueError:
+        return 4
+
+
+def _tiers(now: int):
+    m = relax_max_to(now)
+    if m is None:
+        return TIERS
+    return TIERS[:-1] + ((TIERS[-1][0], TIERS[-1][1], TIERS[-1][2], max(TIERS[-1][3], m), TIERS[-1][4]),)
+
+
+def _excl_to(now: int) -> int:
+    m = relax_max_to(now)
+    return EXCL_RECENT_TIMEOUTS[1] if m is None else max(EXCL_RECENT_TIMEOUTS[1], m + 1)
+
+
 _TIMEOUT = {"timedout", "timed_out", "expired"}
 _SETTLING = {"settled", "closed", "settling", "posted"}
 
@@ -188,7 +222,7 @@ def tier(net: dict, now: int) -> tuple:
     lp = net.get("last_paid")
     age = max(0, now - int(lp)) if lp else None          # giờ explorer có thể lệch vài phút so với runner
     why = ""
-    for i, (name, rate, min_n, max_to, max_age) in enumerate(TIERS):
+    for i, (name, rate, min_n, max_to, max_age) in enumerate(_tiers(now)):
         if n < min_n:
             why = f"ít mẫu ({n} kênh)"
             continue
@@ -225,7 +259,7 @@ def score(net: dict, st: dict, now: int, net_now: int = None) -> dict:
             flags.append(f"PAID gần nhất {(now - lp) // 3600}h trước")
         if d7["decided"] < MIN_DECIDED:
             flags.append("ít mẫu")
-        if net.get("recent10_timeouts", 0) >= EXCL_RECENT_TIMEOUTS[1]:
+        if net.get("recent10_timeouts", 0) >= _excl_to(now):
             excl = f"{net['recent10_timeouts']} timeout/{EXCL_RECENT_TIMEOUTS[0]} kênh gần nhất"
         elif d1["decided"] >= EXCL_DAY_RATE[0] and d1["paid"] < EXCL_DAY_RATE[1] * d1["decided"]:
             excl = f"PAID 24h {d1['paid']}/{d1['decided']}"

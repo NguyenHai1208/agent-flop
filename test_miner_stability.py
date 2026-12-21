@@ -117,3 +117,20 @@ def test_tier_d_allows_two_recent_timeouts_but_not_three():
     assert ms.TIERS[ms.tier(two, NOW)[0]][0] == "D"
     three = ms.net_stats(base + [row(100 + i, "REFUNDED", "timedout", age=3650 - i) for i in range(3)], NOW)
     assert ms.tier(three, NOW)[0] is None
+
+
+def test_relaxed_timeout_rule_only_inside_window(monkeypatch):
+    import miner_stability as ms
+    now = 1_800_000_000
+    c = {"paid": 45, "unpaid": 1, "timeout": 4, "pending": 0, "unknown": 0, "decided": 50, "total": 50}
+    net = {"recent": dict(c), "r50": dict(c), "d1": dict(c), "d7": dict(c), "recent10_timeouts": 4,
+           "last_paid": now - 600}
+    monkeypatch.delenv("FLOP_DIRECT_TO_RELAX_UNTIL", raising=False)
+    assert ms.tier(net, now)[0] is None and ms.score(net, {}, now)["excl"]
+    monkeypatch.setenv("FLOP_DIRECT_TO_RELAX_UNTIL", str(now + 3600))
+    monkeypatch.setenv("FLOP_DIRECT_TO_RELAX_MAX", "4")
+    assert ms.tier(net, now)[0] == len(ms.TIERS) - 1 and not ms.score(net, {}, now)["excl"]
+    net5 = dict(net, recent10_timeouts=5)
+    assert ms.tier(net5, now)[0] is None and ms.score(net5, {}, now)["excl"]
+    monkeypatch.setenv("FLOP_DIRECT_TO_RELAX_UNTIL", "2026-01-01T00:00:00Z")   # đã qua -> luật cũ
+    assert ms.relax_max_to(now) is None
