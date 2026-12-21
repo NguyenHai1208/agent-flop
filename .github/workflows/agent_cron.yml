@@ -528,8 +528,9 @@ jobs:
           # đặt Repo Variable FLOP_DIRECT_RPC_URL / FLOP_DIRECT_CLI_RPC = https:// / wss://flop.rpc.testnet.cumulo.me
           # 17/12: sau nâng cấp 1.14.57, 6/7 phiên đề dài hỏng vì websocket PublicNode đứt (1006) giữa phiên; đo 25 phút 07:00Z
           # cả hai 0 lần đứt -> chuyển RPC chính sang RPC chính thức Flop Labs, PublicNode làm dự phòng (FLOP_DIRECT_RPC_FALLBACKS).
-          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://testnet.flop.network' }}
-          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://testnet.flop.network' }}
+          # 21/12: wss://testnet.flop.network không kết nối được nhiều lần (04:50–07:03Z) -> PublicNode chính lại, Flop Labs dự phòng.
+          FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL || 'https://flop-testnet-rpc.publicnode.com' }}
+          FLOP_DIRECT_CLI_RPC: ${{ vars.FLOP_DIRECT_CLI_RPC || 'wss://flop-testnet-rpc.publicnode.com' }}
           FLOP_DIRECT_RECOVER_RPC: ${{ vars.FLOP_DIRECT_RECOVER_RPC }}
           FLOP_DIRECT_RECOVER: ${{ vars.FLOP_DIRECT_RECOVER || '0' }}
           FLOP_DIRECT_SETTLE_VERIFIED: ${{ vars.FLOP_DIRECT_SETTLE_VERIFIED || 'off' }}
