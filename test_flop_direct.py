@@ -5570,3 +5570,14 @@ def test_offer_asks_env(monkeypatch):
     assert fd.offer_asks() == 5
     monkeypatch.delenv("FLOP_DIRECT_OFFER_ASKS")
     assert fd.offer_asks() == 1
+
+
+def test_journal_note_is_kept_redacted_and_logged(monkeypatch):
+    monkeypatch.setenv("FLOP_DWELLIR_KEY", "SECRETKEY123")
+    cid = "0x" + "ab" * 32
+    text = json.dumps({"channels": [{"channel": cid, "state": "orphaned", "turns": 5, "sessionSeed": "0xseed",
+                                     "claim": {"x": 1},
+                                     "note": "cooperative close outcome unknown (wss://api.example/SECRETKEY123 lag); left"}]})
+    ch = fd._journal_channels_from_text(text)
+    assert ch[0]["note"].startswith("cooperative close outcome unknown (<rpc> lag)")
+    assert "SECRETKEY123" not in json.dumps(ch) and "sessionSeed" not in ch[0] and "claim" not in ch[0]

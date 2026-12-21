@@ -3045,8 +3045,21 @@ def mt_journal_channels(work: str, name: str) -> list:
             continue
         for c in st.get("channels") or []:
             if isinstance(c, dict) and _CHANNEL_RE.match(str(c.get("channel") or "")):
-                out.append({k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")})
+                out.append({**{k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")}, **_journal_note(c)})
     return out
+
+
+def _journal_note(c: dict) -> dict:
+    """Ghi chú SDK của kênh (vd. lý do "orphaned": đóng hợp tác chưa finalize, không có lượt xác minh...). Chỉ là chuỗi
+    lỗi, không phải sessionSeed/claim; vẫn che khoá RPC và URL rồi cắt ngắn trước khi ra log."""
+    n = c.get("note")
+    if not isinstance(n, str) or not n.strip():
+        return {}
+    n = re.sub(r"(wss?|https?)://\S+", "<rpc>", n)
+    key = os.environ.get("FLOP_DWELLIR_KEY", "").strip()
+    if key:
+        n = n.replace(key, "***")
+    return {"note": n[:300]}
 
 
 def _mt_lines(text: str) -> list:
@@ -3134,7 +3147,7 @@ def _journal_channels_from_text(text: str) -> list:
         i = end
         for c in (st.get("channels") or []) if isinstance(st, dict) else []:
             if isinstance(c, dict) and _CHANNEL_RE.match(str(c.get("channel") or "")):
-                out.append({k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")})
+                out.append({**{k: c.get(k) for k in ("channel", "state", "escrow", "turns", "miner")}, **_journal_note(c)})
     return out
 
 
@@ -3186,6 +3199,9 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
+        for c in chans or []:
+            if str(c.get("state")) == "orphaned" and c.get("note"):
+                log(f"[direct] kênh {str(c.get('channel'))[:12]}… bỏ dở ({c.get('turns')} lượt) — SDK ghi: {c['note']}")
         settled = _settle_orphans(settle, chans, log) if chans else {}
         if rc is None:
             if chans:
