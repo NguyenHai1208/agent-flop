@@ -537,6 +537,7 @@ jobs:
           FLOP_DIRECT_SLOW_EXCLUDE_SEC: ${{ vars.FLOP_DIRECT_SLOW_EXCLUDE_SEC || '86400' }}
           FLOP_DIRECT_MIN_CAP_GFS: ${{ vars.FLOP_DIRECT_MIN_CAP_GFS }}
           FLOP_DIRECT_CHAIN_CAPS: ${{ vars.FLOP_DIRECT_CHAIN_CAPS || 'on' }}
+          FLOP_DIRECT_OFFER_ASKS: ${{ vars.FLOP_DIRECT_OFFER_ASKS || '3' }}
           # 16/12: Dwellir làm RPC chính khi có Secret FLOP_DWELLIR_KEY (chỉ khoá API, không cả URL); PublicNode + RPC
           # Flop Labs là dự phòng. Không đặt Secret -> như cũ (PublicNode chính).
           FLOP_DWELLIR_KEY: ${{ secrets.FLOP_DWELLIR_KEY }}

@@ -2794,6 +2794,45 @@ def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> li
     return [row]
 
 
+def offer_asks() -> int:
+    """Số lần xin offer ở một miner mỗi lượt (21/12): miner cấp offer KHÁC nonce mỗi lần xin thì agent có nhiều offer cùng
+    giá để xáo, đỡ đụng agent khác đang nhắm cùng offer. 1 = như cũ (xin một lần)."""
+    try:
+        return max(1, min(5, int(_env("FLOP_DIRECT_OFFER_ASKS") or 3)))
+    except ValueError:
+        return 3
+
+
+def _offer_nonce(row) -> str:
+    o = row.get("offer") if isinstance(row, dict) else None
+    return str(o.get("nonce")) if isinstance(o, dict) and o.get("nonce") is not None else ""
+
+
+def ask_offers(request_offer_fn, endpoint, *, n=None, log=print, miner="") -> list:
+    """Xin offer tới `n` lần, gộp các offer KHÁC nonce. Dừng ngay khi miner trả lại nonce đã có (miner chỉ có một offer
+    đang mở) hoặc không cấp nữa — không xin dồn vô ích. Không ký gì, không tốn FLOP."""
+    n = offer_asks() if n is None else n
+    rows, seen = [], set()
+    for i in range(n):
+        try:
+            got = list(request_offer_fn(endpoint) or [])
+        except Exception:
+            if i == 0:
+                raise
+            break
+        new = [r for r in got if _offer_nonce(r) not in seen]
+        if not new:
+            break
+        for r in new:
+            seen.add(_offer_nonce(r))
+        rows += new
+        if not _offer_nonce(new[0]):
+            break                                    # offer không có nonce -> không phân biệt được, thôi xin thêm
+    if len(rows) > 1:
+        log(f"[direct] miner {str(miner)[:8]}… cấp {len(rows)} offer khác nonce — xáo thứ tự trước khi đưa SDK")
+    return rows
+
+
 def shuffle_offers(rows) -> list:
     """Xáo NGẪU NHIÊN thứ tự offer (21/12). SDK chọn offer cọc thấp nhất, bằng nhau thì maxTurns cao nhất, vẫn bằng
     thì offer ĐẦU danh sách (sort ổn định) — mọi agent dùng SDK đọc cùng mailbox nên cùng nhắm một offer; ai gửi giao
@@ -4888,7 +4927,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # Không có indexer công khai (404) hoặc miner không công bố: xin miner ký một offer cho agent.
                     if k not in asked:
                         try:
-                            asked[k] = list(request_offer_fn(m["endpoint"]) or [])
+                            asked[k] = ask_offers(request_offer_fn, m["endpoint"], log=log, miner=m["miner"])
                         except Exception as e:
                             asked[k] = []
                             log(f"[direct] miner {m['miner'][:8]}… không cấp offer ({type(e).__name__})")

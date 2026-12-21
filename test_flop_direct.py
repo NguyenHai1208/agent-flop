@@ -5530,3 +5530,43 @@ def test_offer_relay_shuffles_offers_so_equal_price_ties_vary():
         assert sorted(r["offer"]["nonce"] for r in relay.rows[fd._mkey(MINER)]) == list(range(6))
     finally:
         relay.close()
+
+
+def _orow(nonce, esc="1"):
+    return {"offer": {"nonce": nonce, "minEscrow": esc}, "minerSignature": "0xsig"}
+
+
+def test_ask_offers_collects_distinct_nonces_and_stops_on_repeat():
+    seq = [[_orow(1)], [_orow(2)], [_orow(2)], [_orow(3)]]
+    calls, logs = [], []
+    rows = fd.ask_offers(lambda ep: calls.append(ep) or seq.pop(0), "https://m", n=5, log=logs.append, miner="5Abc")
+    assert [r["offer"]["nonce"] for r in rows] == [1, 2] and len(calls) == 3
+    assert any("2 offer khác nonce" in l for l in logs)
+
+
+def test_ask_offers_single_offer_miner_asks_twice_only():
+    calls = []
+    rows = fd.ask_offers(lambda ep: calls.append(ep) or [_orow(7)], "https://m", n=3, log=lambda *_: None)
+    assert len(rows) == 1 and len(calls) == 2
+
+
+def test_ask_offers_first_error_raises_later_error_keeps_rows():
+    def boom(ep):
+        raise OSError("x")
+    with pytest.raises(OSError):
+        fd.ask_offers(boom, "https://m", n=3, log=lambda *_: None)
+    seq = [[_orow(1)]]
+    def f(ep):
+        if seq:
+            return seq.pop(0)
+        raise OSError("y")
+    assert len(fd.ask_offers(f, "https://m", n=3, log=lambda *_: None)) == 1
+
+
+def test_offer_asks_env(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_OFFER_ASKS", "1")
+    assert fd.offer_asks() == 1
+    monkeypatch.setenv("FLOP_DIRECT_OFFER_ASKS", "99")
+    assert fd.offer_asks() == 5
+    monkeypatch.delenv("FLOP_DIRECT_OFFER_ASKS")
+    assert fd.offer_asks() == 3
