@@ -2794,6 +2794,18 @@ def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> li
     return [row]
 
 
+def shuffle_offers(rows) -> list:
+    """Xáo NGẪU NHIÊN thứ tự offer (21/12). SDK chọn offer cọc thấp nhất, bằng nhau thì maxTurns cao nhất, vẫn bằng
+    thì offer ĐẦU danh sách (sort ổn định) — mọi agent dùng SDK đọc cùng mailbox nên cùng nhắm một offer; ai gửi giao
+    dịch trước thắng, người chậm gặp "no live signed offer" (không phí) hoặc OfferNonceUsed (mất phí mở). Xáo cả danh
+    sách: SDK vẫn chọn offer rẻ nhất (sort lại theo giá), chỉ trong nhóm cùng giá là lấy một offer ngẫu nhiên. Offer
+    vẫn là offer thật miner ký; SDK tự kiểm chữ ký và nonce đã dùng trên chain."""
+    import random
+    out = list(rows or [])
+    random.SystemRandom().shuffle(out)
+    return out
+
+
 class OfferRelay:
     """Indexer tạm (GET /api/session-offers) cho CLI, chỉ phục vụ offer miner vừa ký cho agent này. Offer là điều khoản
     CÔNG KHAI có chữ ký miner (không bí mật). Lắng nghe trên mọi giao diện vì container CLI (mạng bridge) gọi vào qua
@@ -2832,7 +2844,7 @@ class OfferRelay:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def put(self, miner: str, rows: list) -> None:
-        self.rows[_mkey(miner)] = list(rows or [])
+        self.rows[_mkey(miner)] = shuffle_offers(rows)
 
     def url(self) -> str:
         docker = not _env("FLOP_DIRECT_CLI") and docker_network() != "host"

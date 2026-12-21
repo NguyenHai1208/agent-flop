@@ -5510,3 +5510,23 @@ def test_stable_select_uses_snapshot_time_when_explorer_is_down(monkeypatch, thr
     cli = MultiCLI()
     step(st, cli, offers_fn=_any_offer, miner_history_fn=down, now=NOW + 8 * 3600)
     assert cli.miners() == [M2]
+
+
+def test_offer_relay_shuffles_offers_so_equal_price_ties_vary():
+    # 21/12: SDK lấy offer rẻ nhất, bằng giá thì offer đầu danh sách -> xáo để không cùng nhắm một offer với agent khác.
+    rows = [{"offer": {"nonce": i, "minEscrow": 460, "maxTurns": 5}} for i in range(6)]
+    seen = {tuple(r["offer"]["nonce"] for r in fd.shuffle_offers(rows)) for _ in range(40)}
+    assert len(seen) > 1 and all(sorted(t) == list(range(6)) for t in seen)
+    assert fd.shuffle_offers(None) == [] and [r["offer"]["nonce"] for r in rows] == list(range(6))   # không đổi đầu vào
+
+    def sdk_pick(lst):                                   # như long-session.js: sort ổn định theo giá rồi maxTurns
+        return sorted(lst, key=lambda r: (r["offer"]["minEscrow"], -r["offer"]["maxTurns"]))[0]["offer"]["nonce"]
+    mixed = rows + [{"offer": {"nonce": 99, "minEscrow": 100, "maxTurns": 5}}]
+    assert {sdk_pick(fd.shuffle_offers(mixed)) for _ in range(20)} == {99}      # vẫn chọn offer rẻ nhất
+    assert len({sdk_pick(fd.shuffle_offers(rows)) for _ in range(40)}) > 1     # cùng giá: offer ngẫu nhiên
+    relay = fd.OfferRelay()
+    try:
+        relay.put(MINER, rows)
+        assert sorted(r["offer"]["nonce"] for r in relay.rows[fd._mkey(MINER)]) == list(range(6))
+    finally:
+        relay.close()
