@@ -5569,4 +5569,4 @@ def test_offer_asks_env(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_OFFER_ASKS", "99")
     assert fd.offer_asks() == 5
     monkeypatch.delenv("FLOP_DIRECT_OFFER_ASKS")
-    assert fd.offer_asks() == 3
+    assert fd.offer_asks() == 1

@@ -2796,11 +2796,12 @@ def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> li
 
 def offer_asks() -> int:
     """Số lần xin offer ở một miner mỗi lượt (21/12): miner cấp offer KHÁC nonce mỗi lần xin thì agent có nhiều offer cùng
-    giá để xáo, đỡ đụng agent khác đang nhắm cùng offer. 1 = như cũ (xin một lần)."""
+    giá để xáo. Mặc định 1 (21/12): miner giới hạn số offer chưa dùng ("no free capacity for another offer"), xin thừa
+    làm cạn offer của agent khác và gọi miner vô ích."""
     try:
-        return max(1, min(5, int(_env("FLOP_DIRECT_OFFER_ASKS") or 3)))
+        return max(1, min(5, int(_env("FLOP_DIRECT_OFFER_ASKS") or 1)))
     except ValueError:
-        return 3
+        return 1
 
 
 def _offer_nonce(row) -> str:
