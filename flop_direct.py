@@ -1692,6 +1692,17 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     }
   };
 }
+// Lý do không offer nào vừa: đã hết hạn / đã dùng (không còn trong `offers`), hạn mức x thời hạn < một lượt, hay cọc quá trần.
+globalThis[Symbol.for("flop.offerWhy")] = (get) => {
+  try {
+    const [listed, offers, block, rate, worst, cap] = get();
+    const show = (o) => "expiry in " + (Number(o.expiry) - Number(block)) + ", window " + o.maxDuration + ", minEscrow " + o.minEscrow;
+    return "listed " + listed.length + ", valid " + offers.length + ", rate " + rate + ", turn " + worst + ", cap " + cap
+      + [...listed].slice(0, 2).map(({ offer }) => "; " + show(offer)).join("");
+  } catch (e) {
+    return "?";
+  }
+};
 const UNTIL = Number(process.env.FLOP_SETTLE_UNTIL_MS) || 0;
 if (UNTIL > 0) {
   // Chain chỉ cho quyết toán <= hạn mức miner x số block kênh đã mở: miner chạy nhanh thì xong việc trước khi đủ hạn mức.
@@ -1702,7 +1713,10 @@ if (UNTIL > 0) {
   const POLL = Number(process.env.FLOP_SETTLE_POLL_MS) || 30000;
   const nap = (ms) => new Promise((r) => setTimeout(r, ms));
   let need = null, slept = 0;                   // slept: phần ngủ thêm, tính vào hạn chờ của SDK khi đã quá UNTIL
-  globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL ? Infinity : sdk - Math.floor(slept / 1000));
+  // Tới UNTIL mà chỉ còn thiếu ít block (ước tốc độ block lệch) thì chờ nốt, tối đa GRACE: vẫn còn 6 phút để đóng kênh.
+  const GRACE = 240000;
+  let near = false;
+  globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL + (near ? GRACE : 0) ? Infinity : sdk - Math.floor(slept / 1000));
   globalThis[Symbol.for("flop.settleRead")] = async (read, extra = 0) => {
     for (let bad = 0; ; bad++) {
       let timer;
@@ -1792,6 +1806,7 @@ if (UNTIL > 0) {
       process.stderr.write("[settle-wait] đủ hạn mức ở block thứ " + elapsed + " — đóng kênh\\n");
       need = null;
     }
+    near = short && Date.now() + (need - Number(elapsed)) * 2000 <= UNTIL + GRACE;
     if (!short) return;
     const ms = Math.min(POLL, (need - Number(elapsed)) * Number(blockMs || 1000n) - 3000, UNTIL - Date.now());
     if (ms > 0) {
@@ -2008,7 +2023,7 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (OO && HB.test(src)) {
-    src = src.replace(HB, '$1if (true) throw new Error("no miner-signed offer fits this session; bare open is off");\\n            $2');
+    src = src.replace(HB, '$1if (true) throw new Error("no miner-signed offer fits this session; bare open is off (" + globalThis[Symbol.for("flop.offerWhy")]?.(() => [listed, offers, block, rate, worstGn, cfg.maxChannelPlanck]) + ")");\\n            $2');
     process.stderr.write("[offer-only] bật trong " + where + "\\n");
     hit = true;
   }

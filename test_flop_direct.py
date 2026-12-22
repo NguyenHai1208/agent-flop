@@ -6468,8 +6468,9 @@ const min = (a, b) => (a < b ? a : b);
 
 
 @pytest.mark.parametrize("ahead_ms,drops,want", [
-    (None, 0, [False, 61]), (600_000, 0, [True, 178]), (-1000, 0, [False, 61]),
-    (600_000, 3, [True, 178]), (-1000, 3, ["WebSocket is not connected", 20])])
+    (None, 0, [False, 61]), (600_000, 0, [True, 178]), (-300_000, 0, [False, 61]),
+    (600_000, 3, [True, 178]), (-300_000, 3, ["WebSocket is not connected", 20]),
+    ("grace", 0, [True, 178])])
 def test_sdk_hook_waits_for_the_settlement_allowance(tmp_path, ahead_ms, drops, want):
     """22/12: 8 lượt xong trong 151 s; chain chỉ cho quyết toán sau ~30 phút mà SDK bỏ kênh sau 10 phút."""
     import subprocess
@@ -6478,7 +6479,7 @@ def test_sdk_hook_waits_for_the_settlement_allowance(tmp_path, ahead_ms, drops, 
     (tmp_path / "package.json").write_text('{"type":"module"}')
     (tmp_path / "long-session.js").write_text(_FAKE_LONG_SESSION, encoding="utf-8")
     (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
-let b = 100n;
+let b = 100n + BigInt(process.env.START ?? 0);
 const channel = { openedAt: 100n, authoredOpenedAt: 100n, maxDuration: 240n, snapshotCap: 150n };
 const s = new LongSession();
 s.cfg = { turnTimeoutSeconds: 60 };
@@ -6490,7 +6491,10 @@ console.log(JSON.stringify([ok, Number(b - 100n)]));
 """, encoding="utf-8")
     env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": "300000",
            "FLOP_SETTLE_POLL_MS": "1", "DROPS": str(drops)}
-    if ahead_ms is not None:
+    if ahead_ms == "grace":           # hết giờ chờ khi còn thiếu ít block (< 4 phút): chờ nốt thay vì bỏ kênh
+        env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) - 1000)
+        env["START"] = "150"
+    elif ahead_ms is not None:
         env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + ahead_ms)
     p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
     assert p.returncode == 0, p.stderr
@@ -6624,6 +6628,8 @@ def test_sdk_hook_blocks_an_open_without_an_offer(tmp_path, only):
     (tmp_path / "package.json").write_text('{"type":"module"}')
     (tmp_path / "long-session.js").write_text("""export class LongSession {
     async planPurchase(chosen) {
+        const cfg = { maxChannelPlanck: 7n }, block = 100n, rate = 5n, worstGn = 9n, offers = [];
+        const listed = [{ offer: { expiry: 90n, maxDuration: 1200n, minEscrow: 3n } }];
         if (chosen) {
             return "offer";
         }
@@ -6647,6 +6653,7 @@ console.log(JSON.stringify([await go(true), await go(false)]));
     a, b = json.loads(p.stdout)
     assert a == "offer" and (b == "bare") is not only
     if only:                                          # chỉ nghỉ ngắn miner đó, không tính là lỗi
+        assert "listed 1, valid 0, rate 5, turn 9, cap 7; expiry in -10, window 1200, minEscrow 3" in b
         assert any(key in b.lower() for key, _, _ in fd.PRE_OPEN_SOFT)
 
 
