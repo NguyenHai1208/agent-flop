@@ -76,3 +76,24 @@ def _single_turn_by_default(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "off")
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "network")       # chọn miner theo kết quả của ví: test riêng bật lại
     monkeypatch.setenv("FLOP_DIRECT_RECOVER", "1")           # gửi timeout lấy lại cọc: mặc định tắt (phí cao), test cũ bật
+
+
+@pytest.fixture(autouse=True)
+def _no_real_docker(monkeypatch, tmp_path_factory):
+    """Runner CI có docker thật: container đi thẳng ra mạng, lọt qua _no_real_network (22/12: 9 test đọc công suất miner
+    từ chain THẬT nên đỏ trên CI mà xanh ở máy không có docker). Coi như không cài docker, trừ docker giả của test."""
+    import os
+    import shutil
+    import subprocess
+    tmp_root = str(tmp_path_factory.getbasetemp())
+
+    class _Popen(subprocess.Popen):
+        def __init__(self, args, *a, **k):
+            exe = args[0] if isinstance(args, (list, tuple)) and args else ""
+            if os.path.basename(str(exe)) == "docker":
+                found = shutil.which(str(exe), path=(k.get("env") or os.environ).get("PATH"))
+                if not (found and found.startswith(tmp_root)):
+                    raise FileNotFoundError(2, "test không được chạy docker thật", "docker")
+            super().__init__(args, *a, **k)
+
+    monkeypatch.setattr(subprocess, "Popen", _Popen)

@@ -1613,14 +1613,58 @@ const FRESH = Math.min(180000, Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS
 if (FRESH > 0) {
   // Block chốt cũ hơn giới hạn của SDK (16 s): CHƯA ký gì -> chờ block chốt mới rồi mới ký, thay vì bỏ phiên. Giới hạn
   // 16 s của SDK giữ nguyên (`check` là chính assertFinalizedHeadFresh); lỗi khác (đứt RPC, không đọc được) báo ngay.
-  globalThis[Symbol.for("flop.freshHead")] = async (api, check) => {
+  // SDK chỉ chừa 30 block giữa lúc chọn offer và lúc lên chain: chờ lâu hơn thì offer có thể hết hạn, giao dịch mở kênh
+  // hỏng trên chain mà vẫn mất phí -> đã chờ thì xem lại hạn offer, còn <= 10 block là thôi (giữ nguyên lỗi của SDK).
+  const offerExpiry = (tx) => {
+    for (const a of tx?.method?.args ?? []) {
+      const v = a?.toJSON?.()?.expiry;
+      if (v != null) return Number(v);
+    }
+    return Infinity;
+  };
+  // Các phiên song song chung MỘT ví: block chốt mới về là mọi phiên đang chờ cùng ký với cùng nonce -> chỉ một giao dịch
+  // sống. Mỗi ô SLOT ms chỉ một phiên được ký, cách phiên ký ở ô trước >= 3/4 SLOT (giao dịch trước đã vào pool, nonce đã
+  // tăng). Thư mục chung với hook; không ghi được thì ký như cũ. -> true nếu đã phải chờ.
+  const fs = await import("node:fs");
+  const SLOT = Number(process.env.FLOP_SIGN_SLOT_MS) || 8000;
+  const slotFile = (k) => new URL("./sign-slots/" + k, import.meta.url);
+  const plannedAt = (k) => {                    // giờ ký phiên giữ ô k đã định (0 = ô trống)
+    try {
+      return Number(fs.readFileSync(slotFile(k), "utf8")) || fs.statSync(slotFile(k)).mtimeMs + SLOT * 0.75;
+    } catch { return 0; }
+  };
+  const signTurn = async () => {
+    const from = Date.now();
+    for (;;) {
+      const k = Math.floor(Date.now() / SLOT);
+      try {
+        fs.writeFileSync(slotFile(k), "", { flag: "wx" });
+      } catch (e) {
+        if (e?.code !== "EEXIST") return false;
+        await new Promise((r) => setTimeout(r, (k + 1) * SLOT - Date.now() + 5));
+        continue;
+      }
+      const at = Math.max(Date.now(), Math.max(plannedAt(k - 1), plannedAt(k - 2)) + SLOT * 0.75);
+      try { fs.writeFileSync(slotFile(k), String(at)); } catch { /* đã giữ ô */ }
+      if (at > Date.now()) await new Promise((r) => setTimeout(r, at - Date.now()));
+      return Date.now() - from > 500;
+    }
+  };
+  globalThis[Symbol.for("flop.freshHead")] = async (api, check, tx) => {
     const t0 = Date.now();
+    let stale = new Error("the miner offer is about to expire; not signing");
+    let lagged = false, turned = false;
     for (let waited = false; ; waited = true) {
+      if (waited && offerExpiry(tx) <= Number((await api.rpc.chain.getHeader()).number.toString()) + 10) {
+        process.stderr.write("[fresh-head] offer của miner sắp hết hạn trong lúc chờ — không ký\\n");
+        throw stale;
+      }
       const head = await api.rpc.chain.getFinalizedHead();
       const took = () => Math.round((Date.now() - t0) / 1000) + " s";
       try {
         await check(head);
-        if (waited) process.stderr.write("[fresh-head] block chốt đủ mới sau " + took() + " chờ — ký tiếp\\n");
+        if (!turned && (turned = await signTurn())) continue;    // đã chờ tới lượt ký: đọc lại block chốt (một lần)
+        if (lagged) process.stderr.write("[fresh-head] block chốt đủ mới sau " + took() + " chờ — ký tiếp\\n");
         return head;
       } catch (e) {
         const m = /finalized head is ([0-9.]+) s old/.exec(String(e?.message));
@@ -1628,7 +1672,10 @@ if (FRESH > 0) {
           if (waited) process.stderr.write("[fresh-head] chờ " + took() + " block chốt vẫn cũ — thôi\\n");
           throw e;
         }
-        if (!waited) process.stderr.write("[fresh-head] block chốt cũ " + m[1] + " s — chờ block mới, tối đa " + FRESH / 1000 + " s\\n");
+        stale = e;
+        if (!lagged) process.stderr.write("[fresh-head] block chốt cũ " + m[1] + " s — chờ block mới, tối đa " + FRESH / 1000 + " s\\n");
+        lagged = true;
+        turned = false;
       }
       await new Promise((r) => setTimeout(r, 3000));
     }
@@ -1734,7 +1781,7 @@ export async function load(url, context, nextLoad) {
   }
   RT.lastIndex = 0;
   if (FH && HR.test(src)) {
-    src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod));');
+    src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod), tx);');
     process.stderr.write("[fresh-head] bật trong " + where + "\\n");
     hit = true;
   }
@@ -1842,6 +1889,9 @@ def wait_rpc_fresh(ready_fn, max_sec: float, *, clock=time.time, log=print) -> s
 
 def _write_sdk_hook(workdir: str) -> bool:
     try:
+        slots = os.path.join(workdir, "sign-slots")      # các CLI song song xếp hàng ký qua thư mục này
+        os.makedirs(slots, exist_ok=True)
+        os.chmod(slots, 0o777)                           # container CLI có thể chạy bằng user khác
         for fname, body in ((FEE_HOOK_FILE, _FEE_HOOK_MAIN), (FEE_HOOK_LOADER, _FEE_HOOK_LOADER)):
             path = os.path.join(workdir, fname)
             if not os.path.exists(path):          # phiên song song đang đọc: không ghi lại
@@ -3152,10 +3202,16 @@ def mt_max_sec() -> int:
     return _int_env("FLOP_DIRECT_MT_MAX_SEC", 600, 120, 3000)
 
 
+def mt_turn_ms() -> int:
+    """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký."""
+    return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)
+            + rpc_lag_wait_sec() * 1000)
+
+
 def mt_session_timeout(rpc_s: int) -> int:
     """FLOP_DIRECT_MT_SESSION_SEC (mặc định 3000, trần 3000 — vừa direct_deadline): tổng thời gian tối đa của một phiên
-    nhiều lượt. Không thấp hơn mức cần để CLI tự đóng kênh: các lượt + lượt cuối (<= 600 s) + đóng kênh + kết nối RPC."""
-    need = mt_max_sec() + 600 + MT_CLOSE_MARGIN_SEC + rpc_s
+    nhiều lượt. Không thấp hơn mức cần để CLI tự đóng kênh: các lượt + lượt cuối + đóng kênh + kết nối RPC."""
+    need = mt_max_sec() + max(600, mt_turn_ms() // 1000) + MT_CLOSE_MARGIN_SEC + rpc_s
     return max(need, _int_env("FLOP_DIRECT_MT_SESSION_SEC", 3000, 600, 3000))
 
 
@@ -3205,7 +3261,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
               "keep_turns": mt_keep_turns(),
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
               # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
-              "turn_ms": (turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)}
+              # Mở kênh / nạp thêm nằm TRONG lượt hỏi nên cộng cả thời gian chờ block chốt.
+              "turn_ms": mt_turn_ms()}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
@@ -3436,7 +3493,7 @@ def _turn_check_runner(runner, turn_env: dict, log):
         if env.get("FLOP_TURN_TIMEOUT_MS") and ("session" in cmd or "launch" in cmd):
             if "[turn-timeout]" in f"{se or ''}":
                 log(f"[direct] SDK vá: chờ miner trả lời mỗi lượt {int(turn_env['FLOP_TURN_TIMEOUT_MS']) // 1000} s")
-            else:
+            elif last_json(se) is None:              # phiên thất bại: stderr đã thay bằng JSON lỗi, không kết luận được
                 log("[direct] ⚠️ bản vá chờ lượt không khớp mã SDK trong image CLI — phiên vẫn chờ 60 s")
         return rc, so, se
     return run
@@ -5031,8 +5088,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return [x for x in rr if blocked(x) == "backoff" and str(mstate(x).get("wait_why") or "") == BUSY_WHY
                 and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights)][:SLOT_WATCH_N]
 
+    def need_sec():
+        """Thời gian một phiên cần từ lúc này: nhiều lượt = cả mt_session_timeout (dài hơn cfg["timeout"]) + nạp keystore."""
+        if not multiturn_on():
+            return cfg["timeout"] + 30
+        return mt_session_timeout(rpc_timeout_ms() // 1000) + (IMPORT_RESERVE_SEC if work is None else 0) + 30
+
     def can_watch():
-        room = deadline is None or clock() + SLOT_WATCH_EVERY + cfg["timeout"] + 30 <= deadline
+        room = deadline is None or clock() + SLOT_WATCH_EVERY + need_sec() <= deadline
         ok = room and watch["spent"] + SLOT_WATCH_EVERY <= slot_watch_sec() and bool(busy_list())
         if not ok and watch["logged"] and not watch.get("ended") and watch["keys"]:
             watch["ended"] = True
@@ -5046,7 +5109,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if dirty:
                 save()                                                # kết quả phiên trước (kênh mới) xuống đĩa
                 dirty = False
-            if deadline is not None and clock() + cfg["timeout"] + 30 > deadline:
+            if deadline is not None and clock() + need_sec() > deadline:
                 last = ("run_budget", "không đủ thời gian của lượt cho thêm một phiên (CLI có thể chờ hạn on-chain)")
                 break
             pick = None
@@ -5084,7 +5147,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     continue
                 if (stable_select_on() and not rescan["done"] and not out["opened"] and not flights
                         and miner_history_fn is not None and not _explorer["down"]
-                        and (deadline is None or clock() + STAB_RESCAN_SEC + cfg["timeout"] + 30 <= deadline)
+                        and (deadline is None or clock() + STAB_RESCAN_SEC + need_sec() <= deadline)
                         and not any(blocked(x) in ("", "backoff") for x in rr)
                         and any(blocked(x) == "no_tier" for x in rr)):
                     # Không miner nào đạt nấc: không mở bừa — chờ rồi đọc lại các miner gần đạt nhất, quét lại MỘT lần.
@@ -5408,7 +5471,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if deadline is not None and clock() + sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30 > deadline:
                 last = ("run_budget", f"không đủ thời gian của lượt cho một phiên tới {sess_timeout}s "
                                       "(thời hạn kênh của offer + biên)")
-                if sess_timeout > cfg["timeout"]:
+                if not multiturn_on() and sess_timeout > cfg["timeout"]:
                     continue                          # offer thời hạn dài: miner khác có thể vừa
                 break
             if not rpc_checked:

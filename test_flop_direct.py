@@ -3,6 +3,7 @@
 CLI chính thức và explorer được giả (runner/fetch_channel tiêm vào): không Docker, không Node, không mạng."""
 import json
 import os
+import sys
 import time
 
 import pytest
@@ -5754,14 +5755,17 @@ def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, 
     env = fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256)
     cfg = json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())
     assert env["FLOP_MINER_RETRIES"] == "3" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
-    # Agent con phải chờ đủ cho lần gửi lại muộn nhất, và vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt.
-    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
+    # Gửi lại muộn nhất vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt; agent con chờ thêm cả lúc chờ block chốt (mở kênh
+    # / nạp thêm nằm trong lượt), và phiên chừa đủ cho một lượt cuối như vậy + đóng kênh.
+    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + 90000
+    assert 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
+    assert fd.mt_session_timeout(60) >= fd.mt_max_sec() + cfg["turn_ms"] / 1000 + fd.MT_CLOSE_MARGIN_SEC + 60
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "99")
     assert fd.miner_retries() == 6
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "0")
     env = fd.mt_prepare(str(tmp_path), "/work", "mt-2", ["q"], 256)
     assert env["FLOP_MINER_RETRIES"] == "0"
-    assert json.loads((tmp_path / "home" / "mt-2" / "mt.json").read_text())["turn_ms"] == 330000
+    assert json.loads((tmp_path / "home" / "mt-2" / "mt.json").read_text())["turn_ms"] == 330000 + 90000
 
 
 def test_miner_retry_lines_are_logged_and_never_become_the_error(monkeypatch, tmp_path):
@@ -5924,7 +5928,7 @@ def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypat
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "700")       # thấp hơn mức cần để đóng kênh: giữ mức cần
     monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
-    assert fd.mt_session_timeout(60) == 2460
+    assert fd.mt_session_timeout(60) == 1200 + 660 + 600 + 60
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "9999")
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setattr(ac, "_RUN_STARTED", 0.0)
@@ -5971,7 +5975,7 @@ def test_rpc_wait_gives_up_at_once_when_waiting_cannot_help(monkeypatch):
 _FAKE_SUBMITTER = """export async function assertFinalizedHeadFresh(api, head, nowMs, eraPeriod) {
   if (head > 16) throw new Error(`the RPC node's finalized head is ${head} s old (limit 16 s`);
 }
-export async function signMortal(api, eraPeriod) {
+export async function signMortal(api, tx, eraPeriod) {
     const head = await api.rpc.chain.getFinalizedHead();
     await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
     const finalized = head;
@@ -5980,8 +5984,10 @@ export async function signMortal(api, eraPeriod) {
 """
 
 
-@pytest.mark.parametrize("wait_ms,want", [(90000, {"heals": [5, 3], "stuck": ["ERR", 1], "down": ["ERR", 1]}),
-                                          (0, {"heals": ["ERR", 1], "stuck": ["ERR", 1], "down": ["ERR", 1]})])
+@pytest.mark.parametrize("wait_ms,want", [(90000, {"heals": [5, 3], "stuck": ["ERR", 1], "down": ["ERR", 1], "expiring": ["ERR", 1], "lasting": [5, 2],
+                                                  "fresh_expiring": [5, 1]}),
+                                          (0, {"heals": ["ERR", 1], "stuck": ["ERR", 1], "down": ["ERR", 1], "expiring": ["ERR", 1], "lasting": ["ERR", 1],
+                                               "fresh_expiring": [5, 1]})])
 def test_sdk_hook_waits_for_a_fresh_head_before_signing(tmp_path, wait_ms, want):
     import subprocess
     node = _node()
@@ -5992,18 +5998,23 @@ def test_sdk_hook_waits_for_a_fresh_head_before_signing(tmp_path, wait_ms, want)
 const real = setTimeout;
 globalThis.setTimeout = (f, ms, ...a) => real(f, ms === 3000 ? 1 : ms, ...a);
 const out = {};
-for (const [k, heads] of Object.entries({ heals: [28, 21.5, 5], stuck: [3000, 5], down: [null, 5] })) {
+for (const [k, heads] of Object.entries({ heals: [28, 21.5, 5], stuck: [3000, 5], down: [null, 5],
+    expiring: [28, 5], lasting: [28, 5], fresh_expiring: [5] })) {
   let n = 0, r;
   const api = { rpc: { chain: { getFinalizedHead: async () => {
     const h = heads[n++]; if (h === null) throw new Error("WebSocket is not connected"); return h; } } } };
-  try { r = await signMortal(api, 64n); } catch { r = "ERR"; }
+  // Offer miner: hết hạn ở block 105 / 500, chain đang ở 100. Không phải chờ thì không xét (SDK đã tự kiểm hạn).
+  api.rpc.chain.getHeader = async () => ({ number: { toString: () => "100" } });
+  const expiry = k.endsWith("expiring") ? 105 : k === "lasting" ? 500 : null;
+  const tx = { method: { args: [{ toJSON: () => (expiry ? { miner: "5x", expiry } : "0x00") }, { toJSON: () => 1 }] } };
+  try { r = await signMortal(api, tx, 64n); } catch (e) { r = /finalized head is|not connected/.test(e.message) ? "ERR" : e.message; }
   out[k] = [r, n];
 }
 console.log(JSON.stringify(out));
 """, encoding="utf-8")
     p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
         "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
-        "FLOP_FRESH_HEAD_WAIT_MS": str(wait_ms)})
+        "FLOP_FRESH_HEAD_WAIT_MS": str(wait_ms), "FLOP_SIGN_SLOT_MS": "10"})      # các ca nối nhau không chờ lượt ký
     assert p.returncode == 0, p.stderr
     assert json.loads(p.stdout) == want
     assert ("[fresh-head] bật trong" in p.stderr) == bool(wait_ms)
@@ -6024,3 +6035,70 @@ def test_fresh_head_lines_are_logged_and_a_missing_patch_is_reported(monkeypatch
     text = go(se)
     assert "chờ 90 s block chốt vẫn cũ" in text and "không khớp mã SDK" not in text and "bật trong" not in text
     assert "bản vá chờ block chốt không khớp" in go("")
+
+
+def _busy_everywhere(asked):
+    def req(endpoint):
+        asked.append(endpoint)
+        fd.OFFER_STATUS[endpoint.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    return req
+
+
+def test_multiturn_gates_use_the_real_session_length(monkeypatch, three_miners):
+    """22/12: phiên nâng lên 3000 s nhưng các cổng còn tính theo FLOP_DIRECT_TIMEOUT_SEC=2700 -> xin offer / canh chỗ khi
+    lượt không còn đủ giờ cho phiên nào, và hỏi lần lượt MỌI miner thay vì dừng."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_TIMEOUT_SEC", "2700")
+    naps, asked, cli = [], [], MultiCLI()
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+    kw = dict(offers_fn=_no_indexer, clock=lambda: 1000.0)
+    r = step({}, cli, request_offer_fn=lambda e: asked.append(e) or [offer(miner=MINER, model_hash=MH)],
+             deadline=1000.0 + 2900, **kw)                                  # đủ cho 2700, không đủ cho 3000 + nạp keystore
+    assert r["outcome"] == "run_budget" and asked == [] and cli.calls == []
+    # Còn đủ giờ mở ngay nhưng không đủ để canh thêm 30 s: hỏi mỗi miner một lần, không ngủ canh chỗ.
+    step({}, MultiCLI(), request_offer_fn=_busy_everywhere(asked), deadline=1000.0 + 3000 + fd.IMPORT_RESERVE_SEC + 35, **kw)
+    assert len(asked) == 3 and fd.SLOT_WATCH_EVERY not in naps
+
+
+def test_real_docker_is_blocked_in_tests():
+    import subprocess
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(["docker", "--version"], capture_output=True)
+    assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True, text=True).stdout == "1\n"
+
+
+def test_parallel_clis_never_sign_at_the_same_moment(tmp_path):
+    """Các phiên song song chung ví: block chốt mới về thì chỉ một phiên ký mỗi lúc (cùng ký = trùng nonce)."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text(_FAKE_SUBMITTER, encoding="utf-8")
+    heal = int(time.time() * 1000) + 2500
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+const real = setTimeout, heal = Number(process.env.HEAL);
+globalThis.setTimeout = (f, ms, ...a) => real(f, ms === 3000 ? 20 : ms, ...a);
+const api = { rpc: { chain: { getFinalizedHead: async () => (Date.now() < heal ? 28 : 5),
+                              getHeader: async () => ({ number: 1 }) } } };
+await signMortal(api, {}, 64n);
+console.log(Date.now());
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "800", "HEAL": str(heal)}
+    ps = [subprocess.Popen([node, "main.js"], cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          for _ in range(4)]
+    outs = [p.communicate(timeout=60) for p in ps]
+    at = sorted(int(o) for o, _ in outs)
+    assert at[0] >= heal and all(b - a >= 500 for a, b in zip(at, at[1:])), (at, [e for _, e in outs])
+
+
+def test_failed_session_does_not_claim_the_turn_patch_is_missing():
+    logs, env, cmd = [], {"FLOP_TURN_TIMEOUT_MS": "300000"}, ["launch"]
+
+    def go(rc, se):
+        logs.clear()
+        fd._turn_check_runner(lambda c, e, t: (rc, "", se), env, logs.append)(cmd, env, 1)
+        return " ".join(logs)
+    assert go(1, '{"ok": false, "message": "the live model catalog is malformed"}') == ""
+    assert "không khớp" in go(0, "") and "300 s" in go(0, "[turn-timeout] x")
