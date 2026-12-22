@@ -3,6 +3,7 @@
 CLI chính thức và explorer được giả (runner/fetch_channel tiêm vào): không Docker, không Node, không mạng."""
 import json
 import os
+import re
 import sys
 import time
 
@@ -5349,6 +5350,25 @@ def test_kv_level_one_shortens_errors_and_drops_expired_holds():
 def _paid_rows(n, pay="PAID", status="settled", age=4000, start=0):
     return [{"channelId": f"0x{start + i:064x}", "openedAt": (NOW - age - i) * 1000, "paymentStatus": pay,
              "status": status, "observationHead": "finalized"} for i in range(n)]
+
+
+def test_parallel_sessions_never_share_a_follow_up_question(monkeypatch):
+    import long_prompts as lp
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPT_BYTES", "120000")
+    monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "130000")
+    monkeypatch.setenv("FLOP_DIRECT_MT_TURNS", "8")
+    plist = lp.build_all(NOW, extras=["x?", "y?"])
+    runs = [fd.mt_prompts(plist, k) for k in range(4)]
+    assert [r[0] for r in runs] == plist[:4] and all(len(r) == 8 for r in runs)
+    more = [q for r in runs for q in r[1:]]
+    assert len(set(more)) == 28 and max(map(len, more)) < 600                      # agent con cắt câu phụ ở 600 ký tự
+    for r in runs:
+        for q in r[1:]:
+            named = re.findall(r"Case (\d+) \((\S+), ([^)]+)\)", q)
+            assert len(named) >= 2 and all(re.search(rf"^Case {n}\. .*Provider {p} \({g},", r[0], re.M) for n, p, g in named), q
+    assert fd.mt_prompts(plist, 0) == runs[0]                                      # cùng đề -> cùng câu
+    assert fd.mt_prompts(["Q one?", "Q two?"], 1) == ["Q two?", "Q one?"]           # đề ngắn: như cũ
+    assert lp.followups(plist[0], 0) == [] and len(set(lp.followups(plist[0], 60))) == 60
 
 
 def test_escrow_follows_the_miners_ask_with_max_flop_as_ceiling(monkeypatch):

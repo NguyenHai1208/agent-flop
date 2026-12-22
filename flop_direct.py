@@ -3288,6 +3288,15 @@ AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
 
 
+def mt_prompts(plist: list, start: int) -> list:
+    """[đề chính, câu phụ lượt 2, 3, ...] của một kênh nhiều lượt. Câu phụ hỏi về hồ sơ trong chính đề đó nên các phiên song
+    song không trùng nhau; đề ngắn không có hồ sơ -> dùng các đề kế tiếp làm câu phụ như cũ."""
+    import long_prompts
+    rows = [plist[(start + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))]
+    more = long_prompts.followups(rows[0], mt_turns() - 1)
+    return [rows[0], *more] if more else rows
+
+
 def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
@@ -5615,9 +5624,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
-                mt_env = mt_prepare(work, cli_dir, mt_name,
-                                    [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))], tokens,
-                                    mt_stop_sec(mt_offers))
+                mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0), tokens, mt_stop_sec(mt_offers))
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):
                     env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()

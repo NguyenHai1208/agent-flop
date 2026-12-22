@@ -5,6 +5,8 @@ yêu cầu trả lời dài, nhiều phần, để miner sinh gần đủ FLOP_D
 Không chứa bí mật. Mỗi đề kèm mốc giờ UTC + số thứ tự -> prompt_hash không trùng giữa các phiên.
 FLOP_DIRECT_LONG_PROMPTS=off -> dùng đề ngắn như cũ. FLOP_DIRECT_LONG_PROMPT_WORDS (mặc định 3000, kẹp 300..6000)."""
 import os
+import random
+import re
 import time
 
 DEFAULT_WORDS = 1500
@@ -303,7 +305,6 @@ def _head(i: int, now: int, extra: str) -> str:
 
 
 def _build_sized(i: int, now: int, extra: str, size: int) -> str:
-    import random
     head = _head(i, now, extra)
     tail = "\n\n" + INSTRUCTIONS
     n = len(PARAGRAPHS)
@@ -352,6 +353,39 @@ def _build_words(i: int, now: int, words: int = None, extra: str = "") -> str:
         parts.append(f"[{len(parts) + 1}] {p}")
         used += len(p.split()) + 1
     return head + "\n\n".join(parts) + tail
+
+
+_CASE_RE = re.compile(r"^Case (\d+)\. .*?Provider (\S+) \(([^,]+),", re.M)
+
+# Câu hỏi phụ cho lượt 2 trở đi của kênh nhiều lượt; {a} {b} {c} = "Case 12 (Raven-44, Tokyo)" có thật trong đề của phiên.
+FOLLOWUPS = (
+    "compare {a} with {b}: which provider was the safer choice at the moment of signing, and which figures show it?",
+    "explain what the agent should have done differently in {a}, then check whether the same change would have helped in {b}.",
+    "rank {a}, {b} and {c} by expected loss for the agent, and show the arithmetic from their deposits and fees.",
+    "which early warning sign in {a} was missing from {b}, and how much weight should a selection rule give it?",
+    "work out the average turn time in {a} and in {b} where it is recorded, and say what it implies for the turn timeout.",
+    "suppose {a} and {b} were run by the same team: how would the outcome of one change your decision about the other?",
+    "test the operator's lesson from {a} against {b} and {c}: does the evidence support it, contradict it, or leave it open?",
+    "decide whether the deposit and the channel lifetime in {a} were reasonable, using {b} as the reference point.",
+)
+
+
+def followups(prompt: str, n: int) -> list:
+    """`n` câu hỏi phụ KHÁC NHAU về chính các hồ sơ trong `prompt` (22/12: các phiên song song từng dùng chung danh sách đề
+    làm câu phụ nên trùng nhau, lệch một lượt). Cùng đề -> cùng câu. [] khi đề không có đủ hồ sơ (đề ngắn)."""
+    cases = [f"Case {k} ({prov}, {region})" for k, prov, region in _CASE_RE.findall(prompt or "")]
+    if len(cases) < 3 or n <= 0:
+        return []
+    rng = random.Random(prompt)
+    kinds, out = rng.sample(FOLLOWUPS, len(FOLLOWUPS)), []
+    for i in range(n * 4):                              # hồ sơ chọn ngẫu nhiên: trùng câu thì bỏ, lấy câu khác
+        a, b, c = rng.sample(cases, 3)
+        q = "using the case records above, " + kinds[i % len(kinds)].format(a=a, b=b, c=c)
+        if q not in out:
+            out.append(q)
+        if len(out) == n:
+            break
+    return out
 
 
 def build_all(now: int, extras=None, count: int = None) -> list:
