@@ -1760,18 +1760,27 @@ if (UNTIL > 0) {
       },
     });
   };
+  // Chain khai 1 s/block nhưng thực tế ra 1,45-2,0 s/block (đo 22/12): tính theo 1 s thì tưởng chờ kịp mà không kịp (kênh
+  // cần 1881 block, chờ 2400 s không đủ). Đo ngay trong phiên, khởi đầu bằng 1,8 s/block nặng bằng 120 block.
+  let from = null;
+  const blockSec = (block) => {
+    const t = Date.now() / 1000;
+    if (from === null) from = [Number(block), t];
+    return (t - from[1] + 1.8 * 120) / (Math.max(0, Number(block) - from[0]) + 120);
+  };
   // Trước mỗi lượt: SDK chỉ xét hạn của offer (3600 block ở phần lớn miner cọc rẻ), nhưng phiên này chỉ chờ được tới UNTIL.
-  // Thêm một lượt (cỡ trung bình các lượt trước, dư một phần mười) mà không kịp quyết toán thì thôi nhận lượt.
+  // Thêm một lượt (cỡ trung bình các lượt trước, dư 1/20) mà không kịp quyết toán thì thôi nhận lượt.
   globalThis[Symbol.for("flop.tooLong")] = async (live, rt) => {
     const turns = BigInt(live.session.turnsVerified()), gn = live.session.aggregateGn();
-    if (turns < 1n) return false;
     const { block, channel: c } = await globalThis[Symbol.for("flop.settleRead")](() => rt.channel(live.channelId));
+    const pace = blockSec(block);
+    if (turns < 1n) return false;
     if (!c || c.snapshotCap == null || c.currentCap == null) return false;       // để SDK tự xét
     const cap = c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
-    const left = BigInt(Math.max(0, UNTIL - 30000 - Date.now())) / (rt.blockMs || 1000n);
+    const left = BigInt(Math.floor(Math.max(0, UNTIL - 30000 - Date.now()) / 1000 / pace));
     let open = block - c.authoredOpenedAt + left;
     if (open > c.maxDuration) open = c.maxDuration;
-    return gn + (gn * 11n) / (turns * 10n) > cap * open;
+    return gn + (gn * 21n) / (turns * 20n) > cap * open;
   };
   globalThis[Symbol.for("flop.settleNote")] = async (gn, cap, elapsed, blockMs) => {
     const short = cap > 0n && gn > cap * elapsed;

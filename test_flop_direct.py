@@ -6520,9 +6520,9 @@ _FAKE_PLAN = _FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """  
 
 
 @pytest.mark.parametrize("on,cap,dur,want", [
-    (True, 1000, 3600, "ok"), (True, 85, 3600, "another turn could not settle before the session ends"),
-    (True, 100, 2100, "calibrated allowance cannot settle another worst-case turn"),
-    (False, 85, 3600, "ok"), (False, 100, 2100, "buy")])
+    (True, 1000, 3600, "ok"), (True, 105, 3600, "another turn could not settle before the session ends"),
+    (True, 130, 1590, "calibrated allowance cannot settle another worst-case turn"),
+    (False, 105, 3600, "ok"), (False, 130, 1590, "buy")])
 def test_sdk_hook_stops_taking_turns_that_cannot_settle_in_time(tmp_path, on, cap, dur, want):
     """22/12: offer 3600 block nhưng phiên chỉ chờ được ~2400 s; và hết hạn mức thì SDK mở kênh thứ hai."""
     import subprocess
@@ -6534,7 +6534,7 @@ def test_sdk_hook_stops_taking_turns_that_cannot_settle_in_time(tmp_path, on, ca
 const [cap, maxDuration] = process.env.CH.split(",").map(BigInt);
 const channel = { authoredOpenedAt: 100n, maxDuration, snapshotCap: cap, currentCap: cap };
 const s = new LongSession();
-// đã mở 700 block, 5 lượt x 34 000 Gn; phiên còn chờ được 1700 giây nữa
+// đã mở 700 block, 5 lượt x 34 000 Gn; phiên còn chờ được 1700 giây nữa = ~944 block thật (1,8 s/block), không phải 1700
 s.live = { channelId: "0x", session: { turnsVerified: () => 5, aggregateGn: () => 170000n } };
 s.rt = { blockMs: 1000n, channel: async () => ({ block: 800n, channel }) };
 s.liveSnapshot = async () => channel;
