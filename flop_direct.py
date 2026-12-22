@@ -2894,12 +2894,12 @@ def read_chain_caps(miners, *, run=None, timeout: int = 150) -> str:
 
 def apply_chain_caps(g: dict, rows: dict, now: int) -> dict:
     """Ghi vào trạng thái từng miner: cap (GFLOP/s, còn hạn) và ccap = [lúc đọc, còn hạn, vừa thêm kênh, tỉ lệ trống,
-    số kênh đang giữ]. -> thống kê."""
+    số kênh đang giữ, phần công suất mỗi kênh (Gn/block)]. -> thống kê."""
     ms = g.setdefault("miners", {})
     stats = {"read": 0, "uncal": 0, "full": 0}
     for addr, d in (rows or {}).items():
         try:
-            cap, free = int(d.get("cap") or 0), int(d.get("free") or 0)
+            cap, free, rate = int(d.get("cap") or 0), int(d.get("free") or 0), int(d.get("rate") or 0)
         except (TypeError, ValueError):
             continue
         live = bool(d.get("live")) and cap > 0
@@ -2907,7 +2907,7 @@ def apply_chain_caps(g: dict, rows: dict, now: int) -> dict:
         if live:
             st["cap"] = float(cap)
         st["ccap"] = [int(now), 1 if live else 0, 1 if d.get("fits") else 0,
-                      round(free / cap, 3) if cap > 0 else 0.0, int(d.get("n") or 0)]
+                      round(free / cap, 3) if cap > 0 else 0.0, int(d.get("n") or 0), rate if live else 0]
         stats["read"] += 1
         stats["uncal"] += 0 if live else 1
         stats["full"] += 1 if live and not d.get("fits") else 0
@@ -2960,6 +2960,43 @@ def cheap_fast_cost(st: dict, net, now: int, limit) -> float:
         dep = float(om[0] or 0) / float(limit)
     t, _ = turn_sec_est(st, net, now)
     return round(dep + (1.0 if t is None else t / 120.0), 3)
+
+
+GN_PER_PROMPT_BYTE = 12.1           # Gn chain tính cho mỗi byte đề (22/12: ~1,45 triệu Gn cho lượt 120 KB)
+BLOCK_SEC_EST = 1.7                 # giây/block đo thật 22/12 (chain ghi 1 giây)
+CLOSE_UNKNOWN_SEC = 2400            # chưa biết phần chia: coi như phải chờ hết mức một phiên chờ được
+CLOSE_BUCKET_SEC = 120              # chênh dưới chừng này coi như bằng nhau -> giữ thứ tự nhanh / nấc ổn định
+
+
+def channel_share(st: dict, now: int) -> int:
+    """Phần công suất miner dành cho MỖI kênh (Gn/block) đọc từ chain; 0 = chưa biết / quá cũ."""
+    c = (st or {}).get("ccap")
+    if not isinstance(c, list) or len(c) < 6 or now - int(c[0] or 0) > CHAIN_CAPS_KEEP_SEC:
+        return 0
+    return max(0, int(c[5] or 0))
+
+
+def close_sec_est(st: dict, net, now: int) -> float:
+    """Ước giây từ lúc mở tới lúc kênh đủ điều kiện đóng khi chạy đủ lượt: phần lâu hơn giữa miner trả lời xong và chain cho
+    quyết toán (tổng Gn / phần chia mỗi kênh)."""
+    n, share = mt_turns(), channel_share(st, now)
+    size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
+    settle = n * size * GN_PER_PROMPT_BYTE / share * BLOCK_SEC_EST if share else CLOSE_UNKNOWN_SEC
+    t, _ = turn_sec_est(st, net, now)
+    return max(settle, n * (120.0 if t is None else t))
+
+
+def share_reorder(items: list, dep, close) -> list:
+    """Chỉ đổi chỗ các miner CỌC BẰNG NHAU với nhau, kênh đóng được sớm hơn đi trước: chỗ của từng mức cọc trong hàng giữ
+    nguyên nên miner cọc cao không vượt thêm miner cọc thấp nào. Chưa biết cọc (None) thì đứng yên."""
+    out, slots = list(items), {}
+    for i, m in enumerate(items):
+        if dep(m) is not None:
+            slots.setdefault(dep(m), []).append(i)
+    for idx in slots.values():
+        for i, m in zip(idx, sorted((items[i] for i in idx), key=lambda m: int(close(m) // CLOSE_BUCKET_SEC))):
+            out[i] = m
+    return out
 
 
 def slow_exclude_sec() -> int:
@@ -4638,6 +4675,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 return (k[0], no_tier, grp) + k[1:4] + (chain_load_rank(mstate(m), now),) + k[4:]
             return (k[0], no_tier, grp) + k[1:3] + (chain_load_rank(mstate(m), now),) + k[3:]   # cùng nấc: còn nhiều chỗ trước
         rr.sort(key=_key)
+        # 22/12: cọc bằng nhau thì miner chia nhiều công suất cho mỗi kênh đi trước (kênh đóng sớm hơn, chạy được nhiều lượt).
+        # Chỉ trong đoạn đầu hàng: nhóm ưu tiên, không bị loại, đạt nấc.
+        if multiturn_on():
+            n = 0
+            while n < len(rr) and _key(rr[n])[:3] == (0, 0, 0):
+                n += 1
+            if first and n > 1:
+                rr[:n] = share_reorder(rr[:n], lambda m: (mstate(m).get("offer_min") or [None])[0],
+                                       lambda m: close_sec_est(mstate(m), _stab_net(m), now))
 
     def _stab_recheck(m):
         """Ngay trước khi mở: số liệu mạng cũ hơn STAB_FRESH_SEC thì đọc lại; '' nếu miner vẫn đạt nấc và còn >= 2 chỗ
@@ -5076,9 +5122,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 om = mstate(m).get("offer_min") or [None]
                 t, src = turn_sec_est(mstate(m), _stab_net(m), now)
                 return (f"{m['miner'][:8]}… cọc {'?' if om[0] is None else om[0]}, "
-                        + ("tốc độ ?" if t is None else f"{'~' if src == 'ước' else ''}{t:.0f}s/lượt"))
+                        + ("tốc độ ?" if t is None else f"{'~' if src == 'ước' else ''}{t:.0f}s/lượt")
+                        + (f", {sh} Gn/block mỗi kênh" if (sh := channel_share(mstate(m), now)) else ""))
             log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước"
-                + (" (cọc thấp + nhanh trước): " + "; ".join(_cf(m) for m in in_g[:8]) if in_g else ""))
+                + (" (cọc thấp + nhanh trước; cọc bằng nhau thì kênh đóng sớm trước): " + "; ".join(_cf(m) for m in in_g[:8]) if in_g else ""))
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
             + (f", explorer lỗi {err_last}" if err_last else "") + f"; ví 24h: {op_}/{on_} kênh được trả"
             + "; nấc " + " ".join(f"{k}={v}" for k, v in cnt.items())

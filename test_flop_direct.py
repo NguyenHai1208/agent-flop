@@ -5912,6 +5912,41 @@ def test_first_group_opens_cheap_and_fast_miner_first(monkeypatch, three_miners)
     assert first("", (0.4, 20.0), (0.4, 90.0))[0] == M2                            # không ở nhóm: nấc cao trước như cũ
 
 
+def test_equal_deposit_prefers_larger_channel_share(monkeypatch, three_miners):
+    """Cọc bằng nhau: phần công suất mỗi kênh lớn hơn đi trước dù trả lời chậm hơn; cọc thấp hơn vẫn đứng trước."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MT_TURNS", "10")
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPT_BYTES", "120000")
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", f"{MINER[:8]} {M2[:8]}")
+    hist = {MINER: _paid_rows(40, age=3700), M2: _paid_rows(40, age=3700), M3: _paid_rows(30, "REFUNDED", "timedout")}
+
+    def order(mine, two):
+        ms = {fd._mkey(a): {"offer_min": [d, NOW - 60], "turn_s": 30.0 + 10 * i, "turn_at": NOW - 60,
+                            "ccap": [NOW - 60, 1, 1, 0.5, 3] + ([share] if share else [])}
+              for i, (a, (d, share)) in enumerate(((MINER, mine), (M2, two)))}
+        logs = []
+        step({fd.KEY: {"miners": ms}}, LaunchCLI(), log=logs.append, offers_fn=_any_offer, prompts=["Q?"],
+             miner_history_fn=lambda a: hist[a])
+        line = next(x for x in logs if "nhóm ưu tiên:" in x)
+        return (MINER if line.index(MINER[:8]) < line.index(M2[:8]) else M2), line
+    got, line = order((0.4, 6170), (0.4, 40000))
+    assert got == M2 and "40000 Gn/block mỗi kênh" in line                      # chậm hơn nhưng kênh đóng sớm hơn nhiều
+    assert order((0.4, 14500), (0.4, 14600))[0] == MINER                        # gần bằng nhau: nhanh trước như cũ
+    assert order((0.4, None), (0.4, None))[0] == MINER                          # chưa có số liệu: thứ tự cũ
+    assert order((0.4, 6170), (0.5, 40000))[0] == MINER                         # cọc thấp vẫn đứng trước
+
+
+def test_share_reorder_keeps_every_deposit_slot():
+    items = [("a", 1, 900), ("b", 2, 2400), ("c", 1, 300), ("d", None, 1), ("e", 2, 600), ("f", 1, 350)]
+    got = fd.share_reorder(items, lambda m: m[1], lambda m: m[2])
+    assert "".join(m[0] for m in got) == "cefdba"                               # 300 và 350 cùng khoảng 120 giây
+    assert [m[1] for m in got] == [m[1] for m in items]
+    st = {"ccap": [NOW, 1, 1, 0.5, 3, 40000], "turn_s": 10, "turn_at": NOW}
+    assert fd.channel_share(st, NOW) == 40000 and fd.channel_share(st, NOW + fd.CHAIN_CAPS_KEEP_SEC + 1) == 0
+    assert fd.channel_share({"ccap": [NOW, 1, 1, 0.5, 3]}, NOW) == 0 and fd.close_sec_est({}, None, NOW) >= 2400
+
+
 def test_cheap_fast_cost_and_speed_estimate():
     now = 1_000_000
     st = {"offer_min": [0.99, 5], "turn_s": 30.0, "turn_at": now - 60}
