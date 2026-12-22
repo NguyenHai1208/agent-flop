@@ -5601,3 +5601,74 @@ def test_stable_select_tries_first_prefer_tier_before_better_tiers(monkeypatch, 
     got, logs = first(f"{MINER[:8]} {M3[:8]}")
     assert got == MINER and any("nhóm ưu tiên: 1/2 miner đạt nấc" in x for x in logs), logs
     assert first(f"{M3[:8]} | {MINER[:8]}")[0] == M2                            # chỉ bậc đầu được đi trước
+
+
+# --- xin thẳng miner là đường chính, mailbox dự phòng (22/12) ---------------------------------------------------------
+
+def _nonce(n):
+    r = offer()
+    r["offer"]["nonce"] = str(n)
+    return r
+
+
+def _offer_sources(monkeypatch, direct, mailbox, status=""):
+    """Chạy một lượt; trả (kết quả, số lần xin miner, số lần đọc mailbox, log, nonce đưa cho CLI)."""
+    fd.OFFER_STATUS.clear()
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)                 # canh chỗ trống không chờ thật
+    asks, reads, logs, given = [], [], [], []
+
+    def ask(ep):
+        asks.append(ep)
+        if isinstance(direct, Exception):
+            raise direct
+        if status:
+            fd.OFFER_STATUS[ep.rstrip("/")] = status
+        return direct
+
+    def mail(miner, mh):
+        reads.append(miner)
+        return mailbox
+    put = fd.OfferRelay.put
+    monkeypatch.setattr(fd.OfferRelay, "put", lambda self, m, rows: (given.append(rows), put(self, m, rows))[1])
+    r = step({}, CLI(), offers_fn=mail, request_offer_fn=ask, log=logs.append)
+    return r, len(asks), len(reads), logs, given
+
+
+def test_direct_offer_is_primary_and_mailbox_is_not_read(monkeypatch):
+    r, asks, reads, logs, given = _offer_sources(monkeypatch, [_nonce(7)], [_nonce(1), _nonce(2)])
+    assert r["outcome"] == "opened" and (asks, reads) == (1, 0)
+    assert given == [[_nonce(7)]]
+
+
+@pytest.mark.parametrize("direct,status", [
+    (OSError("x"), ""), ([], "HTTP 404"), ([], "HTTP 502 <html>bad gateway</html>"), ([], "")])
+def test_mailbox_is_the_fallback_when_the_miner_cannot_be_asked(monkeypatch, direct, status):
+    r, asks, reads, logs, _ = _offer_sources(monkeypatch, direct, [offer()], status)
+    assert r["outcome"] == "opened" and (asks, reads) == (1, 1)
+    assert any("dùng mailbox dự phòng (1 offer)" in x for x in logs), logs
+
+
+@pytest.mark.parametrize("status", [
+    'HTTP 503 {"error":"no free capacity for another offer"}', 'HTTP 503 {"error":"miner_temporarily_paused"}',
+    'HTTP 503 {"error":"the miner holds the most reservations the chain allows"}',
+    'HTTP 503 {"error":"chain fee multiplier 61x exceeds offer ceiling 55x"}'])
+def test_mailbox_is_not_used_when_the_miner_clearly_declines(monkeypatch, status):
+    r, asks, reads, logs, _ = _offer_sources(monkeypatch, [], [offer()], status)
+    assert r["outcome"] == "offer_lookup_error" and reads == 0 and asks >= 1
+    assert any("không ký offer: HTTP 503" in x for x in logs), logs
+
+
+@pytest.mark.parametrize("direct,want", [([_nonce(7)], ["7"]), ([], ["1", "2"])])
+def test_multiturn_sdk_sees_the_direct_offer_or_the_mailbox_fallback(monkeypatch, direct, want):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    fd.OFFER_STATUS.clear()
+    seen = []
+
+    class C(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                seen.append(sorted(x["offer"]["nonce"] for x in
+                                   _get_offers(cmd[cmd.index("--indexer") + 1], MINER, MH)["data"]))
+            return super().__call__(cmd, env, timeout)
+    r = step({}, C(), offers_fn=lambda a, b: [_nonce(1), _nonce(2)], request_offer_fn=lambda ep: direct)
+    assert r["outcome"] == "opened" and seen[0] == want

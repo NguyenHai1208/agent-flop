@@ -778,6 +778,15 @@ def offer_refusal_wait(why: str) -> tuple:
     return 900, "không đọc được session-offers"
 
 
+def offer_declined(why: str) -> bool:
+    """Miner TRẢ LỜI RÕ là không nhận phiên (hết chỗ, tạm dừng, phí vượt trần, hết quyền giữ chỗ...): không lấy offer
+    mailbox của nó để mở — miner sẽ không phục vụ mà ví vẫn mất phí mở. Lỗi mạng, 404, 5xx không nội dung -> False."""
+    w = str(why or "").lower()
+    if offer_refusal_wait(w)[1] not in ("không đọc được session-offers", "miner không có đường xin offer (404)"):
+        return True
+    return w.startswith("http 503") and '"error"' in w
+
+
 def priority_top() -> int:
     """FLOP_DIRECT_PRIORITY_TOP: số miner đầu danh sách được thử trước mọi miner khác (mặc định 10; 0 = tắt)."""
     try:
@@ -4944,20 +4953,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 sess_timeout = max(sess_timeout, int(cfg["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
             if offers_fn is not None and (max_flop is None or cfg["via"] == "offer"):
                 k = _mkey(m["miner"])
-                if k not in offer_cache:
-                    try:
-                        offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
-                    except Exception as e:
-                        offer_cache[k] = ("err", type(e).__name__)
-                kind, rows = offer_cache[k]
-                if request_offer_fn is not None and m.get("endpoint") and (kind == "err" or not rows):
-                    # Không có indexer công khai (404) hoặc miner không công bố: xin miner ký một offer cho agent.
+                # 22/12: XIN THẲNG miner ký offer (1 lần) là đường CHÍNH — offer mới, không phải tranh với agent khác cùng đọc
+                # mailbox; mailbox (/api/session-offers) chỉ DỰ PHÒNG khi không xin được mà miner không từ chối rõ ràng.
+                direct_why, kind, rows = "", "err", "chưa xin được offer"
+                if request_offer_fn is not None and m.get("endpoint"):
+                    ep_k = str(m["endpoint"]).rstrip("/")
                     if k not in asked:
+                        OFFER_STATUS.pop(ep_k, None)               # bỏ lý do của lần xin trước
                         try:
                             asked[k] = ask_offers(request_offer_fn, m["endpoint"], log=log, miner=m["miner"])
                         except Exception as e:
                             asked[k] = []
-                            log(f"[direct] miner {m['miner'][:8]}… không cấp offer ({type(e).__name__})")
+                            OFFER_STATUS[ep_k] = f"lỗi kết nối {type(e).__name__}"
+                    direct_why = OFFER_STATUS.get(ep_k) or ""
                     if asked[k]:
                         kind, rows = "ok", asked[k]
                         o0 = asked[k][0].get("offer") or {}
@@ -4969,8 +4977,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         note_offer_min(mstate(m), _flop(o0.get("minEscrow")), now)
                         log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
-                    elif kind != "err":
-                        rows = []
+                if not asked.get(k) and not offer_declined(direct_why):
+                    if k not in offer_cache:
+                        try:
+                            offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
+                        except Exception as e:
+                            offer_cache[k] = ("err", type(e).__name__)
+                    kind, rows = offer_cache[k]
+                    if kind == "ok" and rows and request_offer_fn is not None:
+                        log(f"[direct] miner {m['miner'][:8]}… dùng mailbox dự phòng ({len(rows)} offer) — xin thẳng không được"
+                            + (f": {direct_why}" if direct_why else ""))
                 if kind == "err":
                     why_m = OFFER_STATUS.get(str(m.get("endpoint") or "").rstrip("/"))
                     hm = re.search(r'"minEscrowFlop"\s*:\s*([0-9.]+)', str(why_m or ""))
@@ -5253,10 +5269,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
             mt_name = None
             if multiturn_on():
-                # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, rỗng thì SDK tự xin.
+                # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, không có thì offer mailbox, rỗng thì SDK tự xin.
                 if relay is None:
                     relay = OfferRelay()
-                relay.put(m["miner"], asked.get(_mkey(m["miner"])) or [])
+                mail = offer_cache.get(_mkey(m["miner"])) or ("", [])
+                relay.put(m["miner"], asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else []))
                 env_run.pop("FLOP_INDEXER_URL", None)
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
