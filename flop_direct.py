@@ -3202,6 +3202,23 @@ def mt_max_sec() -> int:
     return _int_env("FLOP_DIRECT_MT_MAX_SEC", 600, 120, 3000)
 
 
+MT_SDK_TURN_WINDOW_SEC = 600       # TURN_TIMEOUT_SECONDS của CLI: kênh còn ít hơn chừng này thì SDK không nhận lượt mới
+
+
+def mt_stop_sec(offers) -> int:
+    """Không bắt đầu lượt mới sau chừng này giây: mt_max_sec, nhưng ngắn hơn khi offer ngắn (22/12, 8 lượt): quá mốc
+    maxDuration - 600 s thì SDK đóng kênh và đòi mở kênh MỚI cho lượt kế. `offers` = các offer SDK có thể chọn."""
+    durs = []
+    for row in offers or []:
+        try:
+            durs.append(int(str((row.get("offer") or {}).get("maxDuration"))))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if not durs or min(durs) <= 0:
+        return mt_max_sec()
+    return max(60, min(mt_max_sec(), min(durs) - MT_SDK_TURN_WINDOW_SEC - 30))
+
+
 def mt_turn_ms() -> int:
     """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký."""
     return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)
@@ -3240,7 +3257,7 @@ AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
 
 
-def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -> dict:
+def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
     # HOME RIÊNG mỗi phiên: SDK giữ khoá "một tiến trình chi tiêu cho mỗi ví" trong $HOME/.flop/payers — các phiên chạy
@@ -3256,7 +3273,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
     # `flop launch` chỉ chuyển cho tiến trình con các biến trong danh sách cho phép (PATH, HOME, LANG...): FLOP_MT_* bị
     # bỏ, agent con chạy với mặc định (15 lượt, 2048 token, ngữ cảnh 40 000) -> 18/12 mọi kênh qwen3-14b hỏng ngay lượt 1
     # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
-    mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": mt_max_sec(),
+    mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": stop_sec or mt_max_sec(),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
               "keep_turns": mt_keep_turns(),
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
@@ -5544,13 +5561,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if relay is None:
                     relay = OfferRelay()
                 mail = offer_cache.get(_mkey(m["miner"])) or ("", [])
-                relay.put(m["miner"], asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else []))
+                mt_offers = asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else [])
+                relay.put(m["miner"], mt_offers)
                 env_run.pop("FLOP_INDEXER_URL", None)
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
                 mt_env = mt_prepare(work, cli_dir, mt_name,
-                                    [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))], tokens)
+                                    [plist[(pi0 + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))], tokens,
+                                    mt_stop_sec(mt_offers))
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):
                     env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()

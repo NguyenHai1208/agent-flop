@@ -6102,3 +6102,28 @@ def test_failed_session_does_not_claim_the_turn_patch_is_missing():
         return " ".join(logs)
     assert go(1, '{"ok": false, "message": "the live model catalog is malformed"}') == ""
     assert "không khớp" in go(0, "") and "300 s" in go(0, "[turn-timeout] x")
+
+
+def test_multiturn_stops_before_the_sdk_would_need_a_second_channel(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
+
+    def o(d):
+        return {"offer": {"maxDuration": str(d)}}
+    assert fd.mt_stop_sec([o(1200)]) == 570 and fd.mt_stop_sec([o(1800)]) == 1170
+    assert fd.mt_stop_sec([o(2400)]) == fd.mt_stop_sec([o(3600)]) == 1200
+    assert fd.mt_stop_sec([o(3600), o(1200)]) == 570                     # SDK có thể chọn offer nào cũng được
+    assert fd.mt_stop_sec([]) == fd.mt_stop_sec([{}, {"offer": {"maxDuration": "x"}}]) == 1200
+    fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256, fd.mt_stop_sec([o(1200)]))
+    assert json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())["max_sec"] == 570
+
+
+def test_multiturn_step_passes_the_offer_window_to_the_child_agent(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
+    seen, real = [], fd.mt_prepare
+    monkeypatch.setattr(fd, "mt_prepare", lambda *a: seen.append(a[5]) or real(*a))
+    row = offer(min_escrow=5 * 10 ** 17)
+    row["offer"]["maxDuration"] = "1200"
+    assert step({}, LaunchCLI(), offers=[row], prompts=["Q?"])["outcome"] == "opened"
+    assert seen == [570]
