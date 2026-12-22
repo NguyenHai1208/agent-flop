@@ -1860,6 +1860,33 @@ if (FRESH > 0) {
       return Date.now() - from > 500;
     }
   };
+  // SDK chỉ xem chỗ trống của miner ở block ĐÃ CHỐT, từ trước khi chờ block mới / chờ lượt ký. 22/12 20:03Z: 5CyBfeAD vừa
+  // kín (24 kênh) -> giao dịch mở kênh hỏng trên chain (MinerCapacityFullyReserved), mất 1,17 FLOP phí. Xem lại ở block MỚI
+  // NHẤT ngay trước khi ký; kín thì không ký. Không đọc được (quá ROOM ms / RPC lỗi) thì ký như cũ.
+  const ROOM = Number(process.env.FLOP_ROOM_CHECK_MS) || 5000;
+  const say = (m) => process.stderr.write("[fresh-head] " + String(m).replace(/[\\r\\n]+/g, " ").slice(0, 200) + "\\n");
+  const assertRoom = async (api, tx) => {
+    let miner = null;
+    for (const a of tx?.method?.args ?? []) {
+      const v = a?.toJSON?.();
+      if (v?.expiry != null && v.miner) miner = String(v.miner);
+    }
+    if (!miner) return;                         // không phải giao dịch mở kênh bằng offer
+    const read = globalThis[Symbol.for("flop.minerCapacity")];
+    if (!read) return say("không kiểm được chỗ trống của miner (mã SDK đổi) — ký như cũ");
+    let cap, timer;
+    try {
+      cap = await Promise.race([
+        (async () => read(api, miner, await api.rpc.chain.getBlockHash()))(),
+        new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); }),
+      ]);
+    } catch (e) {
+      return say("không đọc được chỗ trống của miner (" + (e?.message ?? e) + ") — ký như cũ");
+    } finally { clearTimeout(timer); }
+    if (!cap || cap.fits) return;
+    say("miner vừa kín chỗ trên chain (" + cap.reason + ", block " + cap.block + ") — không ký, không mất phí");
+    throw new Error("miner capacity is " + cap.reason + " at the best block; not signing");
+  };
   globalThis[Symbol.for("flop.freshHead")] = async (api, check, tx) => {
     const t0 = Date.now();
     let stale = new Error("the miner offer is about to expire; not signing");
@@ -1871,11 +1898,12 @@ if (FRESH > 0) {
       }
       const head = await api.rpc.chain.getFinalizedHead();
       const took = () => Math.round((Date.now() - t0) / 1000) + " s";
+      let fresh = false;
       try {
         await check(head);
         if (!turned && (turned = await signTurn())) continue;    // đã chờ tới lượt ký: đọc lại block chốt (một lần)
         if (lagged) process.stderr.write("[fresh-head] block chốt đủ mới sau " + took() + " chờ — ký tiếp\\n");
-        return head;
+        fresh = true;
       } catch (e) {
         const m = /finalized head is ([0-9.]+) s old/.exec(String(e?.message));
         if (!m || Number(m[1]) > 120 || Date.now() - t0 >= FRESH) {
@@ -1886,6 +1914,10 @@ if (FRESH > 0) {
         if (!lagged) process.stderr.write("[fresh-head] block chốt cũ " + m[1] + " s — chờ block mới, tối đa " + FRESH / 1000 + " s\\n");
         lagged = true;
         turned = false;
+      }
+      if (fresh) {
+        await assertRoom(api, tx);
+        return head;
       }
       await new Promise((r) => setTimeout(r, 3000));
     }
@@ -1967,6 +1999,7 @@ const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g, "")) > 0;
 const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
+const HM = /export async function readMinerCapacity\\(/;
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
 // Không offer nào vừa (vd. hạn mức miner x thời hạn offer < một lượt đề dài) thì LongSession tự mở kênh KHÔNG cần offer:
@@ -2002,6 +2035,11 @@ export async function load(url, context, nextLoad) {
   if (FH && HR.test(src)) {
     src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod), tx);');
     process.stderr.write("[fresh-head] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (FH && HM.test(src)) {
+    src += "\\n;globalThis[Symbol.for('flop.minerCapacity')] = readMinerCapacity;\\n";
+    process.stderr.write("[fresh-head] kiểm chỗ trống bật trong " + where + "\\n");
     hit = true;
   }
   if (SU && HS.test(src)) {
@@ -3640,7 +3678,10 @@ CATALOG_RELEASE_SEC = 600            # bị catalog từ chối: nghỉ ít nh�
 PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận miner cho model này"),
                  (_MODEL_NOT_LISTED, 15 * 60, "catalog gateway đang không có model này"),
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
-                 ("info proof refused", 15 * 60, "miner từ chối info-proof"))
+                 ("info proof refused", 15 * 60, "miner từ chối info-proof"),
+                 ("offernonceused", 15 * 60, "offer của miner đã có người dùng trước"))
+# Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
+CHAIN_FULL_ERRORS = ("at the best block; not signing", "fully_reserved", "too_many_reservations", "minercapacityfullyreserved")
 AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
 
@@ -3767,10 +3808,16 @@ def own_side_orphan(note: str, se: str = "") -> str:
     return "RPC đứt" if any(x in low for x in _OWN_ORPHAN_RPC) else ""
 
 
+NEVER_OPENED = "never opened"          # ghi chú của SDK (reconcileSpendJournal)
+
+
 def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
     """Quy kết quả `launch` + journal về dạng `session run` mà step() đã biết xử lý:
     - có kênh -> rc 0, JSON {channel (kênh đầu), extra_channels, completion_tokens, turns, cooperative};
     - không kênh -> rc 1, JSON ok:false (từ chối rõ ràng: journal ghi kênh TRƯỚC khi gửi giao dịch mở)."""
+    # SDK ghi kênh vào journal TRƯỚC khi ký; bị từ chối ký, hoặc giao dịch mở hỏng trên chain, thì SDK đối chiếu block chốt
+    # rồi ghi "closed / never opened": không có kênh nào -> là từ chối, không phải phiên đã mở.
+    chans = [c for c in chans or [] if not (str(c.get("state")) == "closed" and c.get("note") == NEVER_OPENED)]
     turns, tok, err, secs = 0, 0, None, []
     for d in _mt_lines(f"{so or ''}\n{se or ''}"):
         if d.get("ev") == "turn":
@@ -5450,6 +5497,25 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"miner {m['miner'][:8]}…; nghỉ chung {AGENT_REQ_BACKOFF_SEC // 60} phút")
             last = ("agent_config", msg)
             return "break"
+        if refused and not has_ch and "finalized head is" in low:
+            # RPC của MÌNH trễ (block chốt cũ hơn giới hạn của SDK): chưa ký gì, không phải lỗi miner.
+            g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
+            log(f"[direct] RPC trễ (finalized head quá cũ) — không ký mở kênh với miner {m['miner'][:8]}…; không mất phí, "
+                f"không tính lỗi cho miner, nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
+            last = ("rpc_down", msg)
+            return "continue"
+        if refused and not has_ch and any(x in low for x in CHAIN_FULL_ERRORS):
+            # Coi miner là kín chỗ trên chain cho tới lần đọc công suất kế tiếp (chain_cap_block) để không thử lại ngay:
+            # miner vẫn ký offer khi đã kín, offer không giữ chỗ.
+            c = st.get("ccap")
+            c = list(c) if isinstance(c, list) and len(c) >= 5 else [0, 1, 0, 0.0, 0, 0]
+            c[0], c[1], c[2], c[3] = int(now), 1, 0, 0.0
+            st.update(ccap=c, wait_until=now + 180, wait_why=BUSY_WHY)
+            watch["fit"].pop(_mkey(m["miner"]), None)
+            paid = "giao dịch mở hỏng trên chain, mất phí" if "minercapacityfullyreserved" in low else "chưa ký, không mất phí"
+            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — vừa kín chỗ trên chain ({paid}); thử miner kế tiếp")
+            last = ("error", msg)
+            return "continue"
         soft = next((x for x in PRE_OPEN_SOFT if x[0] in low), None) if (refused and not has_ch) else None
         if soft:
             st.update(wait_until=now + soft[1], wait_why=soft[0][:60])

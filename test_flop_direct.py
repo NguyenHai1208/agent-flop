@@ -6582,6 +6582,86 @@ console.log(JSON.stringify(out));
     assert ("[fresh-head] bật trong" in p.stderr) == bool(wait_ms)
 
 
+def test_sdk_hook_checks_the_miners_room_at_the_best_block_before_signing(tmp_path):
+    """22/12 20:03Z: 5CyBfeAD kín chỗ giữa lúc SDK kiểm (block chốt) và lúc ký -> giao dịch mở hỏng, mất 1,17 FLOP phí."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text(_FAKE_SUBMITTER, encoding="utf-8")
+    (tmp_path / "capacity-reservation.js").write_text(
+        "export async function readMinerCapacity(api, miner, blockHash, proposedLapsesAt) { return api.room(miner, blockHash); }\n",
+        encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+if (!process.env.NO_READER) await import("./capacity-reservation.js");
+const full = { fits: false, reason: "fully_reserved", block: 9n }, out = {};
+const offer = { method: { args: [{ toJSON: () => ({ miner: "5Miner", expiry: 500 }) }, { toJSON: () => 1 }] } };
+const topUp = { method: { args: [{ toJSON: () => "0x00" }, { toJSON: () => 1 }] } };
+for (const [k, tx, room] of [["fits", offer, async () => ({ fits: true })], ["full", offer, async () => full],
+    ["old_runtime", offer, async () => undefined], ["rpc_error", offer, async () => { throw new Error("WebSocket is not connected"); }],
+    ["hangs", offer, () => new Promise(() => {})], ["top_up", topUp, async () => full]]) {
+  const asked = [];
+  const api = { room: (m, h) => { asked.push([m, h]); return room(); },
+    rpc: { chain: { getFinalizedHead: async () => 5, getHeader: async () => ({ number: 1 }), getBlockHash: async () => "best" } } };
+  let r;
+  try { r = await signMortal(api, tx, 64n); } catch (e) { r = e.message; }
+  out[k] = [r, asked];
+}
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "10", "FLOP_ROOM_CHECK_MS": "200"}
+
+    def go(**more):
+        p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={**env, **more})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout), p.stderr
+    out, err = go()
+    asked = [["5Miner", "best"]]
+    why = "miner capacity is fully_reserved at the best block; not signing"
+    assert out == {"fits": [5, asked], "full": [why, asked], "old_runtime": [5, asked], "rpc_error": [5, asked],
+                   "hangs": [5, asked], "top_up": [5, []]}
+    assert any(x in why for x in fd.CHAIN_FULL_ERRORS)
+    assert "[fresh-head] kiểm chỗ trống bật trong" in err and "không ký, không mất phí" in err and "quá 200 ms" in err
+    out, err = go(NO_READER="1")                                    # mã SDK đổi: ký như cũ, có báo trong log
+    assert out["full"] == [5, []] and "không kiểm được chỗ trống" in err
+
+
+_TURN1 = 'turn 1: HTTP 422 {"error":{"type":"api_error","message":"FLOP turn failed: %s","code":"turn_failed"}}'
+
+
+@pytest.mark.parametrize("why,chain_full,common_wait", [
+    ("miner capacity is fully_reserved at the best block; not signing", True, False),
+    ("computeChannel.MinerCapacityFullyReserved: the miner's live capacity reservations leave no room", True, False),
+    ("computeChannel.OfferNonceUsed: This miner-scoped offer nonce was already accepted.", False, False),
+    ("the RPC node's finalized head is 32.076 s old (limit 16 s, a quarter of the 64-block spend era)", False, True)])
+def test_a_channel_that_never_opened_is_not_counted_as_a_session(monkeypatch, why, chain_full, common_wait):
+    """SDK ghi kênh vào journal trước khi ký; bị từ chối thì ghi "never opened". Trước đây agent coi là phiên 0 lượt đã mở."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, logs = {}, []
+    cli = LaunchCLI(turns=0, error=_TURN1 % why, note="never opened")
+    r = step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+    s, g = mst(st), st[fd.KEY]
+    assert len(cli.sessions()) == 1 and r["opened"] == 0 and g["pending"] == []
+    assert g["day"]["escrow"] == 0                                              # trả lại phần đã giữ trong trần ngày
+    assert not s.get("fail_streak") and not s.get("own_hist") and not s.get("own_fail") and not s.get("empty_streak")
+    assert (fd.chain_cap_block(s, NOW + 60) == "chain_full") is chain_full
+    assert (int(g.get("wait_until") or 0) > NOW) is common_wait
+    if chain_full:
+        assert s["wait_why"] == fd.BUSY_WHY and any("vừa kín chỗ trên chain" in x for x in logs)
+        assert any("mất phí" in x and "không mất phí" not in x for x in logs) is ("MinerCapacity" in why)
+
+
+def test_only_the_never_opened_channel_is_dropped():
+    ghost, real = {"channel": CH, "state": "closed", "note": "never opened"}, {"channel": CH2, "state": "closed"}
+    done = '{"mt":1,"ev":"done","turns":2,"error":null}'
+    rc, so, _ = fd.mt_result(0, done, "", [ghost, real])
+    assert rc == 0 and json.loads(so)["channel"] == CH2 and json.loads(so)["extra_channels"] == []
+    rc, so, _ = fd.mt_result(0, done, "", [{**real, "note": "other"}])
+    assert rc == 0 and json.loads(so)["channel"] == CH2
+
+
 _FAKE_LONG_SESSION = """export class LongSession {
     async settleAllowed(live) {
         const gn = live.session.aggregateGn();
