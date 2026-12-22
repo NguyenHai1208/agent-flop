@@ -5351,6 +5351,26 @@ def _paid_rows(n, pay="PAID", status="settled", age=4000, start=0):
              "status": status, "observationHead": "finalized"} for i in range(n)]
 
 
+def test_escrow_follows_the_miners_ask_with_max_flop_as_ceiling(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1.25")
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_BY_OFFER", "on")
+
+    def run(ask, **kw):
+        st, cli = {}, LaunchCLI(channels=(CH,), turns=3)
+        return step(st, cli, offers=[offer(min_escrow=ask)], prompts=["Q one?"], **kw), st, cli
+    r, st, cli = run(99 * 10 ** 16)
+    cmd = cli.sessions()[0]["cmd"]
+    assert [cmd[cmd.index(o) + 1] for o in ("--budget-flop", "--max-channel-flop", "--top-up-flop")] == ["0.99"] * 3
+    assert (r["escrow"], r["escrow_src"]) == ("0.99", "offer") and float(st[fd.KEY]["day"]["escrow"]) == 0.99
+    assert not run(2 * 10 ** 18)[2].sessions()                                   # đòi hơn trần: không mở
+    cmd = run(0)[2].sessions()[0]["cmd"]
+    assert cmd[cmd.index("--budget-flop") + 1] == "1.25"                          # offer không đòi cọc: giữ trần
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_BY_OFFER", "off")
+    cmd = run(99 * 10 ** 16)[2].sessions()[0]["cmd"]
+    assert cmd[cmd.index("--budget-flop") + 1] == "1.25"
+
+
 def _any_offer(miner, mh):
     return [offer(miner=miner, model_hash=mh or MH)]
 

@@ -430,6 +430,8 @@ jobs:
           # Miner minEscrow > 2 (euinfer 4.39, gpupark m2/m1) bị bỏ qua không tốn phí.
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '1.25' }}
+          # 22/12: cọc mỗi phiên = đúng mức miner đòi trong offer; MAX_FLOP ở trên chỉ còn là TRẦN (miner đòi hơn thì bỏ qua).
+          FLOP_DIRECT_ESCROW_BY_OFFER: ${{ vars.FLOP_DIRECT_ESCROW_BY_OFFER || 'on' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
           # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}

@@ -824,6 +824,11 @@ def priority_top() -> int:
         return 10
 
 
+def escrow_by_offer() -> bool:
+    """FLOP_DIRECT_ESCROW_BY_OFFER: cọc phiên = minEscrow miner ký trong offer; FLOP_DIRECT_MAX_FLOP chỉ còn là trần."""
+    return _env("FLOP_DIRECT_ESCROW_BY_OFFER").lower() in ("1", "on", "true", "yes")
+
+
 def min_session_flop() -> Decimal:
     """FLOP_DIRECT_MIN_SESSION_FLOP: cọc tối thiểu một phiên khi dồn số dư (mặc định 4). Sai/âm -> mặc định."""
     try:
@@ -5266,6 +5271,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
+            by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
             sess_timeout = cfg["timeout"] + rpc_s
@@ -5426,6 +5432,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     last = ("no_offer", f"FLOP_DIRECT_MAX_FLOP {max_flop} < minEscrow của offer {esc} — CLI sẽ không "
                                         "khớp offer; bỏ FLOP_DIRECT_MAX_FLOP để tự lấy theo offer")
                     continue
+                elif escrow_by_offer() and not cfg.get("escrow_all") and Decimal(esc) > 0:
+                    # 22/12: SDK vốn mở kênh ở minEscrow (22/22 kênh đã chốt), MAX_FLOP chỉ để nạp thêm giữa kênh, nhưng sổ
+                    # và kiểm số dư lại tính theo MAX_FLOP. Đặt đúng mức miner đòi cho cả ba (offer đòi 0: giữ trần).
+                    max_flop, by_offer = esc, True
                 if cfg["max_flop"] is not None:
                     # Cọc cố định vẫn phải thu SỐ TOKEN cho vừa công suất miner: SDK hoàn kênh (không settle) khi việc
                     # đã kiểm vượt cap x thời hạn kênh. 04/12: miner 3 GFLOP/s, kênh 1200 s, agent xin 1024 token
@@ -5462,7 +5472,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     else:
                         secs = min(cfg["settle_target"], int(info["min_duration"] or cfg["settle_target"]))
                         tokens = fit_tokens(prompt_i, int(tokens), gnpt, float(cap or cfg["default_cap"]), secs)
-                out["escrow"], out["escrow_src"] = max_flop, ("offer" if cfg["max_flop"] is None else "fixed")
+                out["escrow"], out["escrow_src"] = max_flop, ("offer" if by_offer else "fixed")
             elif max_flop is None:
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
                 break
