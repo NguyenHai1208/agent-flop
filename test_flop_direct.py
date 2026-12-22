@@ -4792,6 +4792,21 @@ def test_pre_open_refusal_skips_to_next_miner_without_penalty(monkeypatch, three
     assert len(sessions) == 3
 
 
+def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
+    def run(cat, left, why=fd.CATALOG_REJECT_WHY):
+        st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,
+                       "miners": {fd._mkey(a): {"wait_until": NOW + left, "wait_why": why} for a in (MINER, M2, M3)}}}
+        cli, logs = MultiCLI(), []
+        step(st, cli, catalog_fn=cat, offers_fn=_any_offer, log=logs.append)
+        return cli.miners(), logs
+    got, logs = run(lambda model: [M2], 5 * 3600)
+    assert set(got) == {M2} and any("có giá trong catalog trở lại" in x for x in logs), logs
+    assert run(lambda model: [M2], fd.CATALOG_REJECT_SEC - 60)[0] == []           # vừa bị từ chối: chưa thử lại
+    assert run(lambda model: [M2, M2], 5 * 3600)[0] == []                          # hai giá: SDK vẫn từ chối
+    assert run(lambda model: None, 5 * 3600)[0] == []                              # không đọc được catalog
+    assert run(lambda model: [M2], 3600, why="not ready")[0] == []            # nghỉ vì lý do khác: giữ nguyên
+
+
 def test_mt_result_maps_states():
     rc, so, se = fd.mt_result(1, '{"mt":1,"ev":"done","turns":2,"error":"turn 3: fetch failed"}', "",
                               [{"channel": CH, "state": "open"}])

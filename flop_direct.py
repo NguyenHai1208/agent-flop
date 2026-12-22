@@ -3316,7 +3316,9 @@ STUCK_MAX_TRIES = 48
 _AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows at most")
 # 20/12: miner/catalog từ chối TRƯỚC khi có kênh (không mất cọc, không phải miner hỏng giữa kênh): không tính chuỗi lỗi,
 # không vào cầu dao, không ghi lần hỏng của ví — chỉ tạm bỏ miner đó rồi thử ngay miner kế tiếp trong lượt.
-PRE_OPEN_SOFT = (("not admitted for this model", 6 * 3600, "catalog chưa nhận miner cho model này"),
+CATALOG_REJECT_WHY, CATALOG_REJECT_SEC = "not admitted for this model", 6 * 3600
+CATALOG_RELEASE_SEC = 600            # bị catalog từ chối: nghỉ ít nhất chừng này rồi mới xét mở lại sớm
+PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận miner cho model này"),
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
                  ("info proof refused", 15 * 60, "miner từ chối info-proof"))
 AGENT_REQ_BACKOFF_SEC = 30 * 60
@@ -4456,6 +4458,22 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if isinstance(g.get("op_hold"), dict):
         g["op_hold"] = {k: v for k, v in g["op_hold"].items()
                         if isinstance(v, dict) and int(v.get("until") or 0) > now}
+
+    # Giá trong catalog hết hạn sau ~2 phút nên miner lúc có lúc không (22/12: 5HK1uwwn, 5DoFiXLc, 5ECZcVAi bị nghỉ 6 giờ
+    # oan). Catalog của lượt này lại có ĐÚNG MỘT giá cho miner (điều SDK đòi) -> hết nghỉ, trừ khi vừa bị từ chối.
+    for m in (cfg["miners"] if catalog_fn is not None else []):
+        st = mstate(m)
+        left = int(st.get("wait_until") or 0) - now
+        if st.get("wait_why") != CATALOG_REJECT_WHY or not 0 < left <= CATALOG_REJECT_SEC - CATALOG_RELEASE_SEC:
+            continue
+        try:
+            n_price = sum(1 for x in catalog_fn(m["model"]) or [] if fg.same_account(x, m["miner"]))
+        except Exception:
+            break
+        if n_price == 1:
+            st.pop("wait_until", None)
+            st.pop("wait_why", None)
+            log(f"[direct] miner {m['miner'][:8]}… có giá trong catalog trở lại — hết nghỉ sớm {left // 60} phút")
 
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
