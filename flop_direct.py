@@ -1793,7 +1793,10 @@ if (UNTIL > 0) {
     const cap = c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
     const left = BigInt(Math.floor(Math.max(0, UNTIL - 30000 - Date.now()) / 1000 / pace));
     let open = block - c.authoredOpenedAt + left;
-    if (open > c.maxDuration) open = c.maxDuration;
+    // Lệnh chốt phải lên chain TRONG hạn kênh, mà miner chốt trễ 12-369 block sau khi đủ điều kiện (12 kênh thật 22/12): offer
+    // 1200 block mà nhận việc tới tận block 1200 thì hết hạn trước khi chốt, mất cọc. Chừa 360 block (tối đa 3/10 hạn).
+    const spare = c.maxDuration * 3n / 10n < 360n ? c.maxDuration * 3n / 10n : 360n;
+    if (open > c.maxDuration - spare) open = c.maxDuration - spare;
     return gn + (gn * 21n) / (turns * 20n) > cap * open;
   };
   globalThis[Symbol.for("flop.settleNote")] = async (gn, cap, elapsed, blockMs) => {
@@ -3574,9 +3577,14 @@ def mt_max_sec() -> int:
 MT_SDK_TURN_WINDOW_SEC = 600       # TURN_TIMEOUT_SECONDS của CLI: kênh còn ít hơn chừng này thì SDK không nhận lượt mới
 
 
+MT_MIN_BLOCK_SEC = 1.4             # giây/block thấp nhất dùng để đổi hạn kênh (block) ra giây
+
+
 def mt_stop_sec(offers) -> int:
     """Không bắt đầu lượt mới sau chừng này giây: mt_max_sec, nhưng ngắn hơn khi offer ngắn (22/12, 8 lượt): quá mốc
     maxDuration - 600 s thì SDK đóng kênh và đòi mở kênh MỚI cho lượt kế. `offers` = các offer SDK có thể chọn."""
+    # maxDuration tính bằng BLOCK, thực tế 1,45-2,0 giây/block (22/12): tính 1 giây thì offer 1200 block chỉ được nhận lượt 570 s.
+    # Lấy mức nhanh nhất từng đo, bớt chút; nếu chain chạy nhanh hơn thì SDK tự thôi nhận lượt và đóng kênh như thường.
     durs = []
     for row in offers or []:
         try:
@@ -3585,7 +3593,7 @@ def mt_stop_sec(offers) -> int:
             continue
     if not durs or min(durs) <= 0:
         return mt_max_sec()
-    return max(60, min(mt_max_sec(), min(durs) - MT_SDK_TURN_WINDOW_SEC - 30))
+    return max(60, min(mt_max_sec(), int((min(durs) - MT_SDK_TURN_WINDOW_SEC) * MT_MIN_BLOCK_SEC) - 30))
 
 
 def mt_min_sec(stop_sec: int = 0) -> int:

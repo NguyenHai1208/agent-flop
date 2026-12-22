@@ -6621,11 +6621,12 @@ _FAKE_PLAN = _FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """  
     async settleAllowed(live) {""", 1) + "const settleableAllowance = (c) => c.snapshotCap * c.maxDuration;\n"
 
 
-@pytest.mark.parametrize("on,cap,dur,want", [
-    (True, 1000, 3600, "ok"), (True, 105, 3600, "another turn could not settle before the session ends"),
-    (True, 130, 1590, "calibrated allowance cannot settle another worst-case turn"),
-    (False, 105, 3600, "ok"), (False, 130, 1590, "buy")])
-def test_sdk_hook_stops_taking_turns_that_cannot_settle_in_time(tmp_path, on, cap, dur, want):
+@pytest.mark.parametrize("on,cap,dur,worst,want", [
+    (True, 1000, 3600, 45000, "ok"), (True, 105, 3600, 45000, "another turn could not settle before the session ends"),
+    (True, 130, 1590, 45000, "another turn could not settle before the session ends"),     # vừa hạn kênh, không chừa chỗ để chốt
+    (True, 170, 1590, 101000, "calibrated allowance cannot settle another worst-case turn"),
+    (False, 105, 3600, 45000, "ok"), (False, 130, 1590, 45000, "buy")])
+def test_sdk_hook_stops_taking_turns_that_cannot_settle_in_time(tmp_path, on, cap, dur, worst, want):
     """22/12: offer 3600 block nhưng phiên chỉ chờ được ~2400 s; và hết hạn mức thì SDK mở kênh thứ hai."""
     import subprocess
     node = _node()
@@ -6641,11 +6642,11 @@ s.live = { channelId: "0x", session: { turnsVerified: () => 5, aggregateGn: () =
 s.rt = { blockMs: 1000n, channel: async () => ({ block: 800n, channel }) };
 s.liveSnapshot = async () => channel;
 s.buy = async () => { throw new Error("buy"); };
-const r = await s.servable(45000n).then(() => "ok", (e) => e.message);
+const r = await s.servable(BigInt(process.env.WORST)).then(() => "ok", (e) => e.message);
 console.log(JSON.stringify([r, s.live.retire ?? null]));
 """, encoding="utf-8")
     env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
-           "FLOP_TURN_TIMEOUT_MS": "300000", "CH": f"{cap},{dur}"}
+           "FLOP_TURN_TIMEOUT_MS": "300000", "CH": f"{cap},{dur}", "WORST": str(worst)}
     if on:
         env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + 1_730_000)
     p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
@@ -6879,12 +6880,31 @@ def test_multiturn_stops_before_the_sdk_would_need_a_second_channel(monkeypatch,
 
     def o(d):
         return {"offer": {"maxDuration": str(d)}}
-    assert fd.mt_stop_sec([o(1200)]) == 570 and fd.mt_stop_sec([o(1800)]) == 1170
+    assert fd.mt_stop_sec([o(1200)]) == 810 and fd.mt_stop_sec([o(1800)]) == 1200   # 1,4 giây/block, không phải 1
     assert fd.mt_stop_sec([o(2400)]) == fd.mt_stop_sec([o(3600)]) == 1200
-    assert fd.mt_stop_sec([o(3600), o(1200)]) == 570                     # SDK có thể chọn offer nào cũng được
+    assert fd.mt_stop_sec([o(3600), o(1200)]) == 810                     # SDK có thể chọn offer nào cũng được
     assert fd.mt_stop_sec([]) == fd.mt_stop_sec([{}, {"offer": {"maxDuration": "x"}}]) == 1200
     fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256, fd.mt_stop_sec([o(1200)]))
-    assert json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())["max_sec"] == 570
+    assert json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())["max_sec"] == 810
+
+
+def test_turn_limit_leaves_room_to_settle_inside_the_channel_window(tmp_path):
+    """Miner chốt trễ tới 369 block sau khi đủ điều kiện: lượt mới chỉ được nhận nếu đủ điều kiện sớm hơn hạn kênh 360 block."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "main.mjs").write_text("""
+const ask = (turns, dur, cap) => globalThis[Symbol.for("flop.tooLong")](
+  { channelId: "0x", session: { turnsVerified: () => turns, aggregateGn: () => BigInt(turns) * 1000n } },
+  { channel: async () => ({ block: 200n, channel: { snapshotCap: cap, currentCap: cap, maxDuration: dur, authoredOpenedAt: 100n } }) });
+console.log(JSON.stringify([await ask(7, 1200n, 10n), await ask(8, 1200n, 10n), await ask(9, 1200n, 12n),
+  await ask(8, 3600n, 10n), await ask(2, 300n, 10n), await ask(1, 300n, 10n), await ask(0, 1200n, 1n)]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_SETTLE_UNTIL_MS": str(int((time.time() + 9000) * 1000))}
+    r = subprocess.run([node, str(tmp_path / "main.mjs")], env=env, capture_output=True, text=True, timeout=30)
+    # 840 block dùng được trong 1200: 8 lượt cần 805 (nhận), 9 lượt cần 905 (thôi); hạn 300 -> chừa 90 (3/10)
+    assert json.loads(r.stdout) == [False, True, False, False, True, False, False], r.stderr
 
 
 def test_multiturn_step_passes_the_offer_window_to_the_child_agent(monkeypatch):
@@ -6896,4 +6916,4 @@ def test_multiturn_step_passes_the_offer_window_to_the_child_agent(monkeypatch):
     row = offer(min_escrow=5 * 10 ** 17)
     row["offer"]["maxDuration"] = "1200"
     assert step({}, LaunchCLI(), offers=[row], prompts=["Q?"])["outcome"] == "opened"
-    assert seen == [570]
+    assert seen == [810]
