@@ -1688,6 +1688,25 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     }
   };
 }
+const UNTIL = Number(process.env.FLOP_SETTLE_UNTIL_MS) || 0;
+if (UNTIL > 0) {
+  // Chain chỉ cho quyết toán <= hạn mức miner x số block kênh đã mở: miner chạy nhanh thì xong việc trước khi đủ hạn mức.
+  // SDK chỉ chờ 600 s rồi bỏ kênh (miner không được trả, cọc khoá; 4 kênh tới 22/12, vd. 8 lượt xong
+  // trong 151 s ở kênh 2400 block). Kênh còn hạn thì chờ tiếp tới UNTIL; hết hạn kênh thì vòng lặp của SDK tự dừng.
+  let need = null;
+  globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL ? Infinity : sdk);
+  globalThis[Symbol.for("flop.settleNote")] = (gn, cap, elapsed) => {
+    const short = cap > 0n && gn > cap * elapsed;
+    if (short && need === null) {
+      need = Number((gn + cap - 1n) / cap);
+      process.stderr.write("[settle-wait] việc đã làm cần kênh mở " + need + " block mới quyết toán được, mới " + elapsed
+        + " (hạn mức " + cap + " Gn/block) — chờ thêm\\n");
+    } else if (!short && need !== null) {
+      process.stderr.write("[settle-wait] đủ hạn mức ở block thứ " + elapsed + " — đóng kênh\\n");
+      need = null;
+    }
+  };
+}
 const FRESH = Math.min(180000, Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "0").replace(/[^0-9]/g, "")) || 0);
 if (FRESH > 0) {
   // Block chốt cũ hơn giới hạn của SDK (16 s): CHƯA ký gì -> chờ block chốt mới rồi mới ký, thay vì bỏ phiên. Giới hạn
@@ -1836,12 +1855,14 @@ const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g, "")) > 0;
 const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
+const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
+const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -1862,6 +1883,11 @@ export async function load(url, context, nextLoad) {
   if (FH && HR.test(src)) {
     src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod), tx);');
     process.stderr.write("[fresh-head] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (SU && HS.test(src)) {
+    src = src.replace(HS, '$1globalThis[Symbol.for("flop.settleLimit")]($2)$3globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed);\\n            $4');
+    process.stderr.write("[settle-wait] bật trong " + where + "\\n");
     hit = true;
   }
   if (R && HT.test(src)) {
@@ -3554,7 +3580,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
     tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
-            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith(("[miner-retry]", "[fresh-head]", "[catalog]"))]
+            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith(_HOOK_LINES)]
     msg = str(err or "") or (tail[-1] if tail else f"launch exit {rc}")
     cli_err = next((x for x in reversed(tail) if x.startswith("Error:")), "")
     if cli_err:
@@ -3623,6 +3649,9 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]")     # dòng hook SDK in ra stderr
+
+
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
     """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần.
     `settle(channels)`: chốt phần lượt đã xong của kênh bị bỏ dở (xem settle_verified)."""
@@ -3644,7 +3673,7 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
-        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(("[miner-retry]", "[fresh-head]", "[catalog]"))]
+        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(_HOOK_LINES)]
         for x in [x for x in retry if " bật trong " not in x][:12]:
             log(f"[direct] {x[:300]}")
         if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(
@@ -3653,6 +3682,9 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
         if env.get("FLOP_FRESH_HEAD_WAIT_MS", "0") != "0" and "finalized head is" in txt and not any(
                 x.startswith("[fresh-head] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
+        if env.get("FLOP_SETTLE_UNTIL_MS") and any("calibrated allowance cannot cover" in str(c.get("note")) for c in chans or []) \
+                and not any(x.startswith("[settle-wait] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá chờ hạn mức quyết toán không khớp mã SDK trong image CLI — SDK vẫn bỏ kênh sau 600 s")
         for c in chans or []:
             if str(c.get("state")) == "orphaned" and c.get("note"):
                 log(f"[direct] kênh {str(c.get('channel'))[:12]}… bỏ dở ({c.get('turns')} lượt) — SDK ghi: {c['note']}")
@@ -5068,7 +5100,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
                 and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x
-                and "[fresh-head]" not in x and "[catalog]" not in x]
+                and "[fresh-head]" not in x and "[catalog]" not in x and "[settle-wait]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")
@@ -5823,6 +5855,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
                 mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0), tokens, mt_stop_sec(mt_offers))
+                # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
+                mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):
                     env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()

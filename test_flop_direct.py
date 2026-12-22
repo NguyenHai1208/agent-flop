@@ -6344,6 +6344,79 @@ console.log(JSON.stringify(out));
     assert ("[fresh-head] bật trong" in p.stderr) == bool(wait_ms)
 
 
+_FAKE_LONG_SESSION = """export class LongSession {
+    async settleAllowed(live) {
+        const gn = live.session.aggregateGn();
+        for (let attempt = 0; attempt <= this.cfg.turnTimeoutSeconds; attempt++) {
+            const { block, channel } = await this.rt.channel(live.channelId);
+            if (block > channel.openedAt + channel.maxDuration)
+                return false;
+            const cap = channel.snapshotCap;
+            if (gn > 0n && (cap <= 0n || gn > cap * channel.maxDuration))
+                return false;
+            const elapsed = block - channel.authoredOpenedAt;
+            if (gn <= cap * min(elapsed, channel.maxDuration))
+                return true;
+            await this.rt.pause();
+        }
+        return false;
+    }
+}
+const min = (a, b) => (a < b ? a : b);
+"""
+
+
+@pytest.mark.parametrize("ahead_ms,want", [(None, [False, 61]), (600_000, [True, 178]), (-1000, [False, 61])])
+def test_sdk_hook_waits_for_the_settlement_allowance(tmp_path, ahead_ms, want):
+    """22/12: 8 lượt xong trong 151 s; chain chỉ cho quyết toán sau ~30 phút mà SDK bỏ kênh sau 10 phút."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text(_FAKE_LONG_SESSION, encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+let b = 100n;
+const channel = { openedAt: 100n, authoredOpenedAt: 100n, maxDuration: 240n, snapshotCap: 150n };
+const s = new LongSession();
+s.cfg = { turnTimeoutSeconds: 60 };
+s.rt = { channel: async () => ({ block: b, channel }), pause: async () => { b += 1n; } };
+console.log(JSON.stringify([await s.settleAllowed({ session: { aggregateGn: () => 26700n } }), Number(b - 100n)]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": "300000"}
+    if ahead_ms is not None:
+        env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + ahead_ms)
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == want
+    assert ("[settle-wait] bật trong" in p.stderr) == (ahead_ms is not None)
+    assert ("cần kênh mở 178 block" in p.stderr) == (ahead_ms is not None)
+    assert ("đủ hạn mức ở block thứ 178" in p.stderr) == want[0]
+
+
+def test_session_leaves_time_to_close_after_the_allowance_wait(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    cli, seen = LaunchCLI(state="closed", turns=4), []
+
+    def spy(cmd, env, timeout):
+        if "launch" in cmd:
+            seen.append((int(env["FLOP_SETTLE_UNTIL_MS"]) / 1000 - time.time(), timeout))
+        return cli(cmd, env, timeout)
+    step({}, spy, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert seen and all(abs(timeout - left - fd.MT_CLOSE_MARGIN_SEC) < 30 for left, timeout in seen)
+
+
+def test_a_missing_settle_wait_patch_is_reported(monkeypatch, tmp_path):
+    note = "calibrated allowance cannot cover the verified work; left for timeout refund"
+    monkeypatch.setattr(fd, "_mt_read_journal", lambda *a: [{"channel": CH, "state": "orphaned", "turns": 8, "note": note}])
+    for se, bad in (("", True), ("[settle-wait] bật trong a/b.js\n[settle-wait] việc đã làm cần kênh mở 9 block\n", False)):
+        logs = []
+        fd._multiturn_runner(lambda c, e, t: (0, "", se), str(tmp_path), "mt-1", logs.append)(
+            ["launch"], {"FLOP_SETTLE_UNTIL_MS": "1"}, 700)
+        assert any("chờ hạn mức quyết toán không khớp" in x for x in logs) is bad
+        assert any("cần kênh mở 9 block" in x for x in logs) is not bad
+
+
 def test_fresh_head_lines_are_logged_and_a_missing_patch_is_reported(monkeypatch, tmp_path):
     logs = []
     monkeypatch.setattr(fd, "_mt_read_journal", lambda *a: [])
