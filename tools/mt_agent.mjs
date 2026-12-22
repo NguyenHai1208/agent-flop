@@ -4,6 +4,7 @@
 // Script này đứng tên `claude` trên PATH: gửi N lượt /v1/chat/completions nối tiếp (ngữ cảnh liên tục) qua proxy,
 // rồi thoát để CLI đóng kênh và settle. Không đọc bí mật nào ngoài token proxy cục bộ CLI cấp cho tiến trình con.
 import fs from "node:fs";
+import http from "node:http";
 
 // `flop launch` chỉ chuyển cho tiến trình con các biến trong danh sách cho phép (FLOP_MT_* bị bỏ): agent Python ghi
 // cấu hình vào $HOME/mt.json. Biến môi trường chỉ còn là dự phòng (chạy tay).
@@ -86,6 +87,26 @@ function trim(history) {
   return [first, ...keep, last];
 }
 
+// node:http thay fetch: fetch của Node tự cắt khi chờ header quá 300 s ("TypeError: fetch failed"), không đủ cho lượt mà
+// SDK đang kết nối lại với miner. Proxy luôn là http cục bộ của CLI.
+function post(url, payload) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
+      signal: AbortSignal.timeout(turnMs),
+    }, (r) => {
+      const parts = [];
+      r.on("data", (c) => parts.push(c));
+      r.on("error", reject);
+      r.on("end", () => resolve({ ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode,
+                                  body: Buffer.concat(parts).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end(payload);
+  });
+}
+
 async function main() {
   if (!base || !token) {
     out({ ev: "done", turns: 0, error: "missing proxy env" });
@@ -108,13 +129,9 @@ async function main() {
     const t0 = Date.now();
     let res, body;
     try {
-      res = await fetch(`${base}/v1/chat/completions`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ model, messages: msgs, max_tokens: maxTokens, stream: false }),
-        signal: AbortSignal.timeout(turnMs),
-      });
-      body = await res.text();
+      res = await post(`${base}/v1/chat/completions`,
+        JSON.stringify({ model, messages: msgs, max_tokens: maxTokens, stream: false }));
+      body = res.body;
     } catch (e) {
       error = `turn ${i + 1}: ${e.name}: ${e.message}`;
       break;

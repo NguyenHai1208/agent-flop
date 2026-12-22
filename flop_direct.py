@@ -1132,8 +1132,25 @@ def _run(cmd, env_extra, timeout):
         return 127, "", f'{{"ok":false,"code":"CLI_NOT_FOUND","message":"{type(e).__name__}"}}'
 
 
-def miner_ready(endpoint: str, miner: str, *, model: str = "", genesis: str = "", post=None,
-                timeout: float = READY_TIMEOUT_SEC) -> str:
+_READY_TRANSIENT = ("info-proof HTTP 502", "info-proof HTTP 503", "info-proof HTTP 504", "info-proof không trả lời")
+READY_RETRY_FAST_SEC = 5            # không trả lời sau lâu hơn chừng này = treo, không phải lỗi chớp nhoáng: không thử lại
+
+
+def miner_ready(endpoint: str, miner: str, **kw) -> str:
+    """Như _miner_ready_once, nhưng lỗi chớp nhoáng (502/503/504, đứt kết nối nhanh) thì hỏi lại tối đa 2 lần (nghỉ 1 s,
+    2 s) trước khi coi miner là chưa sẵn sàng (nghỉ NOT_READY_BACKOFF_SEC)."""
+    for i in range(min(2, miner_retries()) + 1):
+        if i:
+            _sleep(i)
+        t0 = time.perf_counter()
+        why = _miner_ready_once(endpoint, miner, **kw)
+        if not why.startswith(_READY_TRANSIENT) or time.perf_counter() - t0 > READY_RETRY_FAST_SEC:
+            break
+    return why
+
+
+def _miner_ready_once(endpoint: str, miner: str, *, model: str = "", genesis: str = "", post=None,
+                      timeout: float = READY_TIMEOUT_SEC) -> str:
     """'' nếu endpoint miner trả lời info-proof ĐÚNG như SDK đòi: HTTP 200 JSON, ready=true, account_id = khoá của
     `miner`, genesis_hash = `genesis` (nếu cho), registry_model = `model` (nếu cho, không phân biệt hoa thường); không thì
     lý do ngắn. Không theo redirect (SDK cũng redirect=error). Chỉ đọc — không ký, không mở kênh."""
@@ -1592,6 +1609,70 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     process.stderr.write("[mt-guard] bỏ qua lỗi không bắt #" + n + ": " + String((e && e.message) || e).slice(0, 200) + "\\n");
   });
 }
+const TRIES = Math.min(6, Number(String(process.env.FLOP_MINER_RETRIES || "0").replace(/[^0-9]/g, "")) || 0);
+if (TRIES > 0) {
+  // Miner hỏng chớp nhoáng (502, đứt kết nối, backend lỗi): gửi lại vài lần thay vì để SDK bỏ phiên / bỏ kênh ngay.
+  const WAIT = [2000, 4000, 8000];
+  const WINDOW = Number(process.env.FLOP_MINER_RETRY_WINDOW_MS) || 240000;   // quá chừng này từ đầu lượt: thôi gửi lại
+  const say = (m) => process.stderr.write("[miner-retry] " + String(m).replace(/[\\r\\n]+/g, " ").slice(0, 300) + "\\n");
+  const pause = (i) => new Promise((r) => setTimeout(r, WAIT[Math.min(i, WAIT.length - 1)]));
+  const codeOf = (e) => String(e?.cause?.code || e?.code || "");
+  const NOT_SENT = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/;   // chưa gửi được byte nào
+  const DROPPED = /^(ECONNRESET|EPIPE|UND_ERR_SOCKET)$/;
+  const PATHS = /\\/session\\/(info-proof|info|open|ack|checkpoint|close)$/;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    let path = "";
+    try { path = new URL(typeof input === "string" ? input : input.url ?? String(input)).pathname; } catch { /* không phải URL miner */ }
+    const what = PATHS.exec(path)?.[1];
+    if (!what || (init?.body != null && typeof init.body !== "string")) return realFetch(input, init);
+    for (let i = 0; ; i++) {
+      let res, err;
+      try { res = await realFetch(input, init); } catch (e) { err = e; }
+      // close đứt giữa chừng: miner có thể ĐANG settle, SDK tự chờ kết quả trên chain — chỉ gửi lại khi chắc chắn chưa gửi.
+      const again = err ? NOT_SENT.test(codeOf(err)) || (what !== "close" && DROPPED.test(codeOf(err)))
+        : [502, 503, 504].includes(res.status);
+      if (again && i < TRIES && !init?.signal?.aborted) {
+        say("miner lỗi ở /session/" + what + " (" + (err ? codeOf(err) : "HTTP " + res.status) + ") — kết nối lại " + (i + 1) + "/" + TRIES);
+        await pause(i);
+        if (!init?.signal?.aborted) { await res?.body?.cancel().catch(() => {}); continue; }
+      }
+      if (err) throw err;
+      return res;
+    }
+  };
+  // Lượt hỏi: SDK bỏ cả kênh sau MỘT lỗi, nên gửi lại ở đây, trước khi SDK thấy lỗi (chữ ký yêu cầu được ký mới mỗi lần).
+  // Chỉ khi chưa nhận chunk nào. Không trả tiền hai lần: SDK chỉ ký cho biên nhận khớp đúng thứ tự lượt; miner đã chạy
+  // xong lượt mà mất câu trả lời thì từ chối / biên nhận lệch -> kênh bị bỏ như trước đây.
+  globalThis[Symbol.for("flop.minerRetry")] = (Transport) => {
+    const serve = Transport.prototype.serveTurn;
+    Transport.prototype.serveTurn = async function (input) {
+      const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame;
+      let frames = 0;
+      opts.onFrame = (f) => { frames += 1; return onFrame?.(f); };
+      try {
+        for (let i = 0; ; i++) {
+          try {
+            const r = await serve.call(this, input);
+            if (i > 0) say("miner đã trả lời lượt " + (served + 1) + " sau " + i + " lần kết nối lại");
+            return r;
+          } catch (e) {
+            const msg = String(e?.message ?? e), code = codeOf(e);
+            const again = NOT_SENT.test(code) || DROPPED.test(code) || e?.name === "MinerTurnError"
+              || /\\/session\\/turn \\u2192 (429|500|502|503|504) /.test(msg);
+            if (!again || frames > 0 || i >= TRIES || opts.signal?.aborted || Date.now() - t0 > WINDOW) throw e;
+            this.servedTurns = served;
+            say("lượt " + (served + 1) + " lỗi (" + msg.replace(/https?:\\/\\/[^/ ]+/g, "").slice(0, 140) + (code ? " " + code : "")
+              + ") — kết nối lại " + (i + 1) + "/" + TRIES);
+            await pause(i);
+          }
+        }
+      } finally {
+        opts.onFrame = onFrame;
+      }
+    };
+  };
+}
 try {
   const { register } = await import("node:module");
   register("./%s", import.meta.url);
@@ -1601,11 +1682,13 @@ try {
 """ % FEE_HOOK_LOADER
 _FEE_HOOK_LOADER = """const X = String(process.env.FLOP_MAX_FEE_MULTIPLIER || "").replace(/[^0-9]/g, "");
 const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
+const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g, "")) > 0;
+const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T) || r.source == null) return r;
+  if ((!X && !T && !R) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -1623,6 +1706,11 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   RT.lastIndex = 0;
+  if (R && HT.test(src)) {
+    src += "\\n;globalThis[Symbol.for('flop.minerRetry')]?.(HttpSessionTransport);\\n";
+    process.stderr.write("[miner-retry] bật trong " + where + "\\n");
+    hit = true;
+  }
   return hit ? { ...r, source: src } : r;
 }
 """
@@ -1681,6 +1769,15 @@ def turn_timeout_ms() -> int:
     except ValueError:
         return 300000
     return 0 if n in (0, 60000) else max(60000, min(600000, n))
+
+
+MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
+
+
+def miner_retries() -> int:
+    """FLOP_DIRECT_MINER_RETRIES (mặc định 3, kẹp 0..6; 0 = tắt): số lần kết nối lại cùng một miner khi nó lỗi (502, đứt
+    kết nối, backend lỗi) trước khi bỏ phiên. Áp dụng cho info-proof, mở phiên, từng lượt hỏi và đóng kênh."""
+    return _int_env("FLOP_DIRECT_MINER_RETRIES", 3, 0, 6)
 
 
 def _write_sdk_hook(workdir: str) -> bool:
@@ -3043,7 +3140,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
               "keep_turns": mt_keep_turns(),
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
-              "turn_ms": (turn_timeout_ms() or 60000) + 30000}
+              # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
+              "turn_ms": (turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
@@ -3064,7 +3162,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
     except OSError:
         pass
     _write_sdk_hook(work)
-    return {"FLOP_MT_GUARD": "1", "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
+    return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
+            "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
@@ -3149,7 +3248,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
     tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
-            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x)]
+            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith("[miner-retry]")]
     msg = str(err or "") or (tail[-1] if tail else f"launch exit {rc}")
     cli_err = next((x for x in reversed(tail) if x.startswith("Error:")), "")
     if cli_err:
@@ -3239,6 +3338,11 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
+        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith("[miner-retry]")]
+        for x in [x for x in retry if " bật trong " not in x][:12]:
+            log(f"[direct] {x[:300]}")
+        if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(" bật trong " in x for x in retry):
+            log("[direct] ⚠️ bản vá kết nối lại miner không khớp mã SDK trong image CLI — lượt lỗi vẫn bỏ kênh ngay")
         for c in chans or []:
             if str(c.get("state")) == "orphaned" and c.get("note"):
                 log(f"[direct] kênh {str(c.get('channel'))[:12]}… bỏ dở ({c.get('turns')} lượt) — SDK ghi: {c['note']}")
@@ -4623,7 +4727,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if extra:
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
-                and "[turn-timeout]" not in x and "[fee-ceiling]" not in x]
+                and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")

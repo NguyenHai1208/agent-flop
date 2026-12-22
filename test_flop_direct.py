@@ -3480,7 +3480,8 @@ def _proof(miner=MINER, ready=True, gen=GEN, model="Qwen/Qwen3-8B"):
             "model_identity": {"registry_model": model}}
 
 
-def test_miner_ready_checks_ready_account_network_and_model():
+def test_miner_ready_checks_ready_account_network_and_model(monkeypatch):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
     seen = []
 
     def post(url, body, timeout):
@@ -5724,3 +5725,184 @@ def test_out_of_offers_with_no_mailbox_offer_stays_a_short_busy_wait(monkeypatch
     ms = st[fd.KEY]["miners"][fd._mkey(MINER)]
     assert r["outcome"] != "opened" and not cli.sessions()
     assert ms["wait_why"] == fd.BUSY_WHY and ms["wait_until"] - NOW == 180
+
+
+# --- kết nối lại miner khi lỗi chớp nhoáng (22/12) -------------------------------------------------------------
+
+def test_miner_ready_asks_again_after_a_transient_error(monkeypatch):
+    naps = []
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+
+    def poster(*answers):
+        left = list(answers)
+        return lambda u, b, t: left.pop(0)
+    assert fd.miner_ready("https://m.example", MINER, post=poster((502, None), (503, None), (200, _proof()))) == ""
+    assert naps == [1, 2]
+    naps.clear()
+    assert "HTTP 502" in fd.miner_ready("https://m.example", MINER, post=poster(*[(502, None)] * 3))
+    assert naps == [1, 2]
+    naps.clear()                                       # từ chối rõ ràng: không hỏi lại
+    assert "ready" in fd.miner_ready("https://m.example", MINER, post=poster((200, _proof(ready=False))))
+    assert "HTTP 404" in fd.miner_ready("https://m.example", MINER, post=poster((404, None)))
+    monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "0")
+    assert "HTTP 502" in fd.miner_ready("https://m.example", MINER, post=poster((502, None)))
+    assert naps == []
+
+
+def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, tmp_path):
+    assert fd.miner_retries() == 3
+    env = fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256)
+    cfg = json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())
+    assert env["FLOP_MINER_RETRIES"] == "3" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
+    # Agent con phải chờ đủ cho lần gửi lại muộn nhất, và vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt.
+    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
+    monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "99")
+    assert fd.miner_retries() == 6
+    monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "0")
+    env = fd.mt_prepare(str(tmp_path), "/work", "mt-2", ["q"], 256)
+    assert env["FLOP_MINER_RETRIES"] == "0"
+    assert json.loads((tmp_path / "home" / "mt-2" / "mt.json").read_text())["turn_ms"] == 330000
+
+
+def test_miner_retry_lines_are_logged_and_never_become_the_error(monkeypatch, tmp_path):
+    logs = []
+    chans = []
+    monkeypatch.setattr(fd, "_mt_read_journal", lambda *a: chans)
+    se = ("Error: the miner went away\n[miner-retry] bật trong x/transport-http.js\n"
+          "[miner-retry] miner lỗi ở /session/info-proof (HTTP 502) — kết nối lại 1/3\n")
+    run = fd._multiturn_runner(lambda c, e, t: (1, "", se), str(tmp_path), "mt-1", logs.append)
+    rc, _so, err = run(["launch"], {"FLOP_MINER_RETRIES": "3"}, 700)
+    assert rc == 1 and json.loads(err)["message"] == "the miner went away"
+    assert [x for x in logs if "miner-retry" in x] == [
+        "[direct] [miner-retry] miner lỗi ở /session/info-proof (HTTP 502) — kết nối lại 1/3"]
+    assert fd.mt_result(1, "", se.split("\n", 1)[1], [])[2].find("miner-retry") < 0
+    logs.clear()                                       # có kênh mà hook không khớp mã SDK -> cảnh báo
+    chans.append({"channel": CH, "state": "closed", "turns": 3})
+    fd._multiturn_runner(lambda c, e, t: (0, "", ""), str(tmp_path), "mt-1", logs.append)(
+        ["launch"], {"FLOP_MINER_RETRIES": "3"}, 700)
+    assert any("không khớp mã SDK" in x for x in logs)
+
+
+_FAKE_TRANSPORT = """export class HttpSessionTransport {
+  servedTurns = 0;
+  constructor(answers, onFrame) { this.answers = answers; this.sent = 0; this.options = { onFrame }; }
+  async serveTurn(input) {
+    this.sent += 1; this.servedTurns += 1;
+    const a = this.answers.shift();
+    if (a === "ok") return input;
+    if (a === "frame") { this.options.onFrame({ type: "chunk" }); throw new Error("https://m/session/turn → 502 x"); }
+    if (a === "reset") throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    throw new Error("https://m/session/turn → " + a);
+  }
+}
+//# sourceMappingURL=x.map"""
+
+_RETRY_MAIN = """import http from "node:http";
+import { HttpSessionTransport } from "./transport-http.js";
+const real = setTimeout;                               // bỏ thời gian nghỉ giữa các lần thử
+globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 2000 && ms <= 8000 ? 1 : ms, ...a);
+const out = {};
+for (const [k, answers] of Object.entries({
+  flaky: ["500 {}", "502 <html>", "reset", "ok"], dead: Array(9).fill("503 x"), refused: ["401 x", "ok"],
+  fence: ["429 {}", "ok"], partial: ["frame", "ok"] })) {
+  let frames = 0;
+  const t = new HttpSessionTransport([...answers], () => { frames += 1; });
+  let r;
+  try { r = await t.serveTurn("q"); } catch (e) { r = "ERR"; }
+  out[k] = [r, t.sent, t.servedTurns, frames];
+}
+const hits = {};
+const srv = http.createServer((q, s) => {
+  q.resume();
+  const n = hits[q.url] = (hits[q.url] || 0) + 1;
+  if (q.url === "/a/session/close" && n === 1) return q.socket.destroy();       // có thể đang settle: không gửi lại
+  if (q.url === "/b/session/offer") return s.writeHead(503).end();              // hết chỗ: không phải lỗi chớp nhoáng
+  if (q.url === "/a/session/open" && n === 1) return q.socket.destroy();
+  s.writeHead(n < 3 && !q.url.endsWith("open") ? 502 : 200).end("{}");
+});
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+for (const p of ["/a/session/info-proof", "/a/session/open", "/a/session/close", "/b/session/close", "/b/session/offer", "/rpc"]) {
+  let st;
+  try { st = (await fetch(`http://127.0.0.1:${srv.address().port}${p}`, { method: "POST", body: "{}" })).status; } catch { st = "ERR"; }
+  out[p] = [st, hits[p]];
+}
+srv.closeAllConnections(); srv.close();
+console.log(JSON.stringify(out));
+"""
+
+
+def _node():
+    import shutil
+    n = shutil.which("node")
+    if not n:
+        pytest.skip("không có node")
+    return n
+
+
+def _run_retry_hook(tmp_path, retries):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "transport-http.js").write_text(_FAKE_TRANSPORT, encoding="utf-8")
+    (tmp_path / "main.js").write_text(_RETRY_MAIN, encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_MINER_RETRIES": str(retries)}
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout), p.stderr
+
+
+def test_sdk_hook_reconnects_to_a_failing_miner(tmp_path):
+    out, err = _run_retry_hook(tmp_path, 3)
+    assert out["flaky"] == ["q", 4, 1, 0]              # 3 lần kết nối lại, kênh vẫn đếm MỘT lượt
+    assert out["dead"][:2] == ["ERR", 4]               # hết lần thử thì báo lỗi như cũ
+    assert out["refused"][:2] == ["ERR", 1]            # từ chối rõ ràng: không gửi lại
+    assert out["fence"][:2] == ["q", 2]
+    assert out["partial"] == ["ERR", 1, 1, 1]          # đã nhận một phần câu trả lời: không gửi lại
+    assert out["/a/session/info-proof"] == [200, 3] and out["/a/session/open"] == [200, 2]
+    assert out["/a/session/close"] == ["ERR", 1] and out["/b/session/close"] == [200, 3]
+    assert out["/b/session/offer"] == [503, 1] and out["/rpc"] == [502, 1]
+    assert "[miner-retry] bật trong" in err and "kết nối lại 3/3" in err
+
+
+def test_sdk_hook_leaves_the_sdk_alone_when_retries_are_off(tmp_path):
+    out, err = _run_retry_hook(tmp_path, 0)
+    assert out["flaky"][:2] == ["ERR", 1] and out["/a/session/info-proof"] == [502, 1] and "miner-retry" not in err
+
+
+def test_child_agent_talks_to_the_local_proxy(tmp_path):
+    import http.server
+    import subprocess
+    import threading
+    node, seen = _node(), []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.headers["authorization"],
+                         json.loads(self.rfile.read(int(self.headers["content-length"])))))
+            ok = len(seen) < 3
+            body = json.dumps({"choices": [{"message": {"content": "đáp"}}], "usage": {"completion_tokens": 7}}
+                              if ok else {"error": "turn_failed"}).encode()
+            self.send_response(200 if ok else 422)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    (tmp_path / "mt.json").write_text(json.dumps({"turns": 5, "max_tokens": 64}))
+    try:
+        p = subprocess.run([node, fd.MT_AGENT_JS], capture_output=True, text=True, timeout=60, env={
+            "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "ANTHROPIC_AUTH_TOKEN": "tok",
+            "ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    ev = fd._mt_lines(p.stdout)
+    assert [e["ev"] for e in ev] == ["turn", "turn", "done"] and ev[0]["completion_tokens"] == 7
+    assert ev[-1]["turns"] == 2 and "turn 3: HTTP 422" in ev[-1]["error"] and "turn_failed" in ev[-1]["error"]
+    assert seen[0][:2] == ("/v1/chat/completions", "Bearer tok") and seen[0][2]["max_tokens"] == 64
+    assert any("đáp" in m["content"] for m in seen[1][2]["messages"])
