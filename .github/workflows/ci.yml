@@ -71,7 +71,7 @@ jobs:
             -e NODE_OPTIONS=--import=/hook/flop_fee_ceiling.mjs -e FLOP_MAX_FEE_MULTIPLIER=100 -e FLOP_TURN_TIMEOUT_MS=300000 \
             -e FLOP_MINER_RETRIES=3 -e FLOP_FRESH_HEAD_WAIT_MS=90000 -e FLOP_SETTLE_UNTIL_MS=1 -e FLOP_OFFER_ONLY=1 "$IMAGE" --input-type=module \
             -e "await import('@flop-labs/sdk'); await new Promise((r) => setTimeout(r, 3000))" 2>&1 | tee hook.log
-          for f in '[fee-ceiling]' '[turn-timeout]' '[miner-retry] bật' '[fresh-head] bật' '[settle-wait] bật' '[settle-wait] giới hạn việc bật' '[offer-only] bật'; do
+          for f in '[fee-ceiling]' '[turn-timeout]' '[miner-retry] bật' '[fresh-head] bật' '[settle-wait] bật' '[settle-wait] giới hạn việc bật' '[settle-wait] đọc lại RPC trong lượt bật' '[offer-only] bật'; do
             grep -qF -- "$f" hook.log || { echo "::error::SDK hook no longer matches the image: $f"; exit 1; }
           done
           echo "SDK hook matches the image: OK"

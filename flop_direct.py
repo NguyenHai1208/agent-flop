@@ -1720,6 +1720,46 @@ if (UNTIL > 0) {
       await nap(Math.min(5000, POLL));
     }
   };
+  // Vòng chờ quyết toán: hạn mức của miner đang trống (chứng nhận công suất hết hạn, chưa gia hạn) hoặc tụt xuống dưới mức
+  // cần thì SDK bỏ kênh NGAY. Kênh còn mở, còn hạn thì chờ miner gia hạn, tới UNTIL.
+  globalThis[Symbol.for("flop.settleView")] = async (read, gn) => {
+    for (let said = false; ; said = true) {
+      const got = await globalThis[Symbol.for("flop.settleRead")](read);
+      const c = got.channel;
+      const cap = !c || c.snapshotCap == null || c.currentCap == null ? 0n : c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
+      const low = c?.state === "Open" && got.block <= c.openedAt + c.maxDuration && gn > cap * c.maxDuration;
+      if (!low || Date.now() >= UNTIL) return got;
+      if (!said) process.stderr.write("[settle-wait] hạn mức của miner đang là " + cap + " Gn/block, không đủ cho việc đã làm — chờ miner gia hạn\\n");
+      await nap(POLL);
+    }
+  };
+  // Trong lượt hỏi SDK cũng đọc chain (trước khi gửi và sau khi nhận biên nhận): MỘT lần đứt RPC là hỏng lượt, sau biên
+  // nhận thì bỏ luôn cả kênh. Các phép đọc này không đổi gì trên chain -> đứt kết nối thì đọc lại, tối đa 2 phút.
+  const READS = new Set(["channel", "finalizedBlock", "assertMinerAdmitted", "assertModelIdentity", "offerNonceUsed"]);
+  const CUT = /WebSocket is not connected|disconnected from|No response received from RPC|abnormal closure|ECONNRESET|socket hang up/i;
+  const guarded = new WeakSet();
+  globalThis[Symbol.for("flop.guardReads")] = (session) => {
+    if (guarded.has(session)) return;
+    guarded.add(session);
+    session.rt = new Proxy(session.rt, {
+      get(rt, k) {
+        if (!READS.has(k) || typeof rt[k] !== "function") return rt[k];
+        return async (...a) => {
+          const stop = Date.now() + 120000;
+          for (let bad = 0; ; bad++) {
+            try {
+              const got = await rt[k](...a);
+              if (bad) process.stderr.write("[settle-wait] RPC trong lượt đọc lại được sau " + bad + " lần lỗi\\n");
+              return got;
+            } catch (e) {
+              if (!CUT.test(String(e?.message ?? e)) || Date.now() >= stop) throw e;
+              await nap(Math.min(3000, POLL));
+            }
+          }
+        };
+      },
+    });
+  };
   // Trước mỗi lượt: SDK chỉ xét hạn của offer (3600 block ở phần lớn miner cọc rẻ), nhưng phiên này chỉ chờ được tới UNTIL.
   // Thêm một lượt (cỡ trung bình các lượt trước, dư một phần mười) mà không kịp quyết toán thì thôi nhận lượt.
   globalThis[Symbol.for("flop.tooLong")] = async (live, rt) => {
@@ -1905,6 +1945,7 @@ const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\
 // miner thường không phục vụ, cọc khoá tới khi hết hạn. FLOP_DIRECT_VIA=offer thì dừng ở đó, trước khi ký.
 const HP = /(?=if \\(live\\.session\\.aggregateGn\\(\\) \\+ worstGn > settleableAllowance\\()/;
 const HN = /live\\.retire = next\\.reason;/;
+const HG = /(?=const live = await this\\.servable\\(worstGn\\);)/;
 const OO = process.env.FLOP_OFFER_ONLY === "1";
 const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
@@ -1940,7 +1981,7 @@ export async function load(url, context, nextLoad) {
     const safe = (extra) => 'await globalThis[Symbol.for("flop.settleRead")](() => this.rt.channel(live.channelId), ' + extra + ")";
     const whole = src.match(HS)[3].includes(read);
     src = src.replace(HS, (_, a, limit, body, test) => a + 'globalThis[Symbol.for("flop.settleLimit")](' + limit + ")"
-      + body.replace(read, () => safe(0)) + 'await globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed, this.rt.blockMs);\\n            ' + test);
+      + body.replace(read, () => 'await globalThis[Symbol.for("flop.settleView")](() => this.rt.channel(live.channelId), gn)') + 'await globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed, this.rt.blockMs);\\n            ' + test);
     // Sau khi miner nhận lệnh đóng: đọc chain lỗi thì đọc lại (tối đa 9 phút nữa) chứ không ghi "kết quả không rõ".
     src = src.replace(/(async closedAtFinality\\([\\s\\S]{0,200}?)await this\\.rt\\.channel\\(live\\.channelId\\)/, (_, a) => a + safe(540000));
     // Kênh không nhận thêm lượt được nữa: SDK đóng kênh ngay trong lượt hỏi rồi đòi mở kênh MỚI (vượt ngân sách một kênh).
@@ -1949,6 +1990,10 @@ export async function load(url, context, nextLoad) {
       src = src.replace(HP, 'if (await globalThis[Symbol.for("flop.tooLong")](live, this.rt))\\n            return { reason: "another turn could not settle before the session ends" };\\n        ')
         .replace(HN, () => 'throw new Error("enough work for this session: " + next.reason);');
       process.stderr.write("[settle-wait] giới hạn việc bật trong " + where + "\\n");
+    }
+    if (HG.test(src)) {
+      src = src.replace(HG, 'globalThis[Symbol.for("flop.guardReads")](this);\\n        ');
+      process.stderr.write("[settle-wait] đọc lại RPC trong lượt bật trong " + where + "\\n");
     }
     if (whole) process.stderr.write("[settle-wait] bật trong " + where + "\\n");
     hit = true;

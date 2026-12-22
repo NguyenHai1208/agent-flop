@@ -6554,6 +6554,68 @@ console.log(JSON.stringify([r, s.live.retire ?? null]));
     assert ("[settle-wait] giới hạn việc bật trong" in p.stderr) == on
 
 
+_FAKE_TURN = _FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """    async runTurn(worstGn) {
+        const live = await this.servable(worstGn);
+        const { channel } = await this.rt.channel(live.channelId);
+        return [live.channelId, channel.state];
+    }
+    async servable() {
+        await this.rt.finalizedBlock();
+        await this.rt.assertMinerAdmitted();
+        return this.live;
+    }
+    async settleAllowed(live) {""", 1)
+
+
+@pytest.mark.parametrize("on,want", [
+    (True, [["0x", "Open"], ["0x", "Open"], "miner registration is not active at finality", 1, True, 1000]),
+    (False, ["WebSocket is not connected", "WebSocket is not connected",
+             "miner registration is not active at finality", 1, False, 0])])
+def test_sdk_hook_rereads_the_chain_in_a_turn_and_waits_for_a_lapsed_allowance(tmp_path, on, want):
+    """22/12: phiên dài hơn nên RPC hay đứt giữa lượt (đã mất kênh ở lượt 3), và chứng nhận công suất có thể hết hạn lúc chờ."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text(_FAKE_TURN, encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const real = setTimeout;
+globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 60000 ? ms : 1, ...a);
+const channel = { state: "Open", openedAt: 100n, authoredOpenedAt: 100n, maxDuration: 3600n, snapshotCap: 200n, currentCap: 200n };
+const make = (cut, admitted = true) => {
+  const n = { channel: 0, finalizedBlock: 0, assertMinerAdmitted: 0 };
+  const read = (k, f) => async () => { if (n[k]++ < (cut === k ? 2 : 0)) throw new Error("WebSocket is not connected"); return f(); };
+  const s = new LongSession();
+  s.live = { channelId: "0x" };
+  s.rt = { channel: read("channel", () => ({ block: 900n, channel })), finalizedBlock: read("finalizedBlock", () => 900n),
+    assertMinerAdmitted: read("assertMinerAdmitted", () => { if (!admitted) throw new Error("miner registration is not active at finality"); }) };
+  return [s, n];
+};
+const turn = (s) => s.runTurn(1n).catch((e) => e.message);
+const out = [await turn(make("finalizedBlock")[0]), await turn(make("channel")[0])];
+const [bad, n] = make("", false);                          // lỗi thật thì báo ngay, không thử lại
+out.push(await turn(bad), n.assertMinerAdmitted);
+// hạn mức trống ở 3 lần đọc đầu rồi được gia hạn
+let b = 1000n, reads = 0;
+const s = new LongSession();
+s.cfg = { turnTimeoutSeconds: 60 };
+s.rt = { channel: async () => ({ block: b, channel: { ...channel, snapshotCap: ++reads > 3 ? 200n : 0n, currentCap: reads > 3 ? 200n : null } }),
+  pause: async () => { b += 1n; } };
+const ok = await s.settleAllowed({ channelId: "0x", session: { aggregateGn: () => 26700n } });
+out.push(ok, ok ? Number(b) : 0);
+console.log(JSON.stringify(out));
+process.exit(0);
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_TURN_TIMEOUT_MS": "300000", "FLOP_SETTLE_POLL_MS": "1"}
+    if on:
+        env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + 600_000)
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == want
+    assert ("đọc lại RPC trong lượt bật trong" in p.stderr) == on and ("chờ miner gia hạn" in p.stderr) == on
+
+
 @pytest.mark.parametrize("only", [False, True])
 def test_sdk_hook_blocks_an_open_without_an_offer(tmp_path, only):
     import subprocess
