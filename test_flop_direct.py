@@ -6254,6 +6254,54 @@ def test_child_agent_talks_to_the_local_proxy(tmp_path):
     assert any("đáp" in m["content"] for m in seen[1][2]["messages"])
 
 
+@pytest.mark.parametrize("cfg,fail_at,turns,gaps,total", [
+    ({"turns": 4, "min_sec": 4, "max_sec": 60}, 0, 4, (0.8, 1.3), (3.9, 6)),       # giãn đều, chờ đủ rồi mới thoát
+    ({"turns": 4, "min_sec": 0, "max_sec": 60}, 0, 4, (0, 0.5), (0, 2)),
+    ({"turns": 4, "min_sec": 4, "max_sec": 60}, 2, 1, (0.8, 1.3), (0.9, 2.5))])    # lượt hỏng: đóng kênh ngay
+def test_child_agent_keeps_the_session_open_for_the_minimum_time(tmp_path, cfg, fail_at, turns, gaps, total):
+    import http.server
+    import subprocess
+    import threading
+    node, at = _node(), []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            at.append(time.time())
+            self.rfile.read(int(self.headers["content-length"]))
+            body = b'{"choices": [{"message": {"content": "ok"}}]}'
+            self.send_response(422 if len(at) == fail_at else 200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # max_sec nhỏ nhất của agent con là 60 giây; min_sec không có sàn.
+    (tmp_path / "mt.json").write_text(json.dumps({**cfg, "max_tokens": 64}))
+    t0 = time.time()
+    try:
+        p = subprocess.run([node, fd.MT_AGENT_JS], capture_output=True, text=True, timeout=60, env={
+            "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "ANTHROPIC_AUTH_TOKEN": "tok",
+            "ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    took = time.time() - t0
+    assert fd._mt_lines(p.stdout)[-1]["turns"] == turns and total[0] <= took <= total[1] + 1, took
+    assert all(gaps[0] <= b - a <= gaps[1] + 0.5 for a, b in zip(at, at[1:])), at
+
+
+def test_minimum_session_time_never_passes_the_stop_mark_of_a_short_offer(monkeypatch, tmp_path):
+    assert fd.mt_min_sec(1200) == 0                                        # mặc định trong code: tắt
+    monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
+    monkeypatch.setenv("FLOP_DIRECT_MT_MIN_SEC", "900")
+    assert fd.mt_min_sec(1200) == fd.mt_min_sec() == 900 and fd.mt_min_sec(570) == 570
+    fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256, 570)
+    assert json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())["min_sec"] == 570
+
+
 def test_multiturn_launch_passes_the_rpc_timeout_as_a_global_option(monkeypatch):
     def cmd():
         return fd.mt_command(["flop"], "ks", "testnet", {"miner": MINER, "endpoint": "https://m", "model": "x"},

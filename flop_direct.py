@@ -3446,6 +3446,13 @@ def mt_stop_sec(offers) -> int:
     return max(60, min(mt_max_sec(), min(durs) - MT_SDK_TURN_WINDOW_SEC - 30))
 
 
+def mt_min_sec(stop_sec: int = 0) -> int:
+    """FLOP_DIRECT_MT_MIN_SEC (0 = tắt): phiên kéo dài ít nhất chừng này giây rồi mới đóng kênh, các lượt giãn đều trong
+    khoảng đó. Chain chỉ cho quyết toán theo thời gian kênh đã mở: miner nhanh xong 8 lượt trong 2 phút thì cũng phải chờ.
+    Không quá mốc dừng của phiên (offer ngắn: kênh phải còn hạn để đóng)."""
+    return min(_int_env("FLOP_DIRECT_MT_MIN_SEC", 0, 0, 1800), stop_sec or mt_max_sec())
+
+
 def mt_turn_ms() -> int:
     """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký."""
     return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)
@@ -3513,6 +3520,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     # bỏ, agent con chạy với mặc định (15 lượt, 2048 token, ngữ cảnh 40 000) -> 18/12 mọi kênh qwen3-14b hỏng ngay lượt 1
     # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
     mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": stop_sec or mt_max_sec(),
+              "min_sec": mt_min_sec(stop_sec),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
               "keep_turns": mt_keep_turns(),
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).

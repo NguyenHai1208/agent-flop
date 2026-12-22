@@ -503,6 +503,8 @@ jobs:
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '8' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1200' }}
+          # Phiên kéo dài ít nhất chừng này giây rồi mới đóng kênh, các lượt giãn đều trong khoảng đó (0 = tắt).
+          FLOP_DIRECT_MT_MIN_SEC: ${{ vars.FLOP_DIRECT_MT_MIN_SEC || '900' }}
           # Tổng thời gian tối đa của một phiên nhiều lượt (giây); quá mức này CLI bị ngắt.
           FLOP_DIRECT_MT_SESSION_SEC: ${{ vars.FLOP_DIRECT_MT_SESSION_SEC || '3000' }}
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '130000' }}

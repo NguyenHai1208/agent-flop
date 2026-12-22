@@ -29,7 +29,11 @@ const turnMs = Math.max(30000, Math.min(900000, parseInt(pick("turn_ms", "FLOP_M
 const promptsFile = pick("prompts", "FLOP_MT_PROMPTS", "");
 // Không bắt đầu lượt mới sau chừng này giây: quá hạn kênh (offer ~1200 block) thì SDK mở kênh MỚI để chạy tiếp.
 const maxSec = Math.max(60, Math.min(7200, parseInt(pick("max_sec", "FLOP_MT_MAX_SEC", "1200"), 10) || 1200));
+// Phiên kéo dài ít nhất chừng này giây: lượt i không bắt đầu trước started + i/turns của khoảng đó, xong sớm thì chờ nốt
+// rồi mới thoát (thoát = CLI đóng kênh). Miner chậm hơn nhịp này thì không chờ gì.
+const minSec = Math.min(maxSec, Math.max(0, parseInt(pick("min_sec", "FLOP_MT_MIN_SEC", "0"), 10) || 0));
 const started = Date.now();
+const until = (sec) => new Promise((r) => setTimeout(r, Math.max(0, started + sec * 1000 - Date.now())));
 
 function out(obj) {
   process.stdout.write(JSON.stringify({ mt: 1, ...obj }) + "\n");
@@ -93,6 +97,7 @@ function post(url, payload) {
   return new Promise((resolve, reject) => {
     const req = http.request(url, {
       method: "POST",
+      agent: false,                              // các lượt cách nhau hàng phút: không dùng lại kết nối proxy có thể đã đóng
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "content-length": Buffer.byteLength(payload) },
       signal: AbortSignal.timeout(turnMs),
     }, (r) => {
@@ -116,6 +121,7 @@ async function main() {
   let ok = 0;
   let error = null;
   for (let i = 0; i < turns; i++) {
+    if (i > 0) await until((minSec * i) / turns);
     if (i > 0 && (Date.now() - started) / 1000 > maxSec) {
       out({ ev: "stop", reason: `time ${maxSec}s` });
       break;
@@ -156,7 +162,8 @@ async function main() {
     out({ ev: "turn", i: i + 1, in_chars: inChars, out_chars: text.length, secs,
           prompt_tokens: usage?.prompt_tokens ?? null, completion_tokens: usage?.completion_tokens ?? null });
   }
-  out({ ev: "done", turns: ok, error });
+  if (!error) await until(minSec);                  // lượt hỏng thì đóng kênh ngay
+  out({ ev: "done", turns: ok, error, open_sec: Math.round((Date.now() - started) / 1000) });
 }
 
 main().catch((e) => {
