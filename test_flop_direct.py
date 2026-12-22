@@ -5050,6 +5050,60 @@ def test_slot_watch_drops_a_miner_that_pauses_and_never_reserves_on_an_unusable_
     assert not any("m3" in e for e in polled) and "tạm dừng" in ms[fd._mkey(M2)]["wait_why"]
 
 
+def test_slot_watch_keeps_looking_past_a_miner_that_wants_more_than_the_cap(monkeypatch, three_miners):
+    """22/12: 12/15 miner "vừa có chỗ" đòi 10 FLOP với trần 1,25: không được tính là đã có offer, không hỏi lại."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setattr(fd, "SLOT_WATCH_BATCH", 1)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1.25")
+    asked, polled = [], []
+
+    def poll(ep):
+        polled.append(ep)
+        if "m1" in ep:
+            return [offer(miner=MINER, model_hash=MH, min_escrow=10 * 10 ** 18)]
+        if "m2" in ep:
+            return [offer(miner=M2, model_hash=MH, min_escrow=125 * 10 ** 16)]        # đúng bằng trần: dùng được
+        fd.OFFER_STATUS[ep] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    logs, st, cli = [], {}, MultiCLI()
+    step(st, cli, offers_fn=_gone, request_offer_fn=_busy_everywhere(asked), watch_offer_fn=poll, log=logs.append)
+    assert cli.miners() == [M2] and polled.count("https://m1.example") == 1, (polled, logs)
+    assert any("trên trần 1.25" in x and MINER[:8] in x for x in logs), logs
+    # Lượt sau: miner vừa đòi quá trần không bị hỏi nữa, tới khi quá OVER_CAP_SEC.
+    ms = st[fd.KEY]["miners"][fd._mkey(MINER)]
+    ms.pop("wait_until")
+    for later, want in ((3600, False), (fd.OVER_CAP_SEC + 60, True)):
+        asked.clear()
+        ms = {"offer_min": [10.0, NOW - later]}
+        step({fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(MINER): ms}}}, MultiCLI(), offers_fn=_gone,
+             request_offer_fn=_busy_everywhere(asked), watch_offer_fn=lambda ep: [])
+        assert any("m1" in e for e in asked) is want
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "12")                                     # nâng trần: có tác dụng ngay
+    asked.clear()
+    step({fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(MINER): {"offer_min": [10.0, NOW - 60]}}}}, MultiCLI(),
+         offers_fn=_gone, request_offer_fn=_busy_everywhere(asked), watch_offer_fn=lambda ep: [])
+    assert any("m1" in e for e in asked)
+
+
+def test_model_missing_from_the_catalog_only_skips_that_miner(monkeypatch, three_miners):
+    """Một miner chạy model catalog đang thiếu không được làm dừng cả lượt."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+
+    class C(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd and len(self.sessions()) < 4:                       # 1 lần + 3 lần thử lại
+                self.fail_first = "model qwen/x is not in https://gw.example/v1/models right now"
+            return super().__call__(cmd, env, timeout)
+    st, logs, cli = {}, [], C()
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), log=logs.append)
+    g = st[fd.KEY]
+    held = [x for x in g["miners"].values() if x.get("wait_until")]
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 5 and not g.get("wait_until"), logs
+    assert len(held) == 1 and held[0]["wait_until"] == NOW + 900 and not held[0].get("fail_streak")
+
+
 def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")

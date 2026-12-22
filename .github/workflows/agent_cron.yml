@@ -632,6 +632,8 @@ jobs:
           # Chỉ ép telemetry khi TICK ô force_broadcast lúc chạy tay — KHÔNG suy từ event_name,
           # vì nhịp chính (cron-job.org) cũng là workflow_dispatch.
           FORCE_BROADCAST: ${{ github.event.inputs.force_broadcast }}
+          # In log ngay từng dòng: giờ trong log đúng lúc xảy ra, và job bị giết giữa chừng không mất phần cuối log.
+          PYTHONUNBUFFERED: '1'
         run: python agent_cron.py
 
       # Cảnh báo Discord khi run LỖI/outage (NHẸ, gated OFF nếu chưa đặt secret DISCORD_WEBHOOK_URL).

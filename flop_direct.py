@@ -2544,6 +2544,7 @@ def focus_miners() -> list:
 
 
 OFFER_MIN_TTL_SEC = 24 * 3600
+OVER_CAP_SEC = 6 * 3600            # miner vừa đòi cọc trên trần: chừng này sau mới hỏi lại (phòng miner hạ giá)
 CATALOG_SEEN_SEC = 24 * 3600
 
 
@@ -2563,6 +2564,14 @@ def offer_min_known(st: dict, now: int) -> float:
     if isinstance(om, list) and len(om) == 2 and now - int(om[1] or 0) <= OFFER_MIN_TTL_SEC:
         return float(om[0] or 0)
     return 0.0
+
+
+def over_cap(st: dict, now: int, limit) -> bool:
+    """Lần ký gần nhất (<= OVER_CAP_SEC) miner đòi cọc trên trần một phiên. 22/12: 30/52 offer đòi 10 FLOP với trần 1,25 —
+    xin / canh chỗ các miner đó chỉ tốn giờ của lượt và chiếm chỗ của miner."""
+    om = (st or {}).get("offer_min") if isinstance(st, dict) else None
+    return bool(limit and isinstance(om, list) and len(om) == 2 and now - int(om[1] or 0) <= OVER_CAP_SEC
+                and Decimal(str(om[0] or 0)) > Decimal(str(limit)))
 
 
 def focus_high_escrow() -> bool:
@@ -3132,9 +3141,18 @@ def watch_offer(endpoint: str) -> list:
     return request_offer(endpoint, timeout=SLOT_WATCH_TIMEOUT, retries=0)
 
 
-def poll_offers(ask, endpoints, need: int = 1) -> dict:
-    """{endpoint: [offer]} — hỏi song song từng nhóm SLOT_WATCH_BATCH endpoint, dừng khi đã có `need` miner ký. Endpoint
-    chưa hỏi tới thì không có trong kết quả; lý do không ký nằm ở OFFER_STATUS."""
+def offer_rows_min(rows) -> Decimal | None:
+    """minEscrow (FLOP) thấp nhất trong các offer, None nếu không đọc được."""
+    v = [_flop((r.get("offer") or {}).get("minEscrow")) for r in rows or [] if isinstance(r, dict)]
+    return min((x for x in v if x is not None), default=None)
+
+
+def poll_offers(ask, endpoints, need: int = 1, limit=None) -> dict:
+    """{endpoint: [offer]} — hỏi song song từng nhóm SLOT_WATCH_BATCH endpoint, dừng khi đã có `need` miner ký với cọc
+    không quá `limit`. Endpoint chưa hỏi tới thì không có trong kết quả; lý do không ký nằm ở OFFER_STATUS."""
+    def usable(rows):
+        low = offer_rows_min(rows)
+        return bool(rows) and not (limit and low is not None and low > Decimal(str(limit)))
     from concurrent.futures import ThreadPoolExecutor
 
     def one(ep):
@@ -3149,7 +3167,7 @@ def poll_offers(ask, endpoints, need: int = 1) -> dict:
         for i in range(0, len(endpoints), SLOT_WATCH_BATCH):
             part = endpoints[i:i + SLOT_WATCH_BATCH]
             out.update(zip(part, ex.map(one, part)))
-            if sum(1 for v in out.values() if v) >= need:
+            if sum(1 for v in out.values() if usable(v)) >= need:
                 break
     return out
 
@@ -3269,9 +3287,10 @@ MT_AGENT_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", 
 MT_CLOSE_MARGIN_SEC = 600            # đóng kênh + settle sau lượt cuối
 # Danh mục của gateway hỏng (đọc không được, sai dạng, HTTP lỗi): không miner nào có lỗi, và chưa có kênh nào.
 _CATALOG_DOWN = ("could not read the live model catalog", "the live model catalog is malformed",
-                 "the live model catalog at ", "/v1/models right now")
+                 "the live model catalog at ")
 CATALOG_BACKOFF_SEC = 120
-_MT_CATALOG_FLAKY = ("no unique price for miner", *_CATALOG_DOWN)
+_MODEL_NOT_LISTED = "/v1/models right now"        # chỉ model này vắng mặt: miner chạy model khác vẫn mở được
+_MT_CATALOG_FLAKY = ("no unique price for miner", _MODEL_NOT_LISTED, *_CATALOG_DOWN)
 
 
 def multiturn_on() -> bool:
@@ -3355,6 +3374,7 @@ _AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows
 CATALOG_REJECT_WHY, CATALOG_REJECT_SEC = "not admitted for this model", 6 * 3600
 CATALOG_RELEASE_SEC = 600            # bị catalog từ chối: nghỉ ít nhất chừng này rồi mới xét mở lại sớm
 PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận miner cho model này"),
+                 (_MODEL_NOT_LISTED, 15 * 60, "catalog gateway đang không có model này"),
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
                  ("info proof refused", 15 * 60, "miner từ chối info-proof"))
 AGENT_REQ_BACKOFF_SEC = 30 * 60
@@ -4526,6 +4546,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "backoff"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
+        if over_cap(st, now, cfg.get("max_flop") or cfg.get("escrow_cap")):
+            return "over_cap"
         cb = chain_cap_block(st, now)
         if cb:
             if _mkey(m["miner"]) not in _slow_logged:
@@ -5276,7 +5298,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         _sleep(SLOT_WATCH_EVERY)
         eps = {str(x["endpoint"]).rstrip("/"): x for x in busy}
         need = max(1, min(cfg["per_run"] - out["opened"], cfg["parallel"]) - len(flights))
-        got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need)
+        limit = cfg.get("max_flop") or cfg.get("escrow_cap")
+        got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need, limit)
         watch["spent"] += max(SLOT_WATCH_EVERY, int(clock() - t0))
         mailbox = clock() >= float(mail_down.get("until") or 0)       # mailbox còn sống: miner hết offer vẫn xét ở đó
         free = []
@@ -5284,7 +5307,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             x, k, why = eps[ep], _mkey(eps[ep]["miner"]), OFFER_STATUS.get(ep) or ""
             s = mstate(x)
             wait_s, wait_why = offer_refusal_wait(why)
-            if rows or (mailbox and not offer_declined(why)):
+            low = offer_rows_min(rows)
+            if low is not None:
+                note_offer_min(s, low, now)
+            if over_cap(s, now, limit) and rows:
+                s.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="escrow below offer")
+                log(f"[direct] miner {x['miner'][:8]}… có chỗ nhưng đòi cọc {_flop_str(low)} FLOP, trên trần {limit} — bỏ qua")
+            elif rows or (mailbox and not offer_declined(why)):
                 asked[k] = rows
                 offer_cache.pop(k, None)
                 s.pop("wait_until", None)
@@ -5571,6 +5600,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     plan = {**plan, "model_hash": mh}
                 elif Decimal(max_flop) < Decimal(esc):
                     st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="escrow below offer")
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — đòi cọc {esc} FLOP, trên trần {max_flop}; "
+                        f"hỏi lại sau {OVER_CAP_SEC // 3600} giờ")
                     last = ("no_offer", f"FLOP_DIRECT_MAX_FLOP {max_flop} < minEscrow của offer {esc} — CLI sẽ không "
                                         "khớp offer; bỏ FLOP_DIRECT_MAX_FLOP để tự lấy theo offer")
                     continue
