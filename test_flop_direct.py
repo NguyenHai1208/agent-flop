@@ -5581,3 +5581,23 @@ def test_journal_note_is_kept_redacted_and_logged(monkeypatch):
     ch = fd._journal_channels_from_text(text)
     assert ch[0]["note"].startswith("cooperative close outcome unknown (<rpc> lag)")
     assert "SECRETKEY123" not in json.dumps(ch) and "sessionSeed" not in ch[0] and "claim" not in ch[0]
+
+
+def test_stable_select_tries_first_prefer_tier_before_better_tiers(monkeypatch, three_miners):
+    """Bậc đầu của FLOP_DIRECT_PREFER_MINERS đi trước cả miner nấc cao hơn, nhưng miner không đạt nấc vẫn không được mở;
+    các bậc sau không đổi thứ tự của chế độ ổn định."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _paid_rows(40, age=3700), M2: _paid_rows(40, age=3700) + _paid_rows(1, age=600, start=100),
+            M3: _paid_rows(30, "REFUNDED", "timedout")}
+
+    def first(prefer):
+        monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", prefer)
+        logs, cli = [], MultiCLI()
+        step({}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+        assert M3 not in cli.miners()
+        return cli.miners()[0], logs
+    got, logs = first("")
+    assert got == M2, logs                                                     # nấc A trước nấc B
+    got, logs = first(f"{MINER[:8]} {M3[:8]}")
+    assert got == MINER and any("nhóm ưu tiên: 1/2 miner đạt nấc" in x for x in logs), logs
+    assert first(f"{M3[:8]} | {MINER[:8]}")[0] == M2                            # chỉ bậc đầu được đi trước

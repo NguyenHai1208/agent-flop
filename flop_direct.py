@@ -3975,9 +3975,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def _stab_sort():
         import miner_stability
         _stab_cache.clear()
+        first = prefer_tiers()[:1]                 # chỉ BẬC ĐẦU của FLOP_DIRECT_PREFER_MINERS (22/12)
         def _key(m):
             k = miner_stability.sort_key((m, _stab_score(m)))
-            return k[:3] + (chain_load_rank(mstate(m), now),) + k[3:]      # cùng nấc: miner còn nhiều chỗ trước
+            no_tier = 1 if _stab_score(m).get("tier") is None else 0
+            # Nhóm ưu tiên đi trước, nhưng chỉ trong số miner không bị loại VÀ đạt nấc; miner không đạt vẫn ở sau.
+            grp = 0 if first and prefer_tier(m["miner"], first) == 0 else 1
+            return (k[0], no_tier, grp) + k[1:3] + (chain_load_rank(mstate(m), now),) + k[3:]   # cùng nấc: còn nhiều chỗ trước
         rr.sort(key=_key)
 
     def _stab_recheck(m):
@@ -4391,6 +4395,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         for m in rr:
             a, b = miner_stability.own_counts(mstate(m), now)
             op_, on_ = op_ + a, on_ + b
+        pf = prefer_tiers()[:1]
+        if pf and pf[0]:
+            in_g = [m for m in top if prefer_tier(m["miner"], pf) == 0]
+            log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước")
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
             + (f", explorer lỗi {err_last}" if err_last else "") + f"; ví 24h: {op_}/{on_} kênh được trả"
             + "; nấc " + " ".join(f"{k}={v}" for k, v in cnt.items())
