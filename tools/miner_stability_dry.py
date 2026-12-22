@@ -81,6 +81,41 @@ def silk_listed() -> set:
         return set()
 
 
+def _state() -> dict:
+    p = Path(os.environ.get("STATE_FILE") or ROOT / "state.json")
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def discovered_miners(known: list) -> list:
+    """Miner agent TỰ TÌM (state.json: discover.miners) chưa có trong cấu hình, chỉ model qwen3-14b — khi
+    FLOP_STAB_WITH_DISCOVERED=1. Mỗi phần tử {"miner", "endpoint", "model", "new": True}."""
+    if (os.environ.get("FLOP_STAB_WITH_DISCOVERED") or "").strip() not in ("1", "on", "true", "yes"):
+        return []
+    g = _state().get(fd.KEY) or {}
+    have = {fd._mkey(m["miner"]) for m in known}
+    out = []
+    for x in ((g.get("discover") or {}).get("miners") or []):
+        if not (isinstance(x, list) and len(x) >= 3) or "14b" not in str(x[2]).lower():
+            continue
+        if fd._mkey(x[0]) in have:
+            continue
+        have.add(fd._mkey(x[0]))
+        out.append({"miner": x[0], "endpoint": x[1], "model": x[2], "new": True})
+    return out
+
+
+def cap_of(st: dict) -> tuple:
+    """(cap GFLOP/s | None, chỗ trống on-chain 'free/n' | '') từ state của agent (đọc on-chain mỗi 10 phút)."""
+    c = st.get("ccap") if isinstance(st.get("ccap"), list) else None
+    cap = st.get("cap") if isinstance(st.get("cap"), (int, float)) else None
+    if c and len(c) >= 5:
+        return cap, f"{'còn chỗ' if c[2] else 'kín chỗ'} {float(c[3] or 0):.0%} trống, {c[4]} kênh"
+    return cap, ""
+
+
 def own_states() -> dict:
     p = Path(os.environ.get("STATE_FILE") or ROOT / "state.json")
     try:
@@ -94,6 +129,10 @@ def own_states() -> dict:
 def main() -> int:
     now = int(time.time())
     miners = configured_miners()
+    disc = discovered_miners(miners)
+    if disc:
+        print(f"[stab] + {len(disc)} miner qwen3-14b agent tự tìm (chưa có trong cấu hình)")
+    miners = miners + disc
     print(f"[stab] {len(miners)} miner ứng viên (có endpoint), explorer {EXPLORER}, tối đa {MAX_PAGES} trang/miner")
     silk = silk_listed()
     print(f"[stab] SilkNodes: trang miner liệt kê {len(silk)} ví (chỉ tham khảo; bảng Paid/Gₙ không còn trong HTML)")
@@ -108,7 +147,8 @@ def main() -> int:
         why = fd.miner_ready(m["endpoint"], a, model=m.get("model") or "", genesis=flop_agent_claim.DEFAULT_GENESIS)
         if not why:
             why = fd.miner_info_check(m["endpoint"], m.get("model") or "", toks)
-        info[a] = {"endpoint": m["endpoint"], "ready": why or "sẵn sàng", "err": err, "silk": a in silk}
+        info[a] = {"endpoint": m["endpoint"], "ready": why or "sẵn sàng", "err": err, "silk": a in silk,
+                   "new": bool(m.get("new")), "model": m.get("model") or "", "cap": cap_of(states[a])}
         if (i + 1) % 10 == 0:
             print(f"[stab] đã đọc {i + 1}/{len(miners)} miner")
     ranked = ms.rank([m["miner"] for m in miners], nets, states, now)
@@ -120,6 +160,16 @@ def main() -> int:
         tn = ms.TIERS[r["tier"]][0] if r.get("tier") is not None else "-"
         print(f"{i:2d}. {a[:8]}… nấc {tn} điểm {r['score']:.3f} | {r['tier_why']} | {ms.describe(nets[a])} | ví {op}/{on} | {host}"
               + (f" | {', '.join(r['flags'])}" if r["flags"] else "") + (" | có trên SilkNodes" if info[a]["silk"] else ""))
+    if disc:
+        print("\n=== MINER TỰ TÌM ĐẠT NẤC (ứng viên thêm vào cấu hình; [cand] = địa chỉ endpoint model) ===")
+        for a, r in ok_ready:
+            if not info[a]["new"] or r.get("tier") is None:
+                continue
+            cap, room = info[a]["cap"]
+            print(f"- {a[:8]}… nấc {ms.TIERS[r['tier']][0]} điểm {r['score']:.3f} | {r['tier_why']} | "
+                  f"cap {cap if cap is not None else '?'} GFLOP/s {room} | {ms.describe(nets[a])}")
+            print(f"[cand] {a} {info[a]['endpoint']} {info[a]['model']} | tier={r['tier']} score={r['score']:.4f} "
+                  f"cap={cap if cap is not None else ''}")
     cnt = {t[0]: sum(1 for _, r in ok_ready if r.get("tier") == i) for i, t in enumerate(ms.TIERS)}
     print(f"\n[stab] miner sẵn sàng theo nấc: {cnt}, không đạt nấc: {sum(1 for _, r in ok_ready if r.get('tier') is None)}")
     print("\n=== BỊ LOẠI TẠM ===")

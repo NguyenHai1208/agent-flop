@@ -9,6 +9,10 @@ on:
         description: 'Số trang explorer tối đa mỗi miner (100 kênh/trang)'
         required: false
         default: '4'
+      discovered:
+        description: 'Gộp cả miner qwen3-14b agent tự tìm (1 = có)'
+        required: false
+        default: '0'
 
 permissions:
   contents: read
@@ -40,4 +44,5 @@ jobs:
           FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
           FLOP_STAB_MAX_PAGES: ${{ github.event.inputs.pages }}
+          FLOP_STAB_WITH_DISCOVERED: ${{ github.event.inputs.discovered }}
         run: python tools/miner_stability_dry.py
