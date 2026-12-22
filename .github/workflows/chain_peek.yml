@@ -12,6 +12,9 @@ on:
       images:
         description: 'Image CLI cần kiểm (ngăn dấu cách): in phiên bản + runtime spec mà SDK chấp nhận'
         default: ''
+      errors:
+        description: 'Mã lỗi chain cần tra tên, dạng module:lỗi (vd. 103:132), ngăn dấu phẩy'
+        default: ''
       caps:
         description: 'Công suất on-chain của miner: all = mọi miner trong danh sách agent, hoặc địa chỉ ngăn dấu cách'
         default: ''
@@ -51,9 +54,10 @@ jobs:
           PEEK_RPC: wss://flop-testnet-rpc.publicnode.com
           PEEK_ADDR: ${{ inputs.addr }}
           PEEK_CHANNELS: ${{ inputs.channels }}
+          PEEK_ERRORS: ${{ inputs.errors }}
         run: |
           IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
-          docker run --rm -w /app --entrypoint node -e PEEK_RPC -e PEEK_ADDR -e PEEK_CHANNELS "$IMG" \
+          docker run --rm -w /app --entrypoint node -e PEEK_RPC -e PEEK_ADDR -e PEEK_CHANNELS -e PEEK_ERRORS "$IMG" \
             --input-type=module -e "$(cat tools/chain_peek.mjs)"
       - name: Công suất miner on-chain
         if: ${{ inputs.caps != '' }}
