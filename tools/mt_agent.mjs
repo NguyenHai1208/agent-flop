@@ -143,6 +143,10 @@ async function main() {
       break;
     }
     const secs = Math.round((Date.now() - t0) / 100) / 10;
+    if (!res.ok && body.includes("enough work for this session")) {      // hook SDK: kênh đã đủ việc, không phải lỗi
+      out({ ev: "stop", reason: body.slice(body.indexOf("enough work"), body.indexOf("enough work") + 160) });
+      break;
+    }
     if (!res.ok) {
       error = `turn ${i + 1}: HTTP ${res.status} ${body.slice(0, 300)}`;
       break;

@@ -6293,6 +6293,41 @@ def test_child_agent_keeps_the_session_open_for_the_minimum_time(tmp_path, cfg, 
     assert all(gaps[0] <= b - a <= gaps[1] + 0.5 for a, b in zip(at, at[1:])), at
 
 
+def test_child_agent_stops_cleanly_when_the_channel_has_enough_work(tmp_path):
+    import http.server
+    import subprocess
+    import threading
+    node, seen = _node(), []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            seen.append(1)
+            full = len(seen) == 3
+            body = json.dumps({"error": {"message": "FLOP turn failed: enough work for this session: x", "code": "turn_failed"}}
+                              if full else {"choices": [{"message": {"content": "ok"}}]}).encode()
+            self.send_response(422 if full else 200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    (tmp_path / "mt.json").write_text(json.dumps({"turns": 5, "max_tokens": 64}))
+    try:
+        p = subprocess.run([node, fd.MT_AGENT_JS], capture_output=True, text=True, timeout=60, env={
+            "PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "ANTHROPIC_AUTH_TOKEN": "tok",
+            "ANTHROPIC_MODEL": "m", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    ev = fd._mt_lines(p.stdout)
+    assert [e["ev"] for e in ev] == ["turn", "turn", "stop", "done"] and len(seen) == 3
+    assert ev[-1]["turns"] == 2 and ev[-1]["error"] is None and ev[2]["reason"].startswith("enough work for this session: x")
+
+
 def test_minimum_session_time_never_passes_the_stop_mark_of_a_short_offer(monkeypatch, tmp_path):
     assert fd.mt_min_sec(1200) == 0                                        # mặc định trong code: tắt
     monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
@@ -6464,6 +6499,59 @@ console.log(JSON.stringify([ok, Number(b - 100n)]));
     assert ("cần kênh mở 178 block" in p.stderr) == (ahead_ms is not None)
     assert ("đủ hạn mức ở block thứ 178" in p.stderr) == (want[0] is True)
     assert ("RPC đọc lại được sau 3 lần lỗi" in p.stderr) == (want[0] is True and drops > 0)
+
+
+_FAKE_PLAN = _FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """    async servable(worstGn) {
+        const live = this.live;
+        if (live && !live.retire) {
+            const next = await this.planLive(live, worstGn);
+            if (!next.reason) return live;
+            live.retire = next.reason;
+        }
+        return this.buy(worstGn);
+    }
+    async planLive(live, worstGn) {
+        if (live.session.aggregateGn() + worstGn > settleableAllowance(await this.liveSnapshot(live))) {
+            return { reason: "calibrated allowance cannot settle another worst-case turn" };
+        }
+        return { amount: 0n };
+    }
+    async settleAllowed(live) {""", 1) + "const settleableAllowance = (c) => c.snapshotCap * c.maxDuration;\n"
+
+
+@pytest.mark.parametrize("on,cap,dur,want", [
+    (True, 1000, 3600, "ok"), (True, 85, 3600, "another turn could not settle before the session ends"),
+    (True, 100, 2100, "calibrated allowance cannot settle another worst-case turn"),
+    (False, 85, 3600, "ok"), (False, 100, 2100, "buy")])
+def test_sdk_hook_stops_taking_turns_that_cannot_settle_in_time(tmp_path, on, cap, dur, want):
+    """22/12: offer 3600 block nhưng phiên chỉ chờ được ~2400 s; và hết hạn mức thì SDK mở kênh thứ hai."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text(_FAKE_PLAN, encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const [cap, maxDuration] = process.env.CH.split(",").map(BigInt);
+const channel = { authoredOpenedAt: 100n, maxDuration, snapshotCap: cap, currentCap: cap };
+const s = new LongSession();
+// đã mở 700 block, 5 lượt x 34 000 Gn; phiên còn chờ được 1700 giây nữa
+s.live = { channelId: "0x", session: { turnsVerified: () => 5, aggregateGn: () => 170000n } };
+s.rt = { blockMs: 1000n, channel: async () => ({ block: 800n, channel }) };
+s.liveSnapshot = async () => channel;
+s.buy = async () => { throw new Error("buy"); };
+const r = await s.servable(45000n).then(() => "ok", (e) => e.message);
+console.log(JSON.stringify([r, s.live.retire ?? null]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_TURN_TIMEOUT_MS": "300000", "CH": f"{cap},{dur}"}
+    if on:
+        env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + 1_730_000)
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    msg, retire = json.loads(p.stdout)
+    assert msg == (f"enough work for this session: {want}" if on and want != "ok" else want)
+    assert (retire is None) == (msg != "buy")                       # kênh còn nguyên để CLI đóng bình thường
+    assert ("[settle-wait] giới hạn việc bật trong" in p.stderr) == on
 
 
 @pytest.mark.parametrize("only", [False, True])

@@ -1720,6 +1720,19 @@ if (UNTIL > 0) {
       await nap(Math.min(5000, POLL));
     }
   };
+  // Trước mỗi lượt: SDK chỉ xét hạn của offer (3600 block ở phần lớn miner cọc rẻ), nhưng phiên này chỉ chờ được tới UNTIL.
+  // Thêm một lượt (cỡ trung bình các lượt trước, dư một phần mười) mà không kịp quyết toán thì thôi nhận lượt.
+  globalThis[Symbol.for("flop.tooLong")] = async (live, rt) => {
+    const turns = BigInt(live.session.turnsVerified()), gn = live.session.aggregateGn();
+    if (turns < 1n) return false;
+    const { block, channel: c } = await globalThis[Symbol.for("flop.settleRead")](() => rt.channel(live.channelId));
+    if (!c || c.snapshotCap == null || c.currentCap == null) return false;       // để SDK tự xét
+    const cap = c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
+    const left = BigInt(Math.max(0, UNTIL - 30000 - Date.now())) / (rt.blockMs || 1000n);
+    let open = block - c.authoredOpenedAt + left;
+    if (open > c.maxDuration) open = c.maxDuration;
+    return gn + (gn * 11n) / (turns * 10n) > cap * open;
+  };
   globalThis[Symbol.for("flop.settleNote")] = async (gn, cap, elapsed, blockMs) => {
     const short = cap > 0n && gn > cap * elapsed;
     if (short && need === null) {
@@ -1890,6 +1903,8 @@ const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
 // Không offer nào vừa (vd. hạn mức miner x thời hạn offer < một lượt đề dài) thì LongSession tự mở kênh KHÔNG cần offer:
 // miner thường không phục vụ, cọc khoá tới khi hết hạn. FLOP_DIRECT_VIA=offer thì dừng ở đó, trước khi ký.
+const HP = /(?=if \\(live\\.session\\.aggregateGn\\(\\) \\+ worstGn > settleableAllowance\\()/;
+const HN = /live\\.retire = next\\.reason;/;
 const OO = process.env.FLOP_OFFER_ONLY === "1";
 const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
@@ -1928,6 +1943,13 @@ export async function load(url, context, nextLoad) {
       + body.replace(read, () => safe(0)) + 'await globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed, this.rt.blockMs);\\n            ' + test);
     // Sau khi miner nhận lệnh đóng: đọc chain lỗi thì đọc lại (tối đa 9 phút nữa) chứ không ghi "kết quả không rõ".
     src = src.replace(/(async closedAtFinality\\([\\s\\S]{0,200}?)await this\\.rt\\.channel\\(live\\.channelId\\)/, (_, a) => a + safe(540000));
+    // Kênh không nhận thêm lượt được nữa: SDK đóng kênh ngay trong lượt hỏi rồi đòi mở kênh MỚI (vượt ngân sách một kênh).
+    // Báo cho agent con dừng, để CLI đóng kênh này như bình thường.
+    if (HP.test(src) && HN.test(src)) {
+      src = src.replace(HP, 'if (await globalThis[Symbol.for("flop.tooLong")](live, this.rt))\\n            return { reason: "another turn could not settle before the session ends" };\\n        ')
+        .replace(HN, () => 'throw new Error("enough work for this session: " + next.reason);');
+      process.stderr.write("[settle-wait] giới hạn việc bật trong " + where + "\\n");
+    }
     if (whole) process.stderr.write("[settle-wait] bật trong " + where + "\\n");
     hit = true;
   }
@@ -3728,7 +3750,7 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
         retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(_HOOK_LINES)]
-        for x in [x for x in retry if " bật trong " not in x][:12]:
+        for x in [x for x in retry if " bật trong " not in x][:16]:
             log(f"[direct] {x[:300]}")
         if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(
                 x.startswith("[miner-retry] bật trong ") for x in retry):
