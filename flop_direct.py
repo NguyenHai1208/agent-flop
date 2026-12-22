@@ -1446,7 +1446,7 @@ _SAFE_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unkn
                "unknown_day", "fail_streak")
 _SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s", "own_hist")
 _SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tries", "fin_at", "fin_tx", "max_flop",
-                 "rec_tx", "hold", "mt", "fs_tx", "own_noted")
+                 "rec_tx", "hold", "mt", "fs_tx", "own_noted", "no_blame")
 _SLIM_DONE = 25
 _SLIM_DROP_ERR = 3
 
@@ -2634,6 +2634,19 @@ def own_note(ms: dict, miner, ok: bool, ts: int) -> None:
         return
     hist = [h for h in (st.get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
     st["own_hist"] = (hist + [[int(ts), 1 if ok else 0]])[-OWN_HIST_KEEP:]
+
+
+def own_unnote_fail(ms: dict, miner, ts) -> bool:
+    """Bỏ MỘT lần hỏng đã ghi sớm lúc `ts` (kênh bỏ dở) khi chính kênh đó rốt cuộc được chốt PAID. 22/12: miner chốt muộn hơn
+    SDK chờ (5HMgivFH: hơn một giờ sau) vẫn bị tính hỏng và nghỉ 6 giờ dù đã được trả."""
+    st = (ms or {}).get(_mkey(miner)) if miner and isinstance(ms, dict) else None
+    hist = list(st.get("own_hist") or []) if isinstance(st, dict) else []
+    for i, h in enumerate(hist):
+        if isinstance(h, list) and len(h) == 2 and not h[1] and int(h[0] or 0) == int(ts or -1):
+            del hist[i]
+            st["own_hist"] = hist
+            return True
+    return False
 
 
 def own_rate(st: dict, now: int) -> tuple:
@@ -4384,6 +4397,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             g["stats"] = st
             _learn(g, ms, p, info)
             _release_session_hold(ms, p)
+            if p.get("own_noted") and own_unnote_fail(ms, p.get("miner"), p.get("ts")):
+                log(f"[direct] miner {str(p.get('miner'))[:8]}… chốt muộn kênh từng bỏ dở — xoá lần hỏng đã ghi")
             own_note(ms, p.get("miner"), True, now)
             breaker_ok(g)
             _mark_done(g, p["channel"])
