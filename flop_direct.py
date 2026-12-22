@@ -3694,6 +3694,19 @@ def _mt_lines(text: str) -> list:
     return out
 
 
+OWN_ORPHAN_WAIT_SEC = 5400         # kênh bỏ dở do phía mình: miner không bị tính lỗi, chỉ nghỉ chừng này (tính từ đầu lượt)
+_OWN_ORPHAN_RPC = ("websocket is not connected", "rpc không trả lời", "no response received from rpc", "disconnected from")
+
+
+def own_side_orphan(note: str, se: str = "") -> str:
+    """Lý do kênh bỏ dở thuộc về PHÍA MÌNH ('' = của miner / không rõ): hết giờ chờ quyết toán dù miner làm xong việc, hoặc
+    RPC của mình đứt. Hạn mức của miner bị trống (chứng nhận hết hạn) thì vẫn là của miner."""
+    low = str(note or "").lower()
+    if "calibrated allowance cannot cover" in low:
+        return "" if "chờ miner gia hạn" in str(se or "") else "hết giờ chờ quyết toán"
+    return "RPC đứt" if any(x in low for x in _OWN_ORPHAN_RPC) else ""
+
+
 def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
     """Quy kết quả `launch` + journal về dạng `session run` mà step() đã biết xử lý:
     - có kênh -> rc 0, JSON {channel (kênh đầu), extra_channels, completion_tokens, turns, cooperative};
@@ -3713,6 +3726,9 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
         res = {"ok": True, "channel": chans[0]["channel"], "extra_channels": [c["channel"] for c in chans[1:]],
                "completion_tokens": tok, "turns": turns, "cooperative": closed, "multiturn": True,
                "states": [str(c.get("state")) for c in chans]}
+        own = own_side_orphan(chans[0].get("note"), se) if str(chans[0].get("state")) == "orphaned" else ""
+        if own:
+            res["own_side"] = own
         if turns:
             res["reply"] = f"{turns} turns"
         if secs:
@@ -5161,6 +5177,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
                 log(f"[direct] RPC trễ (finalized head quá cũ) — lượt 1 với miner {m['miner'][:8]}… không gửi được; "
                     f"không tính lỗi cho miner, nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
+            if res.get("own_side"):
+                rec["no_blame"] = True
+                st.update(wait_until=now + OWN_ORPHAN_WAIT_SEC, wait_why="own side: channel not settled")
+                log(f"[direct] kênh với miner {m['miner'][:8]}… bỏ dở do phía mình ({res['own_side']}) — không tính lỗi cho miner")
             # Escrow đã trả (settle hợp tác trả CẢ escrow) mà không có câu trả lời: 0 token, hoặc CLI có trường
             # `reply` mà rỗng. Đếm liên tiếp theo miner; tới EMPTY_STREAK_MAX thì ngừng miner đó EMPTY_HOLD_SEC.
             if rec.get("no_blame"):

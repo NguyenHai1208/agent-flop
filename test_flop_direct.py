@@ -4635,8 +4635,9 @@ def test_agent_reads_fee_multiplier_and_balance_from_chain():
 class LaunchCLI(CLI):
     """CLI giả cho kênh nhiều lượt: `launch` ghi journal (như SDK) vào HOME của thư mục tạm và in dòng của mt_agent."""
 
-    def __init__(self, channels=(CH,), turns=3, state="closed", fail_first=None, rc=0, error=None):
+    def __init__(self, channels=(CH,), turns=3, state="closed", fail_first=None, rc=0, error=None, note=None, err=""):
         super().__init__()
+        self.note, self.err = note, err
         self.channels, self.turns, self.state, self.fail_first, self.rc = list(channels), turns, state, fail_first, rc
         self.error = error
 
@@ -4653,14 +4654,37 @@ class LaunchCLI(CLI):
         os.makedirs(jd, exist_ok=True)
         with open(os.path.join(jd, "spend-x.json"), "w") as f:
             json.dump({"version": 1, "channels": [{"channel": c, "state": self.state, "escrow": "500000000000000000",
-                                                   "turns": self.turns, "miner": MINER, "sessionSeed": "ab" * 32}
+                                                   "turns": self.turns, "miner": MINER, "sessionSeed": "ab" * 32,
+                                                   **({"note": self.note} if self.note else {})}
                                                   for c in self.channels]}, f)
         lines = [json.dumps({"mt": 1, "ev": "turn", "i": i + 1, "completion_tokens": 2048}) for i in range(self.turns)]
         lines.append(json.dumps({"mt": 1, "ev": "done", "turns": self.turns, "error": self.error}))
-        return self.rc, "\n".join(lines) + "\nFLOP session closed: lifetime debit 1 atoms", ""
+        return self.rc, "\n".join(lines) + "\nFLOP session closed: lifetime debit 1 atoms", self.err
 
     def sessions(self):
         return [c for c in self.calls if "launch" in c["cmd"]]
+
+
+_ALLOWANCE = "calibrated allowance cannot cover the verified work; left for timeout refund"
+
+
+@pytest.mark.parametrize("note,err,blamed", [
+    (_ALLOWANCE, "", False),                                                  # phiên của mình hết giờ chờ
+    (_ALLOWANCE, "[settle-wait] hạn mức của miner đang là 0 Gn/block — chờ miner gia hạn", True),
+    ("turn failed: WebSocket is not connected\nFailed WS Request; left for timeout refund", "", False),
+    ("turn failed: https://m/session/turn → 500 session inference deadline exceeded; left for timeout refund", "", True)])
+def test_an_orphan_from_our_side_is_not_held_against_the_miner(monkeypatch, note, err, blamed):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, logs = {}, []
+    step(st, LaunchCLI(state="orphaned", note=note, err=err), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"],
+         log=logs.append)
+    s, p = mst(st), next(p for p in st[fd.KEY]["pending"] if p["channel"] == CH)
+    assert p["error"] == fd.MT_ORPHAN_ERR                                      # cọc vẫn chờ lấy lại như cũ
+    assert bool(s.get("own_hist")) is blamed and fd.own_cooldown(s, NOW + 60) is blamed
+    assert bool(p.get("no_blame")) is not blamed
+    assert (s.get("wait_until") == NOW + fd.OWN_ORPHAN_WAIT_SEC) is not blamed
+    assert any("do phía mình" in x for x in logs) is not blamed
 
 
 def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
