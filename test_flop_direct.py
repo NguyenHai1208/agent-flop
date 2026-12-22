@@ -3761,7 +3761,8 @@ def test_miner_signed_offer_also_covers_an_indexer_error():
     assert r["outcome"] == "opened"
 
 
-def test_no_miner_offer_falls_back_to_the_old_paths():
+def test_no_miner_offer_falls_back_to_the_old_paths(monkeypatch):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
     def boom(miner, mh):
         raise RuntimeError("404")
     cli, st = CLI(), {}
@@ -5641,6 +5642,9 @@ def test_direct_offer_is_primary_and_mailbox_is_not_read(monkeypatch):
 
 
 @pytest.mark.parametrize("direct,status", [
+    ([], 'HTTP 503 {"error":"no free capacity for another offer"}'),
+    ([], 'HTTP 503 {"error":"all offer slots are currently leased; retry in a few seconds"}'),
+    ([], 'HTTP 503 {"error":"offer headroom guard: 13 free slot(s), 8 outstanding offer(s) / 14 slots"}'),
     (OSError("x"), ""), ([], "HTTP 404"), ([], "HTTP 502 <html>bad gateway</html>"), ([], "")])
 def test_mailbox_is_the_fallback_when_the_miner_cannot_be_asked(monkeypatch, direct, status):
     r, asks, reads, logs, _ = _offer_sources(monkeypatch, direct, [offer()], status)
@@ -5649,7 +5653,8 @@ def test_mailbox_is_the_fallback_when_the_miner_cannot_be_asked(monkeypatch, dir
 
 
 @pytest.mark.parametrize("status", [
-    'HTTP 503 {"error":"no free capacity for another offer"}', 'HTTP 503 {"error":"miner_temporarily_paused"}',
+    'HTTP 503 {"error":"miner_temporarily_paused"}',
+    'HTTP 503 {"error":"ad1 admission guard: too many open sessions without a served turn"}',
     'HTTP 503 {"error":"the miner holds the most reservations the chain allows"}',
     'HTTP 503 {"error":"chain fee multiplier 61x exceeds offer ceiling 55x"}'])
 def test_mailbox_is_not_used_when_the_miner_clearly_declines(monkeypatch, status):
@@ -5672,3 +5677,50 @@ def test_multiturn_sdk_sees_the_direct_offer_or_the_mailbox_fallback(monkeypatch
             return super().__call__(cmd, env, timeout)
     r = step({}, C(), offers_fn=lambda a, b: [_nonce(1), _nonce(2)], request_offer_fn=lambda ep: direct)
     assert r["outcome"] == "opened" and seen[0] == want
+
+
+def test_mailbox_error_is_retried_then_skipped_for_a_while(monkeypatch):
+    naps, logs, calls, down, t = [], [], [], {}, [1000.0]
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+
+    def flaky(miner, mh):
+        calls.append(miner)
+        if len(calls) < 3:
+            raise RuntimeError("x")
+        return [offer()]
+    kw = dict(down=down, clock=lambda: t[0], log=logs.append)
+    assert fd.read_mailbox(flaky, MINER, MH, **kw) == ("ok", [offer()])
+    assert len(calls) == 3 and naps == [2, 4] and not down and not logs
+
+    def dead(miner, mh):
+        calls.append(miner)
+        e = RuntimeError("x")
+        e.response = type("R", (), {"status_code": 404})()
+        raise e
+    calls.clear()
+    assert fd.read_mailbox(dead, MINER, MH, **kw) == ("err", "HTTP 404") and len(calls) == 3
+    assert fd.read_mailbox(dead, MINER, MH, **kw) == ("err", "HTTP 404") and len(calls) == 3     # miner sau: không chờ lại
+    assert len(logs) == 1 and "mailbox lỗi 3 lần (HTTP 404)" in logs[0]
+    t[0] += fd.MAILBOX_DOWN_SEC + 1
+    assert fd.read_mailbox(flaky, MINER, MH, **kw)[0] == "ok"
+
+
+@pytest.mark.parametrize("mailbox", [[], None])
+def test_out_of_offers_with_no_mailbox_offer_stays_a_short_busy_wait(monkeypatch, mailbox):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "0")
+    st = {}
+
+    def ask(ep):
+        fd.OFFER_STATUS[ep.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+
+    def mail(miner, mh):
+        if mailbox is None:
+            raise RuntimeError("404")
+        return mailbox
+    cli = CLI()
+    r = step(st, cli, offers_fn=mail, request_offer_fn=ask)
+    ms = st[fd.KEY]["miners"][fd._mkey(MINER)]
+    assert r["outcome"] != "opened" and not cli.sessions()
+    assert ms["wait_why"] == fd.BUSY_WHY and ms["wait_until"] - NOW == 180

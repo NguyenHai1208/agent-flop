@@ -768,7 +768,8 @@ def offer_refusal_wait(why: str) -> tuple:
                                           f"phí > {need:g}x)")
     if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
         return 300, "miner từ chối vì phí chain vượt trần phí của miner"
-    if "no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w:
+    if ("no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w
+            or "offer slots are currently leased" in w):
         return 180, BUSY_WHY
     if "temporarily_paused" in w or "paused" in w:
         return 300, "miner đang tạm dừng"
@@ -778,11 +779,39 @@ def offer_refusal_wait(why: str) -> tuple:
     return 900, "không đọc được session-offers"
 
 
+MAILBOX_TRIES = 3               # mailbox lỗi thì thử lại, tổng 3 lần
+MAILBOX_RETRY_SEC = 2           # nghỉ 2 s rồi 4 s giữa các lần
+MAILBOX_DOWN_SEC = 120          # vẫn lỗi sau 3 lần: các miner sau không chờ lại từ đầu trong 2 phút
+
+
+def read_mailbox(offers_fn, miner, model_hash, *, down=None, clock=time.time, log=print) -> tuple:
+    """("ok", [offer]) hoặc ("err", lý do) từ mailbox, thử lại khi lỗi. `down` ({"until", "why"}) dùng chung trong lượt."""
+    down = {} if down is None else down
+    if clock() < float(down.get("until") or 0):
+        return "err", down.get("why") or "mailbox lỗi"
+    why = ""
+    for i in range(MAILBOX_TRIES):
+        try:
+            return "ok", list(offers_fn(miner, model_hash) or [])
+        except Exception as e:
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            why = f"HTTP {code}" if code else type(e).__name__
+        if i < MAILBOX_TRIES - 1:
+            _sleep(MAILBOX_RETRY_SEC * (i + 1))
+    down.update(until=clock() + MAILBOX_DOWN_SEC, why=why)
+    log(f"[direct] mailbox lỗi {MAILBOX_TRIES} lần ({why}) — chỉ xin thẳng miner trong {MAILBOX_DOWN_SEC // 60} phút tới")
+    return "err", why
+
+
 def offer_declined(why: str) -> bool:
-    """Miner TRẢ LỜI RÕ là không nhận phiên (hết chỗ, tạm dừng, phí vượt trần, hết quyền giữ chỗ...): không lấy offer
-    mailbox của nó để mở — miner sẽ không phục vụ mà ví vẫn mất phí mở. Lỗi mạng, 404, 5xx không nội dung -> False."""
+    """Miner TRẢ LỜI RÕ là không nhận phiên (tạm dừng, phí vượt trần, hết quyền giữ chỗ trên chain...): không lấy offer
+    mailbox của nó để mở — miner sẽ không phục vụ mà ví vẫn mất phí mở. HẾT OFFER/hết chỗ cho offer mới (BUSY_WHY), lỗi
+    mạng, 404, 5xx không nội dung -> False: thử offer đã đăng ở mailbox (chỗ trống trên chain vẫn được kiểm trước khi mở)."""
     w = str(why or "").lower()
-    if offer_refusal_wait(w)[1] not in ("không đọc được session-offers", "miner không có đường xin offer (404)"):
+    kind = offer_refusal_wait(w)[1]
+    if kind == BUSY_WHY:
+        return False
+    if kind not in ("không đọc được session-offers", "miner không có đường xin offer (404)"):
         return True
     return w.startswith("http 503") and '"error"' in w
 
@@ -4253,6 +4282,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
 
     offer_cache = {}
+    mail_down = {}                   # mailbox đang lỗi (read_mailbox), dùng chung mọi miner trong lượt
     asked = {}                       # miner -> offer miner vừa tự ký (POST /session/offer), phục vụ lại qua OfferRelay
     relay = None
     rpc_checked = rpc_ready_fn is None
@@ -4954,7 +4984,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if offers_fn is not None and (max_flop is None or cfg["via"] == "offer"):
                 k = _mkey(m["miner"])
                 # 22/12: XIN THẲNG miner ký offer (1 lần) là đường CHÍNH — offer mới, không phải tranh với agent khác cùng đọc
-                # mailbox; mailbox (/api/session-offers) chỉ DỰ PHÒNG khi không xin được mà miner không từ chối rõ ràng.
+                # mailbox; mailbox (/api/session-offers) DỰ PHÒNG khi miner hết offer hoặc không xin được (offer_declined).
                 direct_why, kind, rows = "", "err", "chưa xin được offer"
                 if request_offer_fn is not None and m.get("endpoint"):
                     ep_k = str(m["endpoint"]).rstrip("/")
@@ -4979,12 +5009,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
                 if not asked.get(k) and not offer_declined(direct_why):
                     if k not in offer_cache:
-                        try:
-                            offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
-                        except Exception as e:
-                            offer_cache[k] = ("err", type(e).__name__)
+                        offer_cache[k] = read_mailbox(offers_fn, m["miner"], m["model_hash"], down=mail_down,
+                                                      clock=clock, log=log)
                     kind, rows = offer_cache[k]
+                    if kind == "ok" and not rows and offer_refusal_wait(direct_why)[1] == BUSY_WHY:
+                        kind, rows = "err", "miner hết offer, mailbox trống"       # vẫn là "hết chỗ": nghỉ ngắn, canh chỗ
                     if kind == "ok" and rows and request_offer_fn is not None:
+                        watch["keys"] = [] if k in watch["keys"] else watch["keys"]
                         log(f"[direct] miner {m['miner'][:8]}… dùng mailbox dự phòng ({len(rows)} offer) — xin thẳng không được"
                             + (f": {direct_why}" if direct_why else ""))
                 if kind == "err":

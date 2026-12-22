@@ -49,6 +49,7 @@ def test_fuzz(monkeypatch, tmp_path, seed, capsys):
     monkeypatch.delenv("FLOP_SESSION_BACKEND", raising=False)
     monkeypatch.setattr(ac, "SEED_HEX", SEED_HEX)
     monkeypatch.setattr(ac, "RUNNER_ROLE", "primary")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)          # chờ thử lại mailbox / canh chỗ: không chờ thật
     monkeypatch.setattr(ac, "TESTNET_RADAR", False)
     monkeypatch.setattr(ac, "TESTNET_RADAR_H", 0)
     state = {}
