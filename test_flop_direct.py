@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 
 import pytest
@@ -6634,7 +6635,7 @@ _TURN1 = 'turn 1: HTTP 422 {"error":{"type":"api_error","message":"FLOP turn fai
     ("miner capacity is fully_reserved at the best block; not signing", True, False),
     ("computeChannel.MinerCapacityFullyReserved: the miner's live capacity reservations leave no room", True, False),
     ("computeChannel.OfferNonceUsed: This miner-scoped offer nonce was already accepted.", False, False),
-    ("the RPC node's finalized head is 32.076 s old (limit 16 s, a quarter of the 64-block spend era)", False, True)])
+    ("the RPC node's finalized head is 32.076 s old (limit 16 s, a quarter of the 64-block spend era)", False, False)])
 def test_a_channel_that_never_opened_is_not_counted_as_a_session(monkeypatch, why, chain_full, common_wait):
     """SDK ghi kênh vào journal trước khi ký; bị từ chối thì ghi "never opened". Trước đây agent coi là phiên 0 lượt đã mở."""
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
@@ -6651,6 +6652,58 @@ def test_a_channel_that_never_opened_is_not_counted_as_a_session(monkeypatch, wh
     if chain_full:
         assert s["wait_why"] == fd.BUSY_WHY and any("vừa kín chỗ trên chain" in x for x in logs)
         assert any("mất phí" in x and "không mất phí" not in x for x in logs) is ("MinerCapacity" in why)
+
+
+_FULL = "miner capacity is fully_reserved at the best block; not signing"
+_STALE = "the RPC node's finalized head is 32.076 s old (limit 16 s)"
+
+
+def _refused(why):
+    return 1, "", json.dumps({"ok": False, "message": _TURN1 % why})
+
+
+def test_a_stale_rpc_does_not_burn_through_every_miner(monkeypatch, three_miners):
+    """Phiên không ký được vì RPC trễ không chiếm suất: kiểm lại RPC một lần, trễ tiếp thì dừng cả lượt."""
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    checks, st = [], {}
+    cli = MultiCLI(by_miner={x: _refused(_STALE) for x in (MINER, M2, M3)})
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), rpc_ready_fn=lambda: checks.append(1) or "")
+    assert len(cli.sessions()) == 2 and len(checks) == 2 and r["outcome"] == "rpc_down"
+    assert st[fd.KEY]["wait_until"] == NOW + fd.RPC_BACKOFF_SEC
+    first = cli.miners()[0]
+    st, cli = {}, MultiCLI(by_miner={first: _refused(_STALE)})                  # trễ thoáng qua: miner kế tiếp vẫn mở
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), rpc_ready_fn=lambda: "")
+    assert r["opened"] == 1 and int(st[fd.KEY].get("wait_until") or 0) <= NOW
+
+
+@pytest.mark.parametrize("why,opened", [(_FULL, 2), ("computeChannel.MinerCapacityFullyReserved: no room", 1)])
+def test_an_unsigned_open_gives_its_deposit_and_fee_back_once(monkeypatch, three_miners, why, opened):
+    """Ví vừa đủ 2 phiên cọc 1 + phí 1. Không ký: phiên thay thế dùng lại được cả cọc lẫn phí; hỏng trên chain: phí đã mất."""
+    for k, v in {"MAX_FLOP": "1", "MAX_PER_RUN": "2", "PARALLEL": "2", "FEE_RESERVE": "0", "FEE_PER_SESSION": "1"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    gate, bal = threading.Event(), [Decimal("4.1")]
+
+    class Par(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" not in cmd:
+                return super().__call__(cmd, env, timeout)
+            nth = len(self.sessions())
+            res = super().__call__(cmd, env, timeout)
+            if nth == 0:                                    # phiên đầu mở được, chạy tới khi phiên thay thế đã xong / bị bỏ
+                bal[0] -= 2
+                gate.wait(3)
+            elif nth == 1:
+                if "computeChannel" in why:
+                    bal[0] -= 1
+                return _refused(why)
+            else:
+                gate.set()
+            return res
+    cli, st = Par(), {}
+    r = step(st, cli, balance_fn=lambda a: bal[0], offers_fn=_offers_for(MINER, M2, M3))
+    assert r["opened"] == opened, r
 
 
 def test_only_the_never_opened_channel_is_dropped():

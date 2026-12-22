@@ -5037,6 +5037,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     asked = {}                       # miner -> offer miner vừa tự ký (POST /session/offer), phục vụ lại qua OfferRelay
     relay = None
     rpc_checked = rpc_ready_fn is None
+    stale_opens = 0                                      # số lần trong lượt SDK không ký mở kênh vì RPC trễ
     work, password, ks = None, None, None
     last = ("idle", "")                                               # (kết quả, lý do) của lần thử cuối
     start = int(g.get("miner_idx") or 0)
@@ -5246,9 +5247,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         except Exception as e:
             log(f"[direct] ⚠️ không lưu được mốc phiên ({type(e).__name__}: {str(e)[:80]})")
 
+    def release_fee():
+        """Phiên bị từ chối TRƯỚC KHI KÝ không tốn phí mở kênh: trả lại phần phí đã giữ thêm cho nó. Phí của phiên đầu nằm
+        trong hold_back(), để dành cho phiên thay thế."""
+        n = int(bal.get("started") or 0)
+        if bal["avail"] is None or n < 1:
+            return
+        if n > 1:
+            bal["avail"] += cfg.get("fee_session", Decimal(0))
+        bal["started"] = n - 1
+
     def handle(c):
         """Xử lý kết quả MỘT phiên (CLI đã thoát). Trả "break" (dừng mở phiên mới trong lượt) | "continue"."""
-        nonlocal last, ds, dirty
+        nonlocal last, ds, dirty, rpc_checked, stale_opens
         m, st, pre_nonce, max_flop = c["m"], c["st"], c["pre_nonce"], c["max_flop"]
         orphan_kw, sess_timeout, plan, tokens = c["orphan_kw"], c["sess_timeout"], c["plan"], c["tokens"]
         cmd, per_session = c["cmd"], c["per_session"]
@@ -5498,12 +5509,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             last = ("agent_config", msg)
             return "break"
         if refused and not has_ch and "finalized head is" in low:
-            # RPC của MÌNH trễ (block chốt cũ hơn giới hạn của SDK): chưa ký gì, không phải lỗi miner.
-            g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
-            log(f"[direct] RPC trễ (finalized head quá cũ) — không ký mở kênh với miner {m['miner'][:8]}…; không mất phí, "
-                f"không tính lỗi cho miner, nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
+            # RPC của MÌNH trễ (block chốt cũ hơn giới hạn của SDK): chưa ký gì, không phải lỗi miner. Lần đầu trong lượt:
+            # kiểm lại RPC trước phiên kế tiếp (thường chỉ trễ thoáng qua). Lần hai: thôi mở thêm, kẻo thử hết mọi miner.
+            release_fee()
+            stale_opens += 1
             last = ("rpc_down", msg)
-            return "continue"
+            head = (f"[direct] RPC trễ (finalized head quá cũ) — không ký mở kênh với miner {m['miner'][:8]}…; không mất phí, "
+                    "không tính lỗi cho miner")
+            if stale_opens < 2:
+                rpc_checked = rpc_ready_fn is None
+                log(head + ", kiểm lại RPC rồi thử tiếp")
+                return "continue"
+            g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
+            log(head + f"; lần thứ {stale_opens} trong lượt — nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
+            return "break"
         if refused and not has_ch and any(x in low for x in CHAIN_FULL_ERRORS):
             # Coi miner là kín chỗ trên chain cho tới lần đọc công suất kế tiếp (chain_cap_block) để không thử lại ngay:
             # miner vẫn ký offer khi đã kín, offer không giữ chỗ.
@@ -5512,13 +5531,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             c[0], c[1], c[2], c[3] = int(now), 1, 0, 0.0
             st.update(ccap=c, wait_until=now + 180, wait_why=BUSY_WHY)
             watch["fit"].pop(_mkey(m["miner"]), None)
-            paid = "giao dịch mở hỏng trên chain, mất phí" if "minercapacityfullyreserved" in low else "chưa ký, không mất phí"
+            if "minercapacityfullyreserved" in low:
+                paid = "giao dịch mở hỏng trên chain, mất phí"
+            else:
+                paid = "chưa ký, không mất phí"
+                release_fee()
             log(f"[direct] bỏ qua miner {m['miner'][:8]}… — vừa kín chỗ trên chain ({paid}); thử miner kế tiếp")
             last = ("error", msg)
             return "continue"
         soft = next((x for x in PRE_OPEN_SOFT if x[0] in low), None) if (refused and not has_ch) else None
         if soft:
             st.update(wait_until=now + soft[1], wait_why=soft[0][:60])
+            if soft[0] != "offernonceused":                 # lỗi này đến từ giao dịch đã lên chain: phí đã mất
+                release_fee()
             log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {soft[2]} (chưa mở kênh, không mất cọc); thử miner kế tiếp, "
                 f"kiểm lại miner này sau {soft[1] // 60} phút")
             last = ("error", msg)
@@ -5632,7 +5657,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             raise done_fl.error
         done_fl.ctx["res"] = done_fl.res
         drop_attempt(done_fl.att)
-        opened0 = out["opened"]
+        opened0, held0 = out["opened"], bal["avail"]
         stop = handle(done_fl.ctx) == "break"
         if out["opened"] == opened0 and flights and bal["avail"] is not None and balance_fn is not None:
             # Phiên hỏng: CLI có thể đã hoàn cọc -> đọc lại số dư (không vượt phần đã giữ cho phiên đó, tránh đặt trùng).
@@ -5640,7 +5665,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 b = balance_fn(addr)
                 if b is not None:
                     fresh = Decimal(str(b)) - hold_back()
-                    bal["avail"] = min(fresh, bal["avail"] + Decimal(str(done_fl.ctx["max_flop"])))
+                    back = max(bal["avail"] - held0, Decimal(str(done_fl.ctx["max_flop"])))   # handle() có thể đã trả lại cọc
+                    bal["avail"] = min(fresh, held0 + back)
             except Exception:
                 pass
         return stop
