@@ -1609,6 +1609,31 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     process.stderr.write("[mt-guard] bỏ qua lỗi không bắt #" + n + ": " + String((e && e.message) || e).slice(0, 200) + "\\n");
   });
 }
+const FRESH = Math.min(180000, Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "0").replace(/[^0-9]/g, "")) || 0);
+if (FRESH > 0) {
+  // Block chốt cũ hơn giới hạn của SDK (16 s): CHƯA ký gì -> chờ block chốt mới rồi mới ký, thay vì bỏ phiên. Giới hạn
+  // 16 s của SDK giữ nguyên (`check` là chính assertFinalizedHeadFresh); lỗi khác (đứt RPC, không đọc được) báo ngay.
+  globalThis[Symbol.for("flop.freshHead")] = async (api, check) => {
+    const t0 = Date.now();
+    for (let waited = false; ; waited = true) {
+      const head = await api.rpc.chain.getFinalizedHead();
+      const took = () => Math.round((Date.now() - t0) / 1000) + " s";
+      try {
+        await check(head);
+        if (waited) process.stderr.write("[fresh-head] block chốt đủ mới sau " + took() + " chờ — ký tiếp\\n");
+        return head;
+      } catch (e) {
+        const m = /finalized head is ([0-9.]+) s old/.exec(String(e?.message));
+        if (!m || Number(m[1]) > 120 || Date.now() - t0 >= FRESH) {
+          if (waited) process.stderr.write("[fresh-head] chờ " + took() + " block chốt vẫn cũ — thôi\\n");
+          throw e;
+        }
+        if (!waited) process.stderr.write("[fresh-head] block chốt cũ " + m[1] + " s — chờ block mới, tối đa " + FRESH / 1000 + " s\\n");
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  };
+}
 const TRIES = Math.min(6, Number(String(process.env.FLOP_MINER_RETRIES || "0").replace(/[^0-9]/g, "")) || 0);
 if (TRIES > 0) {
   // Miner hỏng chớp nhoáng (502, đứt kết nối, backend lỗi): gửi lại vài lần thay vì để SDK bỏ phiên / bỏ kênh ngay.
@@ -1683,12 +1708,14 @@ try {
 _FEE_HOOK_LOADER = """const X = String(process.env.FLOP_MAX_FEE_MULTIPLIER || "").replace(/[^0-9]/g, "");
 const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g, "")) > 0;
+const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
+const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R) || r.source == null) return r;
+  if ((!X && !T && !R && !FH) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -1706,6 +1733,11 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   RT.lastIndex = 0;
+  if (FH && HR.test(src)) {
+    src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod));');
+    process.stderr.write("[fresh-head] bật trong " + where + "\\n");
+    hit = true;
+  }
   if (R && HT.test(src)) {
     src += "\\n;globalThis[Symbol.for('flop.minerRetry')]?.(HttpSessionTransport);\\n";
     process.stderr.write("[miner-retry] bật trong " + where + "\\n");
@@ -1778,6 +1810,34 @@ def miner_retries() -> int:
     """FLOP_DIRECT_MINER_RETRIES (mặc định 3, kẹp 0..6; 0 = tắt): số lần kết nối lại cùng một miner khi nó lỗi (502, đứt
     kết nối, backend lỗi) trước khi bỏ phiên. Áp dụng cho info-proof, mở phiên, từng lượt hỏi và đóng kênh."""
     return _int_env("FLOP_DIRECT_MINER_RETRIES", 3, 0, 6)
+
+
+RPC_LAG_POLL_SEC = 5
+RPC_LAG_WORTH_WAITING_SEC = 120     # cũ hơn chừng này = RPC kẹt / đang đồng bộ, chờ vô ích
+_RPC_LAG_RE = re.compile(r"lệch (\d+)s")
+
+
+def rpc_lag_wait_sec() -> int:
+    """FLOP_DIRECT_RPC_LAG_WAIT_SEC (mặc định 90, kẹp 0..180; 0 = tắt): block chốt cũ quá 16 s thì chờ block mới tối đa
+    chừng này rồi mới bỏ. Dùng ở kiểm RPC trước phiên và ngay trước khi SDK ký (chưa ký/gửi gì nên chờ không mất gì)."""
+    return _int_env("FLOP_DIRECT_RPC_LAG_WAIT_SEC", 90, 0, 180)
+
+
+def wait_rpc_fresh(ready_fn, max_sec: float, *, clock=time.time, log=print) -> str:
+    """Gọi `ready_fn()` ('' = ổn | lý do); block chốt chỉ hơi cũ thì hỏi lại mỗi RPC_LAG_POLL_SEC giây, tối đa `max_sec`."""
+    t0, first, tries = clock(), "", 0
+    while True:
+        why = ready_fn()
+        lag = _RPC_LAG_RE.search(why or "")
+        waited = max(clock() - t0, tries * RPC_LAG_POLL_SEC)
+        if not lag or int(lag.group(1)) > RPC_LAG_WORTH_WAITING_SEC or waited + RPC_LAG_POLL_SEC > max_sec:
+            if first:
+                log(f"[direct] chờ block chốt mới: đầu tiên lệch {first}s, sau {waited:.0f}s "
+                    + ("đủ mới — tiếp tục" if not why else "vẫn chưa dùng được"))
+            return why
+        first = first or lag.group(1)
+        tries += 1
+        _sleep(RPC_LAG_POLL_SEC)
 
 
 def _write_sdk_hook(workdir: str) -> bool:
@@ -3167,6 +3227,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int) -
         pass
     _write_sdk_hook(work)
     return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
+            "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000),
             "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -3252,7 +3313,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
     tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
-            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith("[miner-retry]")]
+            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith(("[miner-retry]", "[fresh-head]"))]
     msg = str(err or "") or (tail[-1] if tail else f"launch exit {rc}")
     cli_err = next((x for x in reversed(tail) if x.startswith("Error:")), "")
     if cli_err:
@@ -3342,11 +3403,15 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
-        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith("[miner-retry]")]
+        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(("[miner-retry]", "[fresh-head]"))]
         for x in [x for x in retry if " bật trong " not in x][:12]:
             log(f"[direct] {x[:300]}")
-        if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(" bật trong " in x for x in retry):
+        if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(
+                x.startswith("[miner-retry] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá kết nối lại miner không khớp mã SDK trong image CLI — lượt lỗi vẫn bỏ kênh ngay")
+        if env.get("FLOP_FRESH_HEAD_WAIT_MS", "0") != "0" and "finalized head is" in txt and not any(
+                x.startswith("[fresh-head] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
         for c in chans or []:
             if str(c.get("state")) == "orphaned" and c.get("note"):
                 log(f"[direct] kênh {str(c.get('channel'))[:12]}… bỏ dở ({c.get('turns')} lượt) — SDK ghi: {c['note']}")
@@ -4731,7 +4796,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if extra:
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
-                and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x]
+                and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x
+                and "[fresh-head]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")
@@ -5347,8 +5413,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break
             if not rpc_checked:
                 rpc_checked = True
+                room = rpc_lag_wait_sec()
+                if deadline is not None:                          # chờ xong vẫn phải vừa một phiên trong lượt
+                    room = min(room, deadline - clock() - sess_timeout - (IMPORT_RESERVE_SEC if work is None else 0) - 30)
                 try:
-                    why = rpc_ready_fn()
+                    why = wait_rpc_fresh(rpc_ready_fn, room, clock=clock, log=log)
                 except Exception as e:
                     why = f"không kiểm được RPC ({type(e).__name__})"
                 if why:

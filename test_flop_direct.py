@@ -5934,3 +5934,93 @@ def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypat
     with open(os.path.join(here, ".github", "workflows", "agent_cron.yml"), encoding="utf-8") as f:
         mins = int(re.search(r"^    timeout-minutes: (\d+)", f.read(), re.M).group(1))
     assert mins * 60 - ac.direct_deadline() >= 300
+
+
+# --- chờ block chốt mới thay vì bỏ phiên (22/12) ---------------------------------------------------------------
+
+def _lag(s):
+    return f"block finalized của RPC lệch {s}s so với giờ máy (SDK chỉ ký khi <= 16s)"
+
+
+def test_step_waits_for_a_fresh_finalized_head_before_opening(monkeypatch):
+    naps, logs = [], []
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+    answers = [_lag(26), _lag(21), ""]
+    cli = CLI()
+    r = step({}, cli, rpc_ready_fn=lambda: answers.pop(0), log=logs.append)
+    assert r["outcome"] == "opened" and naps == [fd.RPC_LAG_POLL_SEC] * 2
+    assert any("đầu tiên lệch 26s, sau 10s đủ mới" in x for x in logs)
+    naps.clear()                                                   # trễ mãi: chờ tối đa 90 s rồi nghỉ chung như cũ
+    st, cli = {}, CLI()
+    r = step(st, cli, rpc_ready_fn=lambda: _lag(22))
+    assert r["outcome"] == "rpc_down" and cli.sessions() == [] and sum(naps) == 90
+    assert st[fd.KEY]["wait_until"] == NOW + fd.RPC_LAG_BACKOFF_SEC
+
+
+def test_rpc_wait_gives_up_at_once_when_waiting_cannot_help(monkeypatch):
+    naps = []
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+    for why in (_lag(3000), "không đọc được block finalized từ RPC (Timeout)", _lag(-40)):
+        assert fd.wait_rpc_fresh(lambda w=why: w, 90, clock=lambda: 0) == why
+    assert fd.wait_rpc_fresh(lambda: _lag(20), -5, clock=lambda: 0) == _lag(20)       # lượt không còn thời gian để chờ
+    monkeypatch.setenv("FLOP_DIRECT_RPC_LAG_WAIT_SEC", "0")
+    assert step({}, CLI(), rpc_ready_fn=lambda: _lag(20))["outcome"] == "rpc_down"
+    assert naps == []
+
+
+_FAKE_SUBMITTER = """export async function assertFinalizedHeadFresh(api, head, nowMs, eraPeriod) {
+  if (head > 16) throw new Error(`the RPC node's finalized head is ${head} s old (limit 16 s`);
+}
+export async function signMortal(api, eraPeriod) {
+    const head = await api.rpc.chain.getFinalizedHead();
+    await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
+    const finalized = head;
+    return finalized;
+}
+"""
+
+
+@pytest.mark.parametrize("wait_ms,want", [(90000, {"heals": [5, 3], "stuck": ["ERR", 1], "down": ["ERR", 1]}),
+                                          (0, {"heals": ["ERR", 1], "stuck": ["ERR", 1], "down": ["ERR", 1]})])
+def test_sdk_hook_waits_for_a_fresh_head_before_signing(tmp_path, wait_ms, want):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text(_FAKE_SUBMITTER, encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+const real = setTimeout;
+globalThis.setTimeout = (f, ms, ...a) => real(f, ms === 3000 ? 1 : ms, ...a);
+const out = {};
+for (const [k, heads] of Object.entries({ heals: [28, 21.5, 5], stuck: [3000, 5], down: [null, 5] })) {
+  let n = 0, r;
+  const api = { rpc: { chain: { getFinalizedHead: async () => {
+    const h = heads[n++]; if (h === null) throw new Error("WebSocket is not connected"); return h; } } } };
+  try { r = await signMortal(api, 64n); } catch { r = "ERR"; }
+  out[k] = [r, n];
+}
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+        "FLOP_FRESH_HEAD_WAIT_MS": str(wait_ms)})
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == want
+    assert ("[fresh-head] bật trong" in p.stderr) == bool(wait_ms)
+
+
+def test_fresh_head_lines_are_logged_and_a_missing_patch_is_reported(monkeypatch, tmp_path):
+    logs = []
+    monkeypatch.setattr(fd, "_mt_read_journal", lambda *a: [])
+    env = fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256)
+    assert env["FLOP_FRESH_HEAD_WAIT_MS"] == "90000"
+    se = "[fresh-head] bật trong a/b.js\n[fresh-head] chờ 90 s block chốt vẫn cũ — thôi\n"
+    out = '{"mt":1,"ev":"done","turns":0,"error":"turn 1: the RPC node\'s finalized head is 28 s old"}'
+
+    def go(stderr):
+        logs.clear()
+        fd._multiturn_runner(lambda c, e, t: (1, out, stderr), str(tmp_path), "mt-1", logs.append)(["launch"], env, 700)
+        return "\n".join(logs)
+    text = go(se)
+    assert "chờ 90 s block chốt vẫn cũ" in text and "không khớp mã SDK" not in text and "bật trong" not in text
+    assert "bản vá chờ block chốt không khớp" in go("")
