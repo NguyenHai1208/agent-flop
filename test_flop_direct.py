@@ -6889,7 +6889,7 @@ def test_multiturn_stops_before_the_sdk_would_need_a_second_channel(monkeypatch,
 
 
 def test_turn_limit_leaves_room_to_settle_inside_the_channel_window(tmp_path):
-    """Miner chốt trễ tới 369 block sau khi đủ điều kiện: lượt mới chỉ được nhận nếu đủ điều kiện sớm hơn hạn kênh 360 block."""
+    """Miner cần thêm thời gian để chốt: lượt mới chỉ được nhận nếu đủ điều kiện sớm hơn hạn kênh 150 block."""
     import subprocess
     node = _node()
     assert fd._write_sdk_hook(str(tmp_path))
@@ -6897,13 +6897,13 @@ def test_turn_limit_leaves_room_to_settle_inside_the_channel_window(tmp_path):
 const ask = (turns, dur, cap) => globalThis[Symbol.for("flop.tooLong")](
   { channelId: "0x", session: { turnsVerified: () => turns, aggregateGn: () => BigInt(turns) * 1000n } },
   { channel: async () => ({ block: 200n, channel: { snapshotCap: cap, currentCap: cap, maxDuration: dur, authoredOpenedAt: 100n } }) });
-console.log(JSON.stringify([await ask(7, 1200n, 10n), await ask(8, 1200n, 10n), await ask(9, 1200n, 12n),
-  await ask(8, 3600n, 10n), await ask(2, 300n, 10n), await ask(1, 300n, 10n), await ask(0, 1200n, 1n)]));
+console.log(JSON.stringify([await ask(9, 1200n, 10n), await ask(10, 1200n, 10n), await ask(10, 1200n, 12n),
+  await ask(10, 3600n, 10n), await ask(2, 300n, 10n), await ask(1, 300n, 10n), await ask(0, 1200n, 1n)]));
 """, encoding="utf-8")
     env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
            "FLOP_SETTLE_UNTIL_MS": str(int((time.time() + 9000) * 1000))}
     r = subprocess.run([node, str(tmp_path / "main.mjs")], env=env, capture_output=True, text=True, timeout=30)
-    # 840 block dùng được trong 1200: 8 lượt cần 805 (nhận), 9 lượt cần 905 (thôi); hạn 300 -> chừa 90 (3/10)
+    # 1050 block dùng được trong 1200: lượt 10 cần 1005 (nhận), lượt 11 cần 1105 (thôi); hạn 300 -> chừa 90 (3/10)
     assert json.loads(r.stdout) == [False, True, False, False, True, False, False], r.stderr
 
 

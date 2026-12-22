@@ -1793,9 +1793,10 @@ if (UNTIL > 0) {
     const cap = c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
     const left = BigInt(Math.floor(Math.max(0, UNTIL - 30000 - Date.now()) / 1000 / pace));
     let open = block - c.authoredOpenedAt + left;
-    // Lệnh chốt phải lên chain TRONG hạn kênh, mà miner chốt trễ 12-369 block sau khi đủ điều kiện (12 kênh thật 22/12): offer
-    // 1200 block mà nhận việc tới tận block 1200 thì hết hạn trước khi chốt, mất cọc. Chừa 360 block (tối đa 3/10 hạn).
-    const spare = c.maxDuration * 3n / 10n < 360n ? c.maxDuration * 3n / 10n : 360n;
+    // Lệnh chốt phải lên chain TRONG hạn kênh, mà miner cần thêm thời gian sau khi đủ điều kiện (8 kênh của ví 22/12: 6 kênh trễ 12-145 block): offer
+    // 1200 block mà nhận việc tới tận block 1200 thì hết hạn trước khi chốt, mất cọc. Chừa 150 block (tối đa 3/10 hạn).
+    // Không chừa nhiều hơn: 5EP2V3Tt / 5ENstjhG cần 999 / 1038 block cho 10 lượt và chốt trễ 68 / 71 block, kịp hạn 1200.
+    const spare = c.maxDuration * 3n / 10n < 150n ? c.maxDuration * 3n / 10n : 150n;
     if (open > c.maxDuration - spare) open = c.maxDuration - spare;
     return gn + (gn * 21n) / (turns * 20n) > cap * open;
   };
