@@ -63,13 +63,14 @@ jobs:
             -e "$(cat flop_chainscan.mjs)" | grep -q '"pieces":"ok"' || { echo "::error::flop_chainscan.mjs cannot load SDK pieces"; exit 1; }
           echo "SDK pieces for flop_chainscan.mjs: OK"
           # Bản vá nạp lúc chạy (trần phí, chờ lượt, kết nối lại miner, chờ block chốt) phải khớp mã SDK TRONG image.
+          # Chờ 3 giây: hook in từ luồng khác, thoát ngay thì có lần mất dòng xác nhận (22/12, CI đỏ oan).
           mkdir -p "$RUNNER_TEMP/hook"
           python3 -c "import sys, flop_direct as fd; sys.exit(not fd._write_sdk_hook(sys.argv[1]))" "$RUNNER_TEMP/hook"
           chmod -R a+rX "$RUNNER_TEMP/hook"
           docker run --rm -w /app --entrypoint node -v "$RUNNER_TEMP/hook:/hook:ro" \
             -e NODE_OPTIONS=--import=/hook/flop_fee_ceiling.mjs -e FLOP_MAX_FEE_MULTIPLIER=100 -e FLOP_TURN_TIMEOUT_MS=300000 \
             -e FLOP_MINER_RETRIES=3 -e FLOP_FRESH_HEAD_WAIT_MS=90000 "$IMAGE" --input-type=module \
-            -e "await import('@flop-labs/sdk')" 2>&1 | tee hook.log
+            -e "await import('@flop-labs/sdk'); await new Promise((r) => setTimeout(r, 3000))" 2>&1 | tee hook.log
           for f in '[fee-ceiling]' '[turn-timeout]' '[miner-retry] bật' '[fresh-head] bật'; do
             grep -qF -- "$f" hook.log || { echo "::error::SDK hook no longer matches the image: $f"; exit 1; }
           done
