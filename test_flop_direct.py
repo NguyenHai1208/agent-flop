@@ -5060,14 +5060,32 @@ def test_slot_watch_uses_every_offer_signed_in_one_round_without_asking_again(mo
     assert sum("vừa có chỗ" in x and "sau 30 giây canh" in x for x in logs) == 2, logs
 
 
-def test_slot_watch_drops_a_miner_that_pauses_and_never_reserves_on_an_unusable_one(monkeypatch, three_miners):
+def test_slot_watch_opens_on_a_paused_miner_that_resumes(monkeypatch, three_miners):
+    """22/12: 4 miner ưu tiên đầu bảng cùng trả "tạm dừng"; chỉ canh miner hết chỗ thì bỏ sót chúng."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    polled = []
+
+    def paused(ep):
+        fd.OFFER_STATUS[ep.rstrip("/")] = 'HTTP 503 {"error":"miner_temporarily_paused"}'
+        return []
+
+    def poll(ep):
+        polled.append(ep)
+        return [offer(miner=M2, model_hash=MH)] if "m2" in ep and polled.count(ep) == 3 else paused(ep)
+    cli, logs = MultiCLI(), []
+    step({}, cli, offers_fn=_gone, request_offer_fn=paused, watch_offer_fn=poll, log=logs.append)
+    assert cli.miners() == [M2] and any("vừa có chỗ sau 45 giây canh" in x for x in logs), logs
+
+
+def test_slot_watch_drops_a_miner_that_fails_and_never_reserves_on_an_unusable_one(monkeypatch, three_miners):
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
     polled = []
 
     def poll(ep):
         polled.append(ep)
-        fd.OFFER_STATUS[ep] = ('HTTP 503 {"error":"miner_temporarily_paused"}' if "m2" in ep
+        fd.OFFER_STATUS[ep] = ("HTTP 404" if "m2" in ep
                                else 'HTTP 503 {"error":"no free capacity for another offer"}')
         return []
     # M3: hết chỗ từ lượt trước, nhưng đang bị giữ vì phiên không rõ kết quả -> không được xin offer.
@@ -5077,7 +5095,7 @@ def test_slot_watch_drops_a_miner_that_pauses_and_never_reserves_on_an_unusable_
     step(st, cli, offers_fn=_gone, request_offer_fn=_busy_everywhere([]), watch_offer_fn=poll)
     ms = st[fd.KEY]["miners"]
     assert not cli.miners() and polled.count("https://m1.example") == 4 and polled.count("https://m2.example") == 1
-    assert not any("m3" in e for e in polled) and "tạm dừng" in ms[fd._mkey(M2)]["wait_why"]
+    assert not any("m3" in e for e in polled) and "404" in ms[fd._mkey(M2)]["wait_why"]
 
 
 def test_slot_watch_keeps_looking_past_a_miner_that_wants_more_than_the_cap(monkeypatch, three_miners):
@@ -6391,6 +6409,51 @@ console.log(JSON.stringify([await s.settleAllowed({ session: { aggregateGn: () =
     assert ("[settle-wait] bật trong" in p.stderr) == (ahead_ms is not None)
     assert ("cần kênh mở 178 block" in p.stderr) == (ahead_ms is not None)
     assert ("đủ hạn mức ở block thứ 178" in p.stderr) == want[0]
+
+
+@pytest.mark.parametrize("only", [False, True])
+def test_sdk_hook_blocks_an_open_without_an_offer(tmp_path, only):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text("""export class LongSession {
+    async planPurchase(chosen) {
+        if (chosen) {
+            return "offer";
+        }
+        else {
+            if (!this.rt.unconsented)
+                throw new Error("runtime has no unconsented open constants to price a bare open");
+            return "bare";
+        }
+    }
+}
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const s = new LongSession(); s.rt = { unconsented: {} };
+const go = (x) => s.planPurchase(x).catch((e) => e.message);
+console.log(JSON.stringify([await go(true), await go(false)]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}"}
+    if only:
+        env["FLOP_OFFER_ONLY"] = "1"
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    a, b = json.loads(p.stdout)
+    assert a == "offer" and (b == "bare") is not only
+    if only:                                          # chỉ nghỉ ngắn miner đó, không tính là lỗi
+        assert any(key in b.lower() for key, _, _ in fd.PRE_OPEN_SOFT)
+
+
+@pytest.mark.parametrize("via,want", [("offer", "1"), ("auto", None)])
+def test_multiturn_channels_are_offer_only_when_configured(monkeypatch, via, want):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_VIA", via)
+    monkeypatch.setenv("FLOP_DIRECT_ALLOW_FORCE", "on")
+    cli = LaunchCLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert cli.sessions() and all(c["env"].get("FLOP_OFFER_ONLY") == want for c in cli.sessions())
 
 
 def test_session_leaves_time_to_close_after_the_allowance_wait(monkeypatch):

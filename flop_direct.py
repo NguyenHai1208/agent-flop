@@ -742,6 +742,10 @@ SLOT_WATCH_N = 12
 SLOT_WATCH_BATCH = 4
 SLOT_WATCH_TIMEOUT = 8
 BUSY_WHY = "miner hết chỗ nhận phiên"
+PAUSED_WHY = "miner đang tạm dừng"
+# Canh cả miner tạm dừng (22/12: ~1/7 ký lại sau 7-15 phút, và đó là các miner cọc 0,99-1,15 của nhóm ưu tiên; miner "hết
+# chỗ" có chỗ lại thì phần lớn đòi 10 FLOP). Hỏi lại không tốn FLOP.
+WATCH_WHY = (BUSY_WHY, PAUSED_WHY)
 
 
 def slot_watch_sec() -> int:
@@ -776,7 +780,7 @@ def offer_refusal_wait(why: str) -> tuple:
             or "offer slots are currently leased" in w):
         return 180, BUSY_WHY
     if "temporarily_paused" in w or "paused" in w:
-        return 300, "miner đang tạm dừng"
+        return 300, PAUSED_WHY
     if w.startswith("http 404"):
         # Miner không có đường /session/offer (image cũ hoặc endpoint sai): xin lại vô ích, nghỉ lâu.
         return 6 * 3600, "miner không có đường xin offer (404)"
@@ -1857,12 +1861,16 @@ const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0
 const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
+// Không offer nào vừa (vd. hạn mức miner x thời hạn offer < một lượt đề dài) thì LongSession tự mở kênh KHÔNG cần offer:
+// miner thường không phục vụ, cọc khoá tới khi hết hạn. FLOP_DIRECT_VIA=offer thì dừng ở đó, trước khi ký.
+const OO = process.env.FLOP_OFFER_ONLY === "1";
+const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH && !SU) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU && !OO) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -1888,6 +1896,11 @@ export async function load(url, context, nextLoad) {
   if (SU && HS.test(src)) {
     src = src.replace(HS, '$1globalThis[Symbol.for("flop.settleLimit")]($2)$3globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed);\\n            $4');
     process.stderr.write("[settle-wait] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (OO && HB.test(src)) {
+    src = src.replace(HB, '$1if (true) throw new Error("no miner-signed offer fits this session; bare open is off");\\n            $2');
+    process.stderr.write("[offer-only] bật trong " + where + "\\n");
     hit = true;
   }
   if (R && HT.test(src)) {
@@ -3649,7 +3662,7 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
-_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]")     # dòng hook SDK in ra stderr
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]")     # dòng hook SDK in ra stderr
 
 
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
@@ -3682,6 +3695,8 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
         if env.get("FLOP_FRESH_HEAD_WAIT_MS", "0") != "0" and "finalized head is" in txt and not any(
                 x.startswith("[fresh-head] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
+        if env.get("FLOP_OFFER_ONLY") and chans and not any(x.startswith("[offer-only] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá chặn mở kênh không cần offer không khớp mã SDK trong image CLI")
         if env.get("FLOP_SETTLE_UNTIL_MS") and any("calibrated allowance cannot cover" in str(c.get("note")) for c in chans or []) \
                 and not any(x.startswith("[settle-wait] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ hạn mức quyết toán không khớp mã SDK trong image CLI — SDK vẫn bỏ kênh sau 600 s")
@@ -5100,7 +5115,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
                 and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x
-                and "[fresh-head]" not in x and "[catalog]" not in x and "[settle-wait]" not in x]
+                and "[fresh-head]" not in x and "[catalog]" not in x and "[settle-wait]" not in x and "[offer-only]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")
@@ -5353,7 +5368,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         got = []
         for x in rr:
             if (len(got) < SLOT_WATCH_N and x.get("endpoint") and blocked(x) == "backoff"
-                    and str(mstate(x).get("wait_why") or "") == BUSY_WHY
+                    and str(mstate(x).get("wait_why") or "") in WATCH_WHY
                     and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)):
                 got.append(x)
         return got
@@ -5385,7 +5400,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 s.pop("wait_until", None)
                 s.pop("wait_why", None)
                 free.append(k)
-            elif wait_why != BUSY_WHY:                                # vừa tạm dừng / hỏng: thôi canh miner này
+            elif wait_why not in WATCH_WHY:                           # hỏng / từ chối kiểu khác: thôi canh miner này
+                s.update(wait_until=now + wait_s, wait_why=wait_why)
+            elif wait_why != s.get("wait_why"):
                 s.update(wait_until=now + wait_s, wait_why=wait_why)
             elif busy_slots(why):
                 s["busy_slots"] = busy_slots(why)
@@ -5436,7 +5453,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if can_watch():
                     if not watch["logged"]:
                         watch["logged"] = True
-                        log(f"[direct] mọi miner tốt đều kín chỗ — canh chỗ trống {len(busy)} miner, mỗi "
+                        log(f"[direct] mọi miner tốt đều kín chỗ hoặc tạm dừng — canh chỗ trống {len(busy)} miner, mỗi "
                             f"{SLOT_WATCH_EVERY}s, tối đa {slot_watch_sec()}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy))
                     watch_round(busy)
@@ -5857,6 +5874,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0), tokens, mt_stop_sec(mt_offers))
                 # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
+                if cfg["via"] == "offer":
+                    mt_env["FLOP_OFFER_ONLY"] = "1"
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):
                     env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()
