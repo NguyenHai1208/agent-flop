@@ -4687,6 +4687,23 @@ def test_an_orphan_from_our_side_is_not_held_against_the_miner(monkeypatch, note
     assert any("do phía mình" in x for x in logs) is not blamed
 
 
+def test_late_settlement_clears_the_failure_noted_for_that_channel(monkeypatch):
+    """SDK hết chờ "miner's settlement did not finalize", miner chốt sau đó: kênh PAID thì không còn bị tính là lần hỏng."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, logs = {}, []
+    note = "cooperative close outcome unknown (timeout; the miner's settlement did not finalize); left for timeout refund"
+    step(st, LaunchCLI(state="orphaned", note=note), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    s = mst(st)
+    assert s["own_hist"] == [[NOW, 0]] and fd.own_cooldown(s, NOW + 3600)         # chưa rõ kết cục: vẫn nghỉ miner
+    s["own_hist"].insert(0, [NOW - 7200, 0])                                      # lần hỏng của kênh KHÁC phải còn
+    monkeypatch.setenv("FLOP_DIRECT_ENABLED", "off")
+    step(st, LaunchCLI(), explorer={CH: paid()}, now=NOW + 3600, log=logs.append)
+    assert mst(st)["own_hist"] == [[NOW - 7200, 0], [NOW + 3600, 1]]
+    assert any("chốt muộn" in x for x in logs), logs
+    assert fd.own_unnote_fail({}, MINER, NOW) is False and fd.own_unnote_fail(st[fd.KEY]["miners"], MINER, None) is False
+
+
 def test_multiturn_runs_launch_and_books_every_channel(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
