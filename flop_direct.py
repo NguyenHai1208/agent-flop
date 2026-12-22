@@ -2675,6 +2675,7 @@ STAB_FRESH_SEC = 300           # ngay trước khi mở: số liệu mạng củ
 STAB_RESCAN_SEC = 90
 STAB_MIN_FREE_SLOTS = 2        # kênh nhiều lượt giữ chỗ lâu: cần >= 2 chỗ trống (khi biết số chỗ của miner)           # không miner nào đạt nấc: chờ chừng này rồi quét lại MỘT lần, vẫn không có thì bỏ lượt
 STAB_REFRESH_COLD = 24          # miner CHƯA có số liệu mạng (lượt đầu / sau 6h): làm mới nhiều hơn để xếp hạng đủ
+STAB_REFRESH_PREFER = 48        # bậc đầu FLOP_DIRECT_PREFER_MINERS: làm mới TRƯỚC, tối đa chừng này mỗi lượt (~0.8 s/miner)
 STAB_MAX_AGE_SEC = 6 * 3600
 STAB_STALE_MAX_SEC = 12 * 3600     # explorer đang lỗi: dùng số liệu chụp tới chừng này, chấm "PAID gần đây" theo lúc chụp
 
@@ -5037,12 +5038,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
     if stable_select_on() and len(rr) > 1:
         import miner_stability
+        # 22/12: "cũ nhất trước" trên cả 228 miner, 8-24 miner mỗi lượt, mỗi giờ một lượt -> bậc đầu phần lớn mang số liệu cũ
+        # (agent thấy 4/33 miner đạt nấc, số liệu tươi cùng lúc là 12/33). Bậc đầu làm mới trước, phần còn lại như cũ.
+        pt = prefer_tiers()[:1]
+        in_first = {_mkey(m["miner"]) for m in rr if pt and prefer_tier(m["miner"], pt) == 0}
         stale = sorted((m for m in rr if _stab_stale(m)),
-                       key=lambda m: int((mstate(m).get("stab") or {}).get("at") or 0))
+                       key=lambda m: (_mkey(m["miner"]) not in in_first, int((mstate(m).get("stab") or {}).get("at") or 0)))
+        n_first = min(STAB_REFRESH_PREFER, sum(1 for m in stale if _mkey(m["miner"]) in in_first))
         fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
             cold = sum(1 for m in stale if _stab_net(m) is None or "r50" not in _stab_net(m))
-            for m in stale[:max(STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
+            for m in stale[:max(n_first + STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
                 if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
                     break
                 try:

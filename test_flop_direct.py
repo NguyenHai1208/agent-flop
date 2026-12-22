@@ -5892,6 +5892,28 @@ def test_stable_select_tries_first_prefer_tier_before_better_tiers(monkeypatch, 
     assert first(f"{M3[:8]} | {MINER[:8]}")[0] == M2                            # chỉ bậc đầu được đi trước
 
 
+def test_first_tier_stats_are_refreshed_before_older_miners(monkeypatch, three_miners):
+    """Bậc đầu được đọc lại trước dù miner khác có số liệu cũ hơn; miner khác vẫn có phần cập nhật của mình."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setattr(fd, "STAB_REFRESH_MAX", 1)
+    monkeypatch.setattr(fd, "STAB_REFRESH_COLD", 1)
+    import miner_stability
+    net = miner_stability.net_stats(_paid_rows(40, age=3700), NOW)
+
+    def reads(prefer):
+        monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", prefer)
+        ms = {fd._mkey(a): {"stab": {"at": NOW - age, "net": net, "read": NOW - age}}
+              for a, age in ((MINER, 4000), (M2, 9000), (M3, 8000))}
+        seen, logs = [], []
+        step({fd.KEY: {"miners": ms}}, MultiCLI(), log=lambda x: logs.append((x, list(seen))), offers_fn=_any_offer,
+             miner_history_fn=lambda a: (seen.append(a), _paid_rows(40, age=3700))[1])
+        return next(s for x, s in logs if "xếp hạng ổn định" in x)
+    assert reads("") == [M2]                                                   # như cũ: cũ nhất trước
+    assert reads(MINER[:8]) == [MINER, M2]                                     # bậc đầu trước, rồi phần của miner khác
+    monkeypatch.setattr(fd, "STAB_REFRESH_PREFER", 1)
+    assert reads(f"{MINER[:8]} {M3[:8]}") == [M3, MINER]                       # có trần mỗi lượt, cũ nhất trước
+
+
 def test_first_group_opens_cheap_and_fast_miner_first(monkeypatch, three_miners):
     """Trong nhóm ưu tiên: cọc thấp + nhanh trước cả nấc ổn định; ngoài nhóm thì không đổi."""
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
