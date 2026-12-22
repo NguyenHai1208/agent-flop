@@ -4994,7 +4994,60 @@ def test_slot_watch_retries_busy_miners_and_opens_when_one_frees(monkeypatch, th
     logs, st, cli = [], {}, MultiCLI()
     r = step(st, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
     assert cli.miners() == [M2] and r["outcome"] == "opened"
-    assert any("canh chỗ trống" in x for x in logs) and any("vừa có chỗ (trước đó 2/2) sau 30 giây canh" in x for x in logs), logs
+    assert any("canh chỗ trống" in x for x in logs) and any("vừa có chỗ (trước đó 2/2) sau 15 giây canh" in x for x in logs), logs
+
+
+def _gone(miner, mh):
+    e = RuntimeError("404")
+    e.response = type("R", (), {"status_code": 404})()
+    raise e
+
+
+def test_slot_watch_uses_every_offer_signed_in_one_round_without_asking_again(monkeypatch, three_miners):
+    """M2 và M3 cùng ký trong một vòng canh, mailbox 404: mở cả hai, không xin lại, không đụng tới miner còn kín."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    first, polled, mail = [], [], []
+
+    def busy(ep):
+        first.append(ep)
+        fd.OFFER_STATUS[ep.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+
+    def poll(ep):
+        polled.append(ep)
+        for host, m, h in (("m2", M2, MH), ("m3", M3, MH2)):
+            if host in ep and polled.count(ep) == 2:
+                return [offer(miner=m, model_hash=h)]
+        fd.OFFER_STATUS[ep] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    logs, st, cli = [], {}, MultiCLI()
+    step(st, cli, offers_fn=lambda m, h: mail.append(m) or _gone(m, h), request_offer_fn=busy, watch_offer_fn=poll,
+         log=logs.append)
+    assert sorted(cli.miners()) == sorted([M2, M3]), logs
+    assert len(first) == 3 and len(mail) == 1 and len(polled) == 6
+    assert sum("vừa có chỗ" in x and "sau 30 giây canh" in x for x in logs) == 2, logs
+
+
+def test_slot_watch_drops_a_miner_that_pauses_and_never_reserves_on_an_unusable_one(monkeypatch, three_miners):
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
+    polled = []
+
+    def poll(ep):
+        polled.append(ep)
+        fd.OFFER_STATUS[ep] = ('HTTP 503 {"error":"miner_temporarily_paused"}' if "m2" in ep
+                               else 'HTTP 503 {"error":"no free capacity for another offer"}')
+        return []
+    # M3: hết chỗ từ lượt trước, nhưng đang bị giữ vì phiên không rõ kết quả -> không được xin offer.
+    held = {"wait_until": NOW + 100, "wait_why": fd.BUSY_WHY, "unknown_until": NOW + 9999}
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(M3): held}}}
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_gone, request_offer_fn=_busy_everywhere([]), watch_offer_fn=poll)
+    ms = st[fd.KEY]["miners"]
+    assert not cli.miners() and polled.count("https://m1.example") == 4 and polled.count("https://m2.example") == 1
+    assert not any("m3" in e for e in polled) and "tạm dừng" in ms[fd._mkey(M2)]["wait_why"]
 
 
 def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
@@ -5843,17 +5896,55 @@ def test_mailbox_error_is_retried_then_skipped_for_a_while(monkeypatch):
     assert fd.read_mailbox(flaky, MINER, MH, **kw) == ("ok", [offer()])
     assert len(calls) == 3 and naps == [2, 4] and not down and not logs
 
-    def dead(miner, mh):
-        calls.append(miner)
-        e = RuntimeError("x")
-        e.response = type("R", (), {"status_code": 404})()
-        raise e
+    def dead(code):
+        def f(miner, mh):
+            calls.append(miner)
+            e = RuntimeError("x")
+            e.response = type("R", (), {"status_code": code})()
+            raise e
+        return f
     calls.clear()
-    assert fd.read_mailbox(dead, MINER, MH, **kw) == ("err", "HTTP 404") and len(calls) == 3
-    assert fd.read_mailbox(dead, MINER, MH, **kw) == ("err", "HTTP 404") and len(calls) == 3     # miner sau: không chờ lại
-    assert len(logs) == 1 and "mailbox lỗi 3 lần (HTTP 404)" in logs[0]
+    assert fd.read_mailbox(dead(503), MINER, MH, **kw) == ("err", "HTTP 503") and len(calls) == 3
+    assert fd.read_mailbox(dead(503), MINER, MH, **kw) == ("err", "HTTP 503") and len(calls) == 3   # miner sau: không chờ lại
+    assert len(logs) == 1 and "mailbox lỗi 3 lần (HTTP 503)" in logs[0]
     t[0] += fd.MAILBOX_DOWN_SEC + 1
     assert fd.read_mailbox(flaky, MINER, MH, **kw)[0] == "ok"
+    # 404 = explorer không còn API này: hỏi đúng một lần, cả lượt không hỏi nữa.
+    calls.clear(), naps.clear(), logs.clear(), down.clear()
+    assert fd.read_mailbox(dead(404), MINER, MH, **kw) == ("err", "HTTP 404")
+    t[0] += 10 * fd.MAILBOX_DOWN_SEC
+    assert fd.read_mailbox(dead(404), M2, MH, **kw) == ("err", "HTTP 404")
+    assert len(calls) == 1 and not naps and len(logs) == 1 and "chỉ xin thẳng miner" in logs[0]
+
+
+def test_poll_offers_asks_in_parallel_batches_and_stops_when_it_has_enough():
+    import threading
+    together, asked = threading.Barrier(fd.SLOT_WATCH_BATCH, timeout=10), []
+
+    def ask(ep):
+        asked.append(ep)
+        together.wait()                                   # chỉ qua được khi cả nhóm chạy CÙNG LÚC
+        if ep == "e1":
+            raise OSError("x")
+        return [offer()] if ep in ("e5", "e6") else []
+    eps = [f"e{i}" for i in range(12)]
+    got = fd.poll_offers(ask, eps, 1)
+    assert sorted(asked) == sorted(eps[:8]) and [e for e in got if got[e]] == ["e5", "e6"]
+    assert "OSError" in fd.OFFER_STATUS.pop("e1")
+
+
+def test_watch_offer_asks_once_without_waiting(monkeypatch):
+    import requests
+    seen = []
+
+    class R:
+        status_code, text = 503, '{"error":"no free capacity for another offer"}'
+
+        def json(self):
+            return {"error": "no free capacity for another offer", "retry_after_seconds": 5}
+    monkeypatch.setattr(requests, "post", lambda url, **k: seen.append(k["timeout"]) or R())
+    monkeypatch.setattr(fd.time, "sleep", lambda s: pytest.fail("không được chờ"))
+    assert fd.watch_offer("https://m9.example/") == [] and seen == [fd.SLOT_WATCH_TIMEOUT]
 
 
 @pytest.mark.parametrize("mailbox", [[], None])

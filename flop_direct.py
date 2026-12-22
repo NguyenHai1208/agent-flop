@@ -735,8 +735,12 @@ def min_miner_fee_ceiling() -> float:
 # HẾT CHỖ ("no free capacity"), không kết thúc lượt mà mỗi SLOT_WATCH_EVERY giây xin offer lại từ tối đa SLOT_WATCH_N
 # miner đó (nhóm tốt hơn trước). Xin offer là HTTP tới miner, không tốn FLOP; miner chỉ ký khi còn chỗ và offer đã ký
 # giữ chỗ cho ví (miner đếm offer chưa dùng vào số chỗ) -> không gửi giao dịch nào khi chỗ đã bị lấy.
-SLOT_WATCH_EVERY = 30
-SLOT_WATCH_N = 5
+# Hỏi song song từng nhóm SLOT_WATCH_BATCH miner theo thứ tự ưu tiên, dừng khi đủ offer cho số phiên còn mở được (offer
+# đã ký mà không dùng vẫn chiếm chỗ của miner tới khi hết hạn).
+SLOT_WATCH_EVERY = 15
+SLOT_WATCH_N = 12
+SLOT_WATCH_BATCH = 4
+SLOT_WATCH_TIMEOUT = 8
 BUSY_WHY = "miner hết chỗ nhận phiên"
 
 
@@ -796,6 +800,11 @@ def read_mailbox(offers_fn, miner, model_hash, *, down=None, clock=time.time, lo
         except Exception as e:
             code = getattr(getattr(e, "response", None), "status_code", None)
             why = f"HTTP {code}" if code else type(e).__name__
+            if code in (404, 410):
+                # Explorer không có API này (FLOPScan gỡ từ 03/12): thử lại vô ích. Lượt sau hỏi lại một lần, có thì dùng.
+                down.update(until=float("inf"), why=why)
+                log(f"[direct] mailbox không có trên explorer ({why}) — lượt này chỉ xin thẳng miner")
+                return "err", why
         if i < MAILBOX_TRIES - 1:
             _sleep(MAILBOX_RETRY_SEC * (i + 1))
     down.update(until=clock() + MAILBOX_DOWN_SEC, why=why)
@@ -3065,7 +3074,7 @@ def _offer_busy_retry_after(r):
     return ra if ra is not None and 0 <= ra <= OFFER_BUSY_RETRY_MAX_SEC else None
 
 
-def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> list:
+def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None, retries: int = OFFER_BUSY_RETRIES) -> list:
     """[dòng offer] miner vừa ký ({"offer": {...}, "minerSignature": ...}), [] khi miner không cấp (404/401/402/503…).
     Miner hết chỗ mà hẹn lại vài giây -> chờ đúng hẹn rồi xin lại (tối đa OFFER_BUSY_RETRIES lần).
     Không ký gì, không mở kênh, không tốn FLOP."""
@@ -3074,10 +3083,10 @@ def request_offer(endpoint: str, post=None, timeout: int = 15, sleep=None) -> li
         post = requests.post
     if sleep is None:
         sleep = time.sleep
-    for _i in range(OFFER_BUSY_RETRIES + 1):
+    for _i in range(retries + 1):
         r = post(str(endpoint).rstrip("/") + "/session/offer", data=b"", timeout=timeout, allow_redirects=False,
                  headers={"User-Agent": "agent-flop-direct/1"})
-        ra = _offer_busy_retry_after(r) if _i < OFFER_BUSY_RETRIES else None
+        ra = _offer_busy_retry_after(r) if _i < retries else None
         if ra is None:
             break
         sleep(max(1.0, ra))
@@ -3116,6 +3125,33 @@ def offer_asks() -> int:
 def _offer_nonce(row) -> str:
     o = row.get("offer") if isinstance(row, dict) else None
     return str(o.get("nonce")) if isinstance(o, dict) and o.get("nonce") is not None else ""
+
+
+def watch_offer(endpoint: str) -> list:
+    """request_offer cho lúc canh chỗ: một lần, chờ ngắn — vòng canh sau sẽ hỏi lại."""
+    return request_offer(endpoint, timeout=SLOT_WATCH_TIMEOUT, retries=0)
+
+
+def poll_offers(ask, endpoints, need: int = 1) -> dict:
+    """{endpoint: [offer]} — hỏi song song từng nhóm SLOT_WATCH_BATCH endpoint, dừng khi đã có `need` miner ký. Endpoint
+    chưa hỏi tới thì không có trong kết quả; lý do không ký nằm ở OFFER_STATUS."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(ep):
+        OFFER_STATUS.pop(ep, None)
+        try:
+            return list(ask(ep) or [])
+        except Exception as e:
+            OFFER_STATUS[ep] = f"lỗi kết nối {type(e).__name__}"
+            return []
+    out = {}
+    with ThreadPoolExecutor(max_workers=SLOT_WATCH_BATCH) as ex:
+        for i in range(0, len(endpoints), SLOT_WATCH_BATCH):
+            part = endpoints[i:i + SLOT_WATCH_BATCH]
+            out.update(zip(part, ex.map(one, part)))
+            if sum(1 for v in out.values() if v) >= need:
+                break
+    return out
 
 
 def ask_offers(request_offer_fn, endpoint, *, n=None, log=print, miner="") -> list:
@@ -3736,7 +3772,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
-             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, fee_mult_fn=None,
+             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
              tick_fn=None, catalog_fn=None, focus=None, miner_history_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
@@ -4373,7 +4409,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         mm = re.match(r"(\d+)/(\d+)$", str(mstate(m).get("busy_slots") or ""))
         busy_n = net.get("open_now")
         if mm and isinstance(busy_n, int) and int(mm.group(2)) - busy_n < STAB_MIN_FREE_SLOTS:
-            mstate(m).update(wait_until=now + SLOT_WATCH_EVERY * 4, wait_why="chỉ còn ít chỗ")
+            mstate(m).update(wait_until=now + 120, wait_why="chỉ còn ít chỗ")
             return (f"chỉ còn {max(0, int(mm.group(2)) - busy_n)} chỗ ({busy_n} kênh đang mở / {mm.group(2)} chỗ) — "
                     f"kênh {mt_turns()} lượt cần ít nhất {STAB_MIN_FREE_SLOTS} chỗ trống")
         return ""
@@ -5209,12 +5245,58 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 pass
         return stop
 
-    watch = {"spent": 0, "keys": [], "logged": False, "extra": 0}   # canh chỗ trống (slot_watch_sec)
+    # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
+    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}}
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
+    def fit(x) -> bool:
+        """Ngoài chuyện hết chỗ, miner có dùng được không (nhớ trong lượt): không xin offer — tức giữ chỗ — rồi bỏ."""
+        k = _mkey(x["miner"])
+        if k not in watch["fit"]:
+            s = mstate(x)
+            wu = s.pop("wait_until", None)
+            try:
+                watch["fit"][k] = not blocked(x)
+            finally:
+                s["wait_until"] = wu
+        return watch["fit"][k]
+
     def busy_list():
-        return [x for x in rr if blocked(x) == "backoff" and str(mstate(x).get("wait_why") or "") == BUSY_WHY
-                and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights)][:SLOT_WATCH_N]
+        got = []
+        for x in rr:
+            if (len(got) < SLOT_WATCH_N and x.get("endpoint") and blocked(x) == "backoff"
+                    and str(mstate(x).get("wait_why") or "") == BUSY_WHY
+                    and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)):
+                got.append(x)
+        return got
+
+    def watch_round(busy):
+        """Một vòng canh: chờ rồi hỏi lại các miner `busy`; miner ký thì thả ra cho vòng chính mở phiên."""
+        t0 = clock()
+        _sleep(SLOT_WATCH_EVERY)
+        eps = {str(x["endpoint"]).rstrip("/"): x for x in busy}
+        need = max(1, min(cfg["per_run"] - out["opened"], cfg["parallel"]) - len(flights))
+        got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need)
+        watch["spent"] += max(SLOT_WATCH_EVERY, int(clock() - t0))
+        mailbox = clock() >= float(mail_down.get("until") or 0)       # mailbox còn sống: miner hết offer vẫn xét ở đó
+        free = []
+        for ep, rows in got.items():
+            x, k, why = eps[ep], _mkey(eps[ep]["miner"]), OFFER_STATUS.get(ep) or ""
+            s = mstate(x)
+            wait_s, wait_why = offer_refusal_wait(why)
+            if rows or (mailbox and not offer_declined(why)):
+                asked[k] = rows
+                offer_cache.pop(k, None)
+                s.pop("wait_until", None)
+                s.pop("wait_why", None)
+                free.append(k)
+            elif wait_why != BUSY_WHY:                                # vừa tạm dừng / hỏng: thôi canh miner này
+                s.update(wait_until=now + wait_s, wait_why=wait_why)
+            elif busy_slots(why):
+                s["busy_slots"] = busy_slots(why)
+        watch["ready"] = free
+        watch["keys"] = free or [_mkey(x["miner"]) for x in busy]
+        watch["extra"] += len(free)
 
     def need_sec():
         """Thời gian một phiên cần từ lúc này: nhiều lượt = cả mt_session_timeout (dài hơn cfg["timeout"]) + nạp keystore."""
@@ -5262,16 +5344,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         log(f"[direct] mọi miner tốt đều kín chỗ — canh chỗ trống {len(busy)} miner, mỗi "
                             f"{SLOT_WATCH_EVERY}s, tối đa {slot_watch_sec()}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy))
-                    _sleep(SLOT_WATCH_EVERY)
-                    watch["spent"] += SLOT_WATCH_EVERY
-                    watch["keys"] = [_mkey(x["miner"]) for x in busy]
-                    watch["extra"] += len(busy)
-                    for x in busy:
-                        kx = _mkey(x["miner"])
-                        mstate(x).pop("wait_until", None)
-                        mstate(x).pop("wait_why", None)
-                        offer_cache.pop(kx, None)
-                        asked.pop(kx, None)
+                    watch_round(busy)
                     continue
                 if (stable_select_on() and not rescan["done"] and not out["opened"] and not flights
                         and miner_history_fn is not None and not _explorer["down"]
@@ -5369,7 +5442,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             ns = str(mstate(m).pop("busy_slots", "") or "")
                             log(f"[direct] miner {m['miner'][:8]}… vừa có chỗ" + (f" (trước đó {ns})" if ns else "")
                                 + f" sau {watch['spent']} giây canh — mở ngay")
-                            watch["keys"] = []
+                            watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
                         note_offer_min(mstate(m), _flop(o0.get("minEscrow")), now)
                         log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
@@ -5381,7 +5454,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     if kind == "ok" and not rows and offer_refusal_wait(direct_why)[1] == BUSY_WHY:
                         kind, rows = "err", "miner hết offer, mailbox trống"       # vẫn là "hết chỗ": nghỉ ngắn, canh chỗ
                     if kind == "ok" and rows and request_offer_fn is not None:
-                        watch["keys"] = [] if k in watch["keys"] else watch["keys"]
+                        if k in watch["keys"]:
+                            watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
                         log(f"[direct] miner {m['miner'][:8]}… dùng mailbox dự phòng ({len(rows)} offer) — xin thẳng không được"
                             + (f": {direct_why}" if direct_why else ""))
                 if kind == "err":

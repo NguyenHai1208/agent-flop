@@ -6363,7 +6363,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
             miner_history_fn=miner_history,
-            miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer,
+            miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer, watch_offer_fn=flop_direct.watch_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
