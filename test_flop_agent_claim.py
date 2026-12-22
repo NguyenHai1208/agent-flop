@@ -457,6 +457,52 @@ def test_receipt_stays_out_of_the_public_kv_record(monkeypatch, tmp_path):
     assert ac.CLAIM_RECEIPT_KEY not in ac.DURABLE_STATE_KEYS        # không mirror lên KV công khai
 
 
+def _bg_setup(monkeypatch, tmp_path, step):
+    import agent_cron as ac
+    import flop_gateway
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "on")
+    monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(flop_gateway, "wallet_key", lambda pk: KEY)
+    monkeypatch.setattr(flop_gateway, "wallet_address", lambda wk: ADDR)
+    monkeypatch.setattr(ac, "_telegram_send", lambda *a, **k: None)
+    monkeypatch.setattr(ac, "_CLAIM_BG", {})
+    monkeypatch.setattr(fac, "run_step", step)
+    return ac
+
+
+def test_background_claim_leaves_the_main_thread_free_and_writes_state_only_on_poll(monkeypatch, tmp_path):
+    """22/12: đợt xin 15 x 20 s chạy ở luồng chính -> phiên đã xong phải chờ hết đợt, đầu lượt thì chưa mở được phiên."""
+    import threading
+    go, calls = threading.Event(), []
+
+    def slow(rec, *a, **kw):
+        calls.append(threading.current_thread() is threading.main_thread())
+        assert go.wait(5)
+        return {**rec, "wallet": ADDR, "receipt": "r9", "at": 1}, "retry:503:faucet_busy:burst15", None
+
+    ac = _bg_setup(monkeypatch, tmp_path, slow)
+    st = {fac.KEY: {"wallet": ADDR}}
+    assert ac.claim_bg_poll(st) is None and ac.claim_bg_poll(st, wait=True) is None      # chưa có đợt nào
+    assert ac.claim_bg_start(st, KEY) == "started" and ac.claim_bg_start(st, KEY) == "running"
+    assert ac.claim_bg_poll(st) is None and st == {fac.KEY: {"wallet": ADDR}}             # đang xin: state chưa bị đụng
+    go.set()
+    assert ac.claim_bg_poll(st, wait=True) == "retry:503:faucet_busy:burst15"
+    assert calls == [False] and st[fac.KEY]["at"] == 1 and st[ac.CLAIM_RECEIPT_KEY] == {"receipt": "r9"}
+    assert ac.load_state()[fac.KEY]["at"] == 1
+    assert ac.claim_bg_start(st, KEY) == "started" and ac.claim_bg_poll(st, wait=True)     # đợt sau chạy được
+
+
+def test_background_claim_error_is_reported_and_does_not_block_the_next_one(monkeypatch, tmp_path, capsys):
+    def boom(*a, **kw):
+        raise ValueError("x")
+    ac = _bg_setup(monkeypatch, tmp_path, boom)
+    st = {}
+    assert ac.claim_bg_start(st, KEY) == "started" and ac.claim_bg_poll(st, wait=True) == "error"
+    assert "ValueError" in capsys.readouterr().out and st == {} and not ac._CLAIM_BG
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "off")
+    assert ac.claim_bg_start(st, KEY) == "off" and not ac._CLAIM_BG
+
+
 def test_old_24h_schedule_is_skipped_once_the_grant_was_spent():
     rec = {"wallet": ADDR, "last_outcome": "claimed", "last_ok_ts": int(NOW) - 3600, "next_ts": int(NOW) + 80000}
     ok = (200, {"success": True, "amount": 17, "txHash": "0x9"}, None)

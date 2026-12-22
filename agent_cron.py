@@ -6,6 +6,7 @@ import json
 import base64
 import hashlib
 import random
+import threading
 import unicodedata
 from urllib.parse import quote
 import requests
@@ -3814,6 +3815,14 @@ MID_CLAIM_SEC = 60    # giữa lượt mua trực tiếp: gọi bước faucet t
 def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
     """(GATED FLOP_FAUCET_AGENT_CLAIM) Nhận 10 FLOP testnet/ngày qua làn agent của faucet, ký bằng khoá ví (DID).
     Không ghi sổ cái; chỉ lưu lịch sử claim (bền qua KV) và báo Telegram khi nhận / khi bị từ chối lần đầu."""
+    job = _claim_prepare(state, private_key, now)
+    if isinstance(job, str):
+        return job
+    return _claim_finish(state, _claim_network(job))
+
+
+def _claim_prepare(state: dict, private_key, now: float = None):
+    """Phần đọc state của bước faucet (luồng chính) -> hàm gọi mạng không đụng tới state, hoặc outcome nếu không xin."""
     import flop_agent_claim as fac
     if not fac.enabled():
         return "off"
@@ -3836,10 +3845,29 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
                     spent = float(_tm.direct_spent_since(int(rec_in["last_ok_ts"])))
             except Exception:
                 spent = None                       # không đọc được sổ -> theo lịch hẹn, faucet tự kiểm chi
-        rec, outcome, alert = fac.run_step(rec_in, wk, addr, time.time() if now is None else now,
-                                           _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
-                                           sleep=time.sleep if now is None else None, http_status=_claim_http_status,
-                                           spent_since=spent)
+        return lambda: fac.run_step(rec_in, wk, addr, time.time() if now is None else now,
+                                    _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
+                                    sleep=time.sleep if now is None else None, http_status=_claim_http_status,
+                                    spent_since=spent)
+    except Exception as e:
+        print(f"[claim] bỏ qua ({type(e).__name__}: {str(e)[:100]})")
+        return "error"
+
+
+def _claim_network(job):
+    try:
+        return job()
+    except Exception as e:                       # báo ở luồng chính (_claim_finish), như khi chạy tuần tự
+        return e
+
+
+def _claim_finish(state: dict, res) -> str:
+    """Phần ghi state của bước faucet (chỉ gọi ở luồng chính). `res` = kết quả của _claim_network."""
+    import flop_agent_claim as fac
+    try:
+        if isinstance(res, Exception):
+            raise res
+        rec, outcome, alert = res
         if outcome in ("wait", "wait-slot"):
             return outcome
         print(f"[claim] faucet testnet: {outcome}")
@@ -3853,6 +3881,40 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
     except Exception as e:
         print(f"[claim] bỏ qua ({type(e).__name__}: {str(e)[:100]})")
         return "error"
+
+
+# Một đợt xin faucet dài ~5 phút (15 lần x 20 s). Trước 22/12 đợt chạy ở luồng chính: đầu lượt thì bước mở phiên phải chờ,
+# giữa lượt thì phiên đã xong nằm chờ. Giờ đợt chạy nền, nhịp gửi giữ nguyên; luồng nền chỉ gọi mạng, state do luồng chính
+# đọc trước và ghi sau. Mỗi lúc chỉ một đợt.
+_CLAIM_BG = {}
+
+
+def claim_bg_start(state: dict, private_key) -> str:
+    """Bắt đầu một bước faucet ở nền. "started" | "running" | outcome (tắt / chưa có ví / lỗi)."""
+    if _CLAIM_BG:
+        return "running"
+    job = _claim_prepare(state, private_key)
+    if isinstance(job, str):
+        return job
+    box = {}
+    t = threading.Thread(target=lambda: box.update(res=_claim_network(job)), daemon=True)
+    _CLAIM_BG.update(thread=t, box=box)
+    t.start()
+    return "started"
+
+
+def claim_bg_poll(state: dict, wait: bool = False):
+    """Ghi kết quả đợt xin nền nếu đã xong (`wait`: chờ cho xong) -> outcome | None (chưa xong / không có đợt nào)."""
+    t = _CLAIM_BG.get("thread")
+    if t is None:
+        return None
+    if wait:
+        t.join()
+    elif t.is_alive():
+        return None
+    res = _CLAIM_BG["box"].get("res", RuntimeError("luồng xin faucet dừng giữa chừng"))
+    _CLAIM_BG.clear()
+    return _claim_finish(state, res)
 
 
 FAUCET_WAIT_MAX = 2 * 86400            # chu kỳ faucet thật = 24h; hẹn xa hơn 2 ngày là rác
@@ -6313,13 +6375,17 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
 
         def mid_claim():
             # Lượt chờ phiên dài (tới ~50 phút) chặn các lượt 5 phút -> faucet chỉ được xin ~1 lần/giờ. Giữa lượt: thử xin
-            # theo nhịp của bước faucet (tự đợi đủ 20 phút giữa các đợt; tối đa 1 lần gọi mỗi MID_CLAIM_SEC).
-            if not testnet or time.time() - _mid_claim["at"] < MID_CLAIM_SEC:
+            # theo nhịp của bước faucet (tự đợi đủ 20 phút giữa các đợt; tối đa 1 lần gọi mỗi MID_CLAIM_SEC). Chạy nền:
+            # phiên xong giữa đợt vẫn được xử lý ngay.
+            if not testnet:
+                return
+            out = claim_bg_poll(state)
+            if out not in (None, "wait", "wait-slot", "off"):
+                print(f"[direct] giữa lượt: xin faucet -> {out}")
+            if time.time() - _mid_claim["at"] < MID_CLAIM_SEC:
                 return
             _mid_claim["at"] = time.time()
-            out = testnet_claim_step(state, private_key)
-            if out not in ("wait", "wait-slot", "off"):
-                print(f"[direct] giữa lượt: xin faucet -> {out}")
+            claim_bg_start(state, private_key)
 
         _cat = {}
 
@@ -7061,7 +7127,7 @@ def main():
         print(f"[sim-credit] bỏ qua ({str(e)[:80]})")
 
     faucet_status = faucet_step(state, private_key, did)
-    testnet_claim_step(state, private_key)
+    claim_bg_start(state, private_key)            # chạy nền; kết quả ghi giữa bước direct hoặc ngay sau nó
 
     # 3a9) (Tùy chọn, GATED) MUA PHIÊN INFERENCE từ thợ đào FLOP — đường "spend-to-earn" theo
     #      bản nháp FLOP (post session request -> PoUI -> settle). Testnet: đường gateway.
@@ -7252,6 +7318,7 @@ def main():
     # 3a9a) (Tùy chọn, GATED) MUA TRỰC TIẾP từ một miner — kênh đứng tên CHÍNH ví agent (flop_direct).
     #       Mặc định TẮT (FLOP_DIRECT_ENABLED). Độc lập với đường gateway ở trên.
     direct_status = direct_session_step(state, private_key, now)
+    claim_bg_poll(state, wait=True)               # đợt xin còn dở (tối đa ~5 phút): chờ xong rồi mới lưu state
     direct_watchdog_step(state, now)
 
     # 3a9b) Bộ canh CHI THẬT (chỉ testnet): N run liền không có phiên spent_onchain -> Telegram.

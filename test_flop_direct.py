@@ -4204,6 +4204,45 @@ def test_attempt_list_from_a_killed_parallel_run_marks_both_miners():
     assert sum("NGẮT giữa phiên" in a for a in alerts) == 2
 
 
+def test_mid_run_does_not_reread_channels_when_recovery_is_off(monkeypatch, three_miners):
+    """FLOP_DIRECT_RECOVER=0: giữa lượt không đọc lại kênh treo (không gửi gì được), bước tick (faucet) vẫn chạy."""
+    import threading
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER", "0")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setattr(fd, "MID_RECOVER_POLL_SEC", 0.01)
+    ticks, enough = [], threading.Event()
+
+    def tick():
+        ticks.append(1)
+        if len(ticks) >= 20:
+            enough.set()
+
+    class Par(MultiCLI):
+        reads = []
+
+        def __call__(self, cmd, env, timeout):
+            if "--entrypoint" in cmd:
+                self.reads.append(env.get("FLOP_RECOVER_CHANNELS"))
+                return 0, json.dumps({"done": True}), ""
+            if "session" in cmd:
+                assert enough.wait(5)
+            return super().__call__(cmd, env, timeout)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "2")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "2")
+    t = [1000.0]
+
+    def clock():
+        t[0] += 60
+        return t[0]
+    st = {fd.KEY: {"pending": [{"channel": "0x" + "ab" * 32, "ts": NOW - 3000, "network": "testnet", "miner": M3,
+                                "max_flop": "12", "error": "quá 2820s", "rec_at": NOW}]}}
+    cli = Par()
+    r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2),
+             prompts=["Q one?", "Q two?"], clock=clock, tick_fn=tick)
+    assert r["opened"] == 2 and len(ticks) >= 20 and cli.reads == []
+
+
 def test_parallel_wait_recovers_expired_channel_mid_run(monkeypatch, three_miners):
     """Lượt song song dài không còn giữ cọc kênh treo khác: trong lúc chờ, agent thử timeout kênh đã quá hạn."""
     import threading

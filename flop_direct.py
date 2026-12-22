@@ -5494,6 +5494,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 tick_fn()
             except Exception as e:
                 log(f"[direct] giữa lượt: tick lỗi ({type(e).__name__})")
+        if not recover_send_on():
+            return        # tắt lấy lại cọc: đọc lại cũng không gửi gì; đầu mỗi lượt vẫn đọc trạng thái các kênh này
         t = clock()
         if mid["at"] is None:
             mid["at"] = t                                             # lần đầu: chờ đủ MID_RECOVER_SEC (cho giao dịch mở xong)
@@ -5502,7 +5504,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return
         mid["at"] = t
         tnow = now + int(t - mid["t0"])
-        cand = [p["channel"] for p in (g.get("pending") or [])
+        cand = [p["channel"] for p in sorted(g.get("pending") or [], key=lambda p: int(p.get("rec_at") or 0))   # lâu chưa thử trước
                 if p.get("channel") and not p.get("force") and not p.get("rec_tx") and not p.get("chain_final")
                 and tnow - int(p.get("ts") or tnow) >= RECOVER_FIRST_SEC
                 and tnow - int(p.get("rec_at") or 0) >= MID_RECOVER_SEC
