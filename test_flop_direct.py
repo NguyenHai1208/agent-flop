@@ -4702,6 +4702,58 @@ def test_multiturn_no_channel_is_a_clean_refusal_and_catalog_flake_retries(monke
     assert r["outcome"] != "opened" and not st[fd.KEY].get("pending")
 
 
+@pytest.mark.parametrize("msg", ["the live model catalog is malformed",
+                                 "the live model catalog at https://gw.example/v1/models answered HTTP 503"])
+def test_broken_gateway_catalog_is_retried_and_never_blamed_on_the_miner(monkeypatch, msg):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    cli = LaunchCLI(fail_first=msg)
+    assert step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)])["outcome"] == "opened" and len(cli.sessions()) == 2
+
+    class Down(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            self.fail_first = msg
+            return super().__call__(cmd, env, timeout)
+    logs, st, cli = [], {}, Down()
+    r = step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], log=logs.append)
+    g = st[fd.KEY]
+    m = g["miners"][fd._mkey(MINER)]
+    assert r["outcome"] == "catalog_down" and len(cli.sessions()) == 4, logs        # 1 lần + 3 lần thử lại
+    assert not g.get("pending") and not float(g["day"]["escrow"]) and g["wait_until"] == NOW + fd.CATALOG_BACKOFF_SEC
+    assert not m.get("fail_streak") and not m.get("wait_until") and not m.get("own_fail"), m
+    assert any("không phạt miner" in x for x in logs)
+
+
+def test_sdk_hook_reloads_a_truncated_gateway_catalog(tmp_path):
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    js = tmp_path / "t.mjs"
+    js.write_text('''import http from "node:http";
+const good = JSON.stringify({ data: [{ id: "m" }] });
+let plan = [], hits = 0;
+const srv = http.createServer((q, r) => {
+  hits++; const p = plan.shift() ?? "ok";
+  if (p === "ok") return r.end(good);
+  if (p === "cut") { r.writeHead(200, { "content-length": 999 }); r.write(good.slice(0, 9)); return setTimeout(() => r.destroy(), 20); }
+  r.writeHead(p).end("no");
+}).listen(0, "127.0.0.1", async () => {
+  const out = [];
+  for (const [path, c] of [["/v1/models", ["cut", 503]], ["/v1/models", [404]], ["/v1/models", [502, 502, 502, 502]], ["/other", [503]]]) {
+    plan = [...c]; hits = 0;
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}${path}`, { signal: AbortSignal.timeout(20000) });
+    out.push([r.status, hits, r.ok ? (await r.json()).data.length : 0]);
+  }
+  console.log(JSON.stringify(out)); process.exit(0);
+});
+''')
+    r = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", str(js)], capture_output=True, text=True, timeout=60,
+                       env={"PATH": os.environ["PATH"], "FLOP_MT_GUARD": "1", "FLOP_CATALOG_RETRY_MS": "10"})
+    assert json.loads(r.stdout) == [[200, 3, 1], [404, 1, 0], [502, 4, 0], [503, 1, 0]], r.stderr
+    assert r.stderr.count("tải lại 1/3") == 2 and "nội dung hỏng" in r.stderr
+
+
 @pytest.mark.parametrize("msg,hold", [
     ("FLOP turn failed: no miner-signed offer or pinned enclave key to bind a bare open", 15 * 60),
     ("FLOP turn failed: info proof refused: HTTP 502", 15 * 60),

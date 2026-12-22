@@ -1613,6 +1613,37 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     n += 1;
     process.stderr.write("[mt-guard] bỏ qua lỗi không bắt #" + n + ": " + String((e && e.message) || e).slice(0, 200) + "\\n");
   });
+  // Danh mục model của gateway (GET /v1/models, đọc TRƯỚC khi có kênh): SDK cho 20 s tính cả lúc tải nội dung, nội dung tới
+  // chậm / bị cắt / là trang lỗi đều thành "the live model catalog is malformed" và mất phiên (22/12: 3 phiên). Tải đủ, kiểm
+  // đúng dạng rồi mới đưa cho SDK; hỏng thì tải lại, mỗi lần 20 s riêng. Hết lần thử: SDK tự báo lỗi như cũ.
+  const rawFetch = globalThis.fetch;
+  const PAUSE = Number(process.env.FLOP_CATALOG_RETRY_MS) || 3000;
+  globalThis.fetch = async (input, init) => {
+    let path = "";
+    try { path = new URL(typeof input === "string" ? input : input.url ?? String(input)).pathname; } catch { /* không phải URL */ }
+    if (path !== "/v1/models" || (init?.method ?? "GET") !== "GET") return rawFetch(input, init);
+    for (let i = 0; ; i++) {
+      let res, err, text = "", why = "";
+      const t0 = Date.now();
+      try {
+        res = await rawFetch(input, { ...init, signal: AbortSignal.timeout(20000) });
+        text = await res.text();
+        if (!res.ok) why = "HTTP " + res.status;
+        else if (!Array.isArray(JSON.parse(text)?.data)) why = "thiếu danh sách model";
+      } catch (e) {
+        err = e;
+        why = res ? "nội dung hỏng (" + String(e?.name) + ")" : "không tải được (" + String(e?.cause?.code || e?.name) + ")";
+      }
+      const gone = res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+      if (why) process.stderr.write("[catalog] danh mục gateway lỗi: " + why + ", " + text.length + " ký tự, " + (Date.now() - t0)
+        + " ms" + (i < 3 && !gone ? " — tải lại " + (i + 1) + "/3" : " — thôi") + "\\n");
+      if (!why || i >= 3 || gone) {
+        if (!res) throw err;
+        return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
+      }
+      await new Promise((r) => setTimeout(r, PAUSE * (i + 1)));
+    }
+  };
 }
 const FRESH = Math.min(180000, Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "0").replace(/[^0-9]/g, "")) || 0);
 if (FRESH > 0) {
@@ -3200,7 +3231,11 @@ def _fee_refused(rc, so, se) -> bool:
 # /v1/chat/completions), xong thì CLI đóng kênh hợp tác. Id kênh đọc từ journal của SDK trong thư mục tạm.
 MT_AGENT_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "mt_agent.mjs")
 MT_CLOSE_MARGIN_SEC = 600            # đóng kênh + settle sau lượt cuối
-_MT_CATALOG_FLAKY = ("no unique price for miner", "/v1/models right now", "could not read the live model catalog")
+# Danh mục của gateway hỏng (đọc không được, sai dạng, HTTP lỗi): không miner nào có lỗi, và chưa có kênh nào.
+_CATALOG_DOWN = ("could not read the live model catalog", "the live model catalog is malformed",
+                 "the live model catalog at ", "/v1/models right now")
+CATALOG_BACKOFF_SEC = 120
+_MT_CATALOG_FLAKY = ("no unique price for miner", *_CATALOG_DOWN)
 
 
 def multiturn_on() -> bool:
@@ -3427,7 +3462,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["turn_error"] = str(err)[:800]
         return 0, json.dumps(res), se
     tail = [x.strip() for x in (se or "").splitlines() + (so or "").splitlines()
-            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith(("[miner-retry]", "[fresh-head]"))]
+            if x.strip() and not (x.strip().startswith("{") and '"mt"' in x) and not x.strip().startswith(("[miner-retry]", "[fresh-head]", "[catalog]"))]
     msg = str(err or "") or (tail[-1] if tail else f"launch exit {rc}")
     cli_err = next((x for x in reversed(tail) if x.startswith("Error:")), "")
     if cli_err:
@@ -3511,13 +3546,13 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             last_try = 1 if "not admitted for this model" in txt else 3
             if chans or rc is None or not any(x in txt for x in _MT_CATALOG_FLAKY) or i >= last_try or left < 600:
                 break
-            log("[direct] catalog gateway chập chờn (thiếu model/giá miner) — thử lại sau 10 s")
+            log("[direct] catalog gateway chập chờn (hỏng, thiếu model hoặc giá miner) — thử lại sau 10 s")
             _sleep(10)
         for line in f"{so or ''}\n{se or ''}".splitlines():
             x = line.strip()
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
-        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(("[miner-retry]", "[fresh-head]"))]
+        retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(("[miner-retry]", "[fresh-head]", "[catalog]"))]
         for x in [x for x in retry if " bật trong " not in x][:12]:
             log(f"[direct] {x[:300]}")
         if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(
@@ -4923,7 +4958,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
                 and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x
-                and "[fresh-head]" not in x]
+                and "[fresh-head]" not in x and "[catalog]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")
@@ -5015,6 +5050,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"{m['miner'][:8]}…")
             last = ("rpc_down", msg)
             return "break"                                  # miner kế cũng dùng cùng RPC: thử lại cả lượt sau
+        if refused and not has_ch and any(x in low for x in _CATALOG_DOWN):
+            g.update(wait_until=now + CATALOG_BACKOFF_SEC, wait_why="gateway catalog unavailable")
+            log(f"[direct] danh mục model của gateway hỏng ({msg[:110]}) — chưa mở kênh, không mất cọc, không phạt miner "
+                f"{m['miner'][:8]}…; nghỉ chung {CATALOG_BACKOFF_SEC // 60} phút")
+            last = ("catalog_down", msg)
+            return "break"                                  # miner kế cũng đọc cùng danh mục
         if not has_ch and any(x in low for x in _AGENT_REQ_REFUSED):
             # Proxy cục bộ của `flop launch` từ chối YÊU CẦU của agent (vd. xin quá số token model cho phép) trước khi
             # có kênh: lỗi cấu hình của mình, không phải miner — không phạt miner, nghỉ chung một lúc.
