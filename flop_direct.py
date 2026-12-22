@@ -3097,8 +3097,9 @@ def mt_session_timeout(rpc_s: int) -> int:
 
 
 def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int, indexer: str, name: str) -> list:
-    return base + ["--network", network, *cli_rpc_args(), "--keystore", ks, "--password-env", PASSWORD_ENV,
-                   "launch", "claude", "--pay", "wallet", "--agent-name", name, "--miner", m["miner"],
+    # Thiếu --rpc-timeout thì SDK chỉ chờ kết nối RPC 10 s (22/12).
+    return base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_timeout_ms()), "--keystore", ks,
+                   "--password-env", PASSWORD_ENV, "launch", "claude", "--pay", "wallet", "--agent-name", name, "--miner", m["miner"],
                    "--endpoint", m["endpoint"], "--model", m["model"], "--budget-flop", max_flop,
                    "--max-channel-flop", max_flop, "--top-up-flop", max_flop, "--max-tokens", str(tokens),
                    "--indexer", indexer]

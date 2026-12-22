@@ -5906,3 +5906,14 @@ def test_child_agent_talks_to_the_local_proxy(tmp_path):
     assert ev[-1]["turns"] == 2 and "turn 3: HTTP 422" in ev[-1]["error"] and "turn_failed" in ev[-1]["error"]
     assert seen[0][:2] == ("/v1/chat/completions", "Bearer tok") and seen[0][2]["max_tokens"] == 64
     assert any("đáp" in m["content"] for m in seen[1][2]["messages"])
+
+
+def test_multiturn_launch_passes_the_rpc_timeout_as_a_global_option(monkeypatch):
+    def cmd():
+        return fd.mt_command(["flop"], "ks", "testnet", {"miner": MINER, "endpoint": "https://m", "model": "x"},
+                             "1", 64, "http://i", "mt-1")
+    c = cmd()
+    i = c.index("--rpc-timeout")
+    assert c[i + 1] == "60000" and i < c.index("launch")          # tuỳ chọn chung của CLI: đứng trước lệnh con
+    monkeypatch.setenv("FLOP_DIRECT_RPC_TIMEOUT_MS", "90000")
+    assert "90000" in cmd()
