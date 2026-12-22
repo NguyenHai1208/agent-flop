@@ -3937,13 +3937,13 @@ def test_a_miner_that_switched_model_is_used_with_its_new_model(monkeypatch, thr
 
     def ready(m):
         asked.append((m["miner"], m["model"]))
-        if m["miner"] == MINER and m["model"] != "Qwen/Qwen3-14B":
+        if m["miner"] == MINER and m["model"].lower() != "qwen/qwen3-14b":
             return fd.MODEL_SWITCH_PREFIX + "Qwen/Qwen3-14B"
         return ""
     r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), ready_fn=ready, log=logs.append)
     assert r["outcome"] == "opened" and cli.miners() == [MINER]
-    assert cli.sessions()[0]["cmd"][cli.sessions()[0]["cmd"].index("--model") + 1] == "Qwen/Qwen3-14B"
-    assert asked[:2] == [(MINER, asked[0][1]), (MINER, "Qwen/Qwen3-14B")]
+    assert cli.sessions()[0]["cmd"][cli.sessions()[0]["cmd"].index("--model") + 1] == "qwen/qwen3-14b"
+    assert asked[:2] == [(MINER, asked[0][1]), (MINER, "qwen/qwen3-14b")]        # đúng id trong catalog (CLI phân biệt hoa thường)
 
 
 def test_follow_model_off_skips_a_miner_that_switched(monkeypatch, three_miners):
@@ -4790,6 +4790,36 @@ def test_pre_open_refusal_skips_to_next_miner_without_penalty(monkeypatch, three
     # "not admitted": thử lại catalog đúng 1 lần (2 lần launch cho miner đó) rồi mở miner kế; lỗi khác: 1 lần rồi
     # miner kế (lần launch thứ 2 cũng lỗi, nên miner thứ hai cũng bị bỏ và miner thứ ba mở).
     assert len(sessions) == 3
+
+
+def test_sdk_hook_waits_until_the_miner_has_exactly_one_price(tmp_path):
+    """22/12: 54/180 phiên hỏng vì giá của miner vắng khỏi danh mục đúng lúc CLI đọc."""
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    js = tmp_path / "t.mjs"
+    js.write_text('''import http from "node:http";
+const [ME, OTHER] = process.env.ADDRS.split(",");
+const cat = (l) => JSON.stringify({ data: [{ id: "m1", "x-flop": { price_sources: l.map((a) => ({ miner_address: a })) } }] });
+let plan = [], hits = 0;
+http.createServer((q, r) => { hits++; const p = plan.length > 1 ? plan.shift() : plan[0]; r.end(p === "bad" ? "<html>" : cat(p)); })
+  .listen(0, "127.0.0.1", async function () {
+    const out = [];
+    for (const c of [[[ME]], [[OTHER], [], [OTHER, ME]], [[ME, ME], [ME]], [[OTHER], "bad", [ME]], [[OTHER]]]) {
+      plan = [...c]; hits = 0;
+      const d = await (await fetch(`http://127.0.0.1:${this.address().port}/v1/models`)).json();
+      out.push([d.data[0]["x-flop"].price_sources.filter((x) => x.miner_address === ME).length, Math.min(hits, 9)]);
+    }
+    console.log(JSON.stringify(out)); process.exit(0);
+  });
+''')
+    r = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", str(js), "--miner", MINER, "--model", "m1"],
+                       capture_output=True, text=True, timeout=60,
+                       env={"PATH": os.environ["PATH"], "FLOP_MT_GUARD": "1", "FLOP_CATALOG_RETRY_MS": "10",
+                            "FLOP_CATALOG_WAIT_MS": "400", "ADDRS": f"{MINER},{M2}"})
+    assert json.loads(r.stdout) == [[1, 1], [1, 3], [1, 2], [1, 3], [0, 9]], r.stderr
+    assert r.stderr.count("chưa có giá của miner — chờ") == 4 and r.stderr.count("có giá trở lại") == 3
+    assert r.stderr.count("vẫn chưa có giá") == 1
 
 
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):

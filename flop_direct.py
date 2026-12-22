@@ -1282,9 +1282,10 @@ def follow_model() -> bool:
 
 
 def switched_model(reason: str) -> str:
-    """Tên model mới nếu `reason` là lý do 'miner đổi model' của miner_ready, ngược lại ''."""
+    """Tên model mới nếu `reason` là lý do 'miner đổi model' của miner_ready, ngược lại ''. Chữ thường như id trong catalog:
+    miner tự báo "Qwen/Qwen3-14B", CLI so đúng từng chữ nên từ chối (22/12)."""
     r = str(reason or "")
-    return r[len(MODEL_SWITCH_PREFIX):].strip() if r.startswith(MODEL_SWITCH_PREFIX) else ""
+    return r[len(MODEL_SWITCH_PREFIX):].strip().lower() if r.startswith(MODEL_SWITCH_PREFIX) else ""
 
 
 def _text(v) -> str:
@@ -1625,20 +1626,43 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
   // Danh mục model của gateway (GET /v1/models, đọc TRƯỚC khi có kênh): SDK cho 20 s tính cả lúc tải nội dung, nội dung tới
   // chậm / bị cắt / là trang lỗi đều thành "the live model catalog is malformed" và mất phiên (22/12: 3 phiên). Tải đủ, kiểm
   // đúng dạng rồi mới đưa cho SDK; hỏng thì tải lại, mỗi lần 20 s riêng. Hết lần thử: SDK tự báo lỗi như cũ.
+  // Giá của từng miner trong danh mục hết hạn sau ~2 phút nên có lúc vắng: CLI từ chối "no unique price for miner" và mất
+  // phiên (54/180 phiên tới 22/12; thử lại sau 10 giây cứu được khoảng một nửa). Chờ tới khi miner của lệnh này có ĐÚNG MỘT
+  // giá (điều SDK đòi) rồi mới đưa danh mục cho SDK; quá PRICE_WAIT thì đưa nguyên bản, SDK từ chối như cũ.
   const rawFetch = globalThis.fetch;
   const PAUSE = Number(process.env.FLOP_CATALOG_RETRY_MS) || 3000;
+  const PRICE_WAIT = Number(process.env.FLOP_CATALOG_WAIT_MS) || 60000;
+  const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : undefined; };
+  const accountOf = (s) => {                    // khoá 32 byte (hex) của địa chỉ SS58, mọi tiền tố mạng
+    let n = 0n;
+    for (const c of String(s)) {
+      const d = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".indexOf(c);
+      if (d < 0) return "";
+      n = n * 58n + BigInt(d);
+    }
+    return n.toString(16).padStart(70, "0").slice(-68, -4);
+  };
+  const priced = (rows) => {
+    const miner = arg("--miner"), model = arg("--model");
+    if (!miner || !model) return true;
+    const src = rows.find((r) => r?.id === model)?.["x-flop"]?.price_sources;
+    return Array.isArray(src) && src.filter((x) => accountOf(x?.miner_address) === accountOf(miner)).length === 1;
+  };
   globalThis.fetch = async (input, init) => {
     let path = "";
     try { path = new URL(typeof input === "string" ? input : input.url ?? String(input)).pathname; } catch { /* không phải URL */ }
     if (path !== "/v1/models" || (init?.method ?? "GET") !== "GET") return rawFetch(input, init);
+    const begin = Date.now();
+    let waited = false;
+    const say = (m) => process.stderr.write("[catalog] " + m + " " + Math.round((Date.now() - begin) / 1000) + " s\\n");
     for (let i = 0; ; i++) {
-      let res, err, text = "", why = "";
+      let res, err, rows, text = "", why = "";
       const t0 = Date.now();
       try {
         res = await rawFetch(input, { ...init, signal: AbortSignal.timeout(20000) });
         text = await res.text();
         if (!res.ok) why = "HTTP " + res.status;
-        else if (!Array.isArray(JSON.parse(text)?.data)) why = "thiếu danh sách model";
+        else if (!Array.isArray(rows = JSON.parse(text)?.data)) why = "thiếu danh sách model";
       } catch (e) {
         err = e;
         why = res ? "nội dung hỏng (" + String(e?.name) + ")" : "không tải được (" + String(e?.cause?.code || e?.name) + ")";
@@ -1646,6 +1670,16 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
       const gone = res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
       if (why) process.stderr.write("[catalog] danh mục gateway lỗi: " + why + ", " + text.length + " ký tự, " + (Date.now() - t0)
         + " ms" + (i < 3 && !gone ? " — tải lại " + (i + 1) + "/3" : " — thôi") + "\\n");
+      if (!why && !priced(rows)) {
+        if (Date.now() - begin < PRICE_WAIT) {
+          if (!waited) process.stderr.write("[catalog] danh mục chưa có giá của miner — chờ tối đa " + PRICE_WAIT / 1000 + " s\\n");
+          waited = true;
+          i = -1;
+          await new Promise((r) => setTimeout(r, PAUSE));
+          continue;
+        }
+        say("vẫn chưa có giá của miner sau");
+      } else if (!why && waited) say("miner có giá trở lại sau");
       if (!why || i >= 3 || gone) {
         if (!res) throw err;
         return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
