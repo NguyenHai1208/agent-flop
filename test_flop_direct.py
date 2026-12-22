@@ -5606,6 +5606,48 @@ def test_stable_select_tries_first_prefer_tier_before_better_tiers(monkeypatch, 
     assert first(f"{M3[:8]} | {MINER[:8]}")[0] == M2                            # chỉ bậc đầu được đi trước
 
 
+def test_first_group_opens_cheap_and_fast_miner_first(monkeypatch, three_miners):
+    """Trong nhóm ưu tiên: cọc thấp + nhanh trước cả nấc ổn định; ngoài nhóm thì không đổi."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _paid_rows(40, age=3700), M2: _paid_rows(40, age=3700) + _paid_rows(1, age=600, start=100),
+            M3: _paid_rows(30, "REFUNDED", "timedout")}
+
+    def first(prefer, mine, two):
+        monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", prefer)
+        ms = {fd._mkey(a): {"offer_min": [d, NOW - 60], "turn_s": t, "turn_at": NOW - 60}
+              for a, (d, t) in ((MINER, mine), (M2, two))}
+        logs, cli = [], MultiCLI()
+        step({fd.KEY: {"miners": ms}}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+        return cli.miners()[0], logs
+    both = f"{MINER[:8]} {M2[:8]}"
+    got, logs = first(both, (0.4, 20.0), (0.4, 90.0))
+    assert got == MINER and any("cọc 0.4, 20s/lượt" in x for x in logs), logs      # nhanh hơn, dù nấc thấp hơn
+    assert first(both, (0.4, 90.0), (0.4, 20.0))[0] == M2
+    assert first("", (0.4, 20.0), (0.4, 90.0))[0] == M2                            # không ở nhóm: nấc cao trước như cũ
+
+
+def test_cheap_fast_cost_and_speed_estimate():
+    now = 1_000_000
+    st = {"offer_min": [0.99, 5], "turn_s": 30.0, "turn_at": now - 60}
+    assert fd.turn_sec_est(st, {"secs": 1000}, now) == (30.0, "đo")
+    assert fd.turn_sec_est({**st, "turn_at": now - 4 * 86400}, {"secs": 1000}, now) == (180.0, "ước")   # số đo cũ
+    assert fd.turn_sec_est({}, None, now) == (None, "")
+    c = lambda d, t: fd.cheap_fast_cost({"offer_min": [d, 5], "turn_s": t, "turn_at": now}, None, now, "1.25")
+    assert c(0.99, 28) < c(1.15, 19) < c(1.15, 59) < c(1.15, 111) < c(10, 19)
+    assert fd.cheap_fast_cost({}, None, now, "1.25") == 2.0 and fd.cheap_fast_cost(st, None, now, None) == 1.25
+
+
+def test_paid_secs_uses_recent_paid_channels_only():
+    import miner_stability as ms
+    now = 1_800_000_000
+    row = lambda i, dur, pay="PAID", age=9000: {"channelId": i, "openedAt": (now - age) * 1000, "updatedAt": (now - age + dur) * 1000,
+                                               "paymentStatus": pay, "status": "settled", "observationHead": "finalized"}
+    rows = [row(i, 100 * (i + 1)) for i in range(8)]
+    assert ms.paid_secs(rows, now) == 300 and ms.net_stats(rows, now)["secs"] == 300
+    assert ms.paid_secs(rows[:4], now) is None and ms.paid_secs([row(i, 5, "REFUNDED") for i in range(9)], now) is None
+    assert ms.paid_secs([row(i, 100, age=90000) for i in range(9)], now) is None
+
+
 # --- xin thẳng miner là đường chính, mailbox dự phòng (22/12) ---------------------------------------------------------
 
 def _nonce(n):

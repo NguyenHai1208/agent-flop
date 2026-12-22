@@ -2685,6 +2685,32 @@ def chain_load_rank(st: dict, now: int) -> int:
     return 0 if c[3] >= 0.5 else (1 if c[3] >= 0.15 else 2)
 
 
+TURN_PER_CHANNEL_SEC = 0.18         # giây/lượt ~ 0.18 x giây mở -> chốt của kênh (trung vị 51 miner, 22/12)
+
+
+def turn_sec_est(st: dict, net, now: int):
+    """(giây/lượt, "đo" | "ước") — ví mình đo trong SLOW_SPEED_TTL_SEC, không thì ước từ explorer; (None, "") khi chưa biết."""
+    st = st if isinstance(st, dict) else {}
+    ts = st.get("turn_s")
+    if isinstance(ts, (int, float)) and ts > 0 and now - int(st.get("turn_at") or 0) <= SLOW_SPEED_TTL_SEC:
+        return float(ts), "đo"
+    s = (net or {}).get("secs")
+    if isinstance(s, (int, float)) and s > 0:
+        return round(s * TURN_PER_CHANNEL_SEC, 1), "ước"
+    return None, ""
+
+
+def cheap_fast_cost(st: dict, net, now: int, limit) -> float:
+    """Thấp = nên thử trước: cọc miner đòi / trần cọc một phiên + giây mỗi lượt / 120, hai phần ngang nhau.
+    Chưa biết cọc hoặc tốc độ -> tính như đúng bằng mức trần (1.0), để miner có số liệu tốt đi trước."""
+    om = (st or {}).get("offer_min") if isinstance(st, dict) else None
+    dep = 1.0                                       # cọc lần ký gần nhất, không giới hạn tuổi: chỉ để xếp thứ tự
+    if isinstance(om, list) and len(om) == 2 and limit and float(limit) > 0:
+        dep = float(om[0] or 0) / float(limit)
+    t, _ = turn_sec_est(st, net, now)
+    return round(dep + (1.0 if t is None else t / 120.0), 3)
+
+
 def slow_exclude_sec() -> int:
     """FLOP_DIRECT_SLOW_EXCLUDE_SEC (20/12, mặc định 86400; 0 = tắt): miner chậm theo số đo của CHÍNH ví bị loại hẳn
     chừng này giây (trước đây chỉ bị xếp sau)."""
@@ -4259,6 +4285,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         _stab_cache.pop(_mkey(m["miner"]), None)
         return True
 
+    def _cheap_fast(m):
+        return cheap_fast_cost(mstate(m), _stab_net(m), now, cfg.get("max_flop") or cfg.get("escrow_cap"))
+
     def _stab_sort():
         import miner_stability
         _stab_cache.clear()
@@ -4268,6 +4297,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             no_tier = 1 if _stab_score(m).get("tier") is None else 0
             # Nhóm ưu tiên đi trước, nhưng chỉ trong số miner không bị loại VÀ đạt nấc; miner không đạt vẫn ở sau.
             grp = 0 if first and prefer_tier(m["miner"], first) == 0 else 1
+            if grp == 0 and not no_tier and not k[0]:      # trong nhóm ưu tiên: cọc thấp + nhanh trước, rồi mới tới nấc
+                k = k[:1] + (_cheap_fast(m),) + k[1:]
+                return (k[0], no_tier, grp) + k[1:4] + (chain_load_rank(mstate(m), now),) + k[4:]
             return (k[0], no_tier, grp) + k[1:3] + (chain_load_rank(mstate(m), now),) + k[3:]   # cùng nấc: còn nhiều chỗ trước
         rr.sort(key=_key)
 
@@ -4686,7 +4718,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         pf = prefer_tiers()[:1]
         if pf and pf[0]:
             in_g = [m for m in top if prefer_tier(m["miner"], pf) == 0]
-            log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước")
+            def _cf(m):
+                om = mstate(m).get("offer_min") or [None]
+                t, src = turn_sec_est(mstate(m), _stab_net(m), now)
+                return (f"{m['miner'][:8]}… cọc {'?' if om[0] is None else om[0]}, "
+                        + ("tốc độ ?" if t is None else f"{'~' if src == 'ước' else ''}{t:.0f}s/lượt"))
+            log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước"
+                + (" (cọc thấp + nhanh trước): " + "; ".join(_cf(m) for m in in_g[:8]) if in_g else ""))
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
             + (f", explorer lỗi {err_last}" if err_last else "") + f"; ví 24h: {op_}/{on_} kênh được trả"
             + "; nấc " + " ".join(f"{k}={v}" for k, v in cnt.items())

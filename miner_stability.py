@@ -159,9 +159,22 @@ def net_stats(rows, now: int) -> dict:
             "d1": _count(k for t, k in mature if now - t <= DAY),
             "d7": _count(k for _, k in mature),
             "young": sum(1 for t, _ in items if now - t < MATURE_SEC),
-            "open_now": open_now(rows, now),
+            "open_now": open_now(rows, now), "secs": paid_secs(rows, now),
             "last_paid": max(paid_ts) if paid_ts else None,
             "oldest": items[-1][0] if items else None, "n_rows": len(items)}
+
+
+def paid_secs(rows, now: int):
+    """Giây mở -> chốt (phân vị 25%) của các kênh PAID mở trong 24 giờ, mọi agent; None khi dưới 5 kênh.
+    22/12, 51 miner: tương quan hạng 0.65 với giây/lượt ví mình đo (thông lượng G_n/s và công suất chỉ ~0.17)."""
+    v = {}
+    for r in rows or []:
+        if isinstance(r, dict) and classify(r, now) == "paid":
+            a, b = _ts(r.get("openedAt")), _ts(r.get("updatedAt"))
+            if a and b and b > a and 0 <= now - a <= DAY:
+                v[r.get("channelId")] = b - a
+    d = sorted(v.values())
+    return d[len(d) // 4] if len(d) >= 5 else None
 
 
 def open_now(rows, now: int, window: int = 3600) -> int:
