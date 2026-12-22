@@ -6384,8 +6384,10 @@ const min = (a, b) => (a < b ? a : b);
 """
 
 
-@pytest.mark.parametrize("ahead_ms,want", [(None, [False, 61]), (600_000, [True, 178]), (-1000, [False, 61])])
-def test_sdk_hook_waits_for_the_settlement_allowance(tmp_path, ahead_ms, want):
+@pytest.mark.parametrize("ahead_ms,drops,want", [
+    (None, 0, [False, 61]), (600_000, 0, [True, 178]), (-1000, 0, [False, 61]),
+    (600_000, 3, [True, 178]), (-1000, 3, ["WebSocket is not connected", 20])])
+def test_sdk_hook_waits_for_the_settlement_allowance(tmp_path, ahead_ms, drops, want):
     """22/12: 8 lượt xong trong 151 s; chain chỉ cho quyết toán sau ~30 phút mà SDK bỏ kênh sau 10 phút."""
     import subprocess
     node = _node()
@@ -6397,10 +6399,14 @@ let b = 100n;
 const channel = { openedAt: 100n, authoredOpenedAt: 100n, maxDuration: 240n, snapshotCap: 150n };
 const s = new LongSession();
 s.cfg = { turnTimeoutSeconds: 60 };
-s.rt = { channel: async () => ({ block: b, channel }), pause: async () => { b += 1n; } };
-console.log(JSON.stringify([await s.settleAllowed({ session: { aggregateGn: () => 26700n } }), Number(b - 100n)]));
+let drops = Number(process.env.DROPS);                    // RPC đứt vài lần giữa lúc chờ: không được mất kênh
+s.rt = { channel: async () => { if (b === 120n && drops-- > 0) throw new Error("WebSocket is not connected"); return { block: b, channel }; },
+         pause: async () => { b += 1n; } };
+const ok = await s.settleAllowed({ session: { aggregateGn: () => 26700n } }).catch((e) => e.message);
+console.log(JSON.stringify([ok, Number(b - 100n)]));
 """, encoding="utf-8")
-    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": "300000"}
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": "300000",
+           "FLOP_SETTLE_POLL_MS": "1", "DROPS": str(drops)}
     if ahead_ms is not None:
         env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + ahead_ms)
     p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
@@ -6408,7 +6414,8 @@ console.log(JSON.stringify([await s.settleAllowed({ session: { aggregateGn: () =
     assert json.loads(p.stdout) == want
     assert ("[settle-wait] bật trong" in p.stderr) == (ahead_ms is not None)
     assert ("cần kênh mở 178 block" in p.stderr) == (ahead_ms is not None)
-    assert ("đủ hạn mức ở block thứ 178" in p.stderr) == want[0]
+    assert ("đủ hạn mức ở block thứ 178" in p.stderr) == (want[0] is True)
+    assert ("RPC đọc lại được sau 3 lần lỗi" in p.stderr) == (want[0] is True and drops > 0)
 
 
 @pytest.mark.parametrize("only", [False, True])

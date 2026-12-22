@@ -1697,9 +1697,30 @@ if (UNTIL > 0) {
   // Chain chỉ cho quyết toán <= hạn mức miner x số block kênh đã mở: miner chạy nhanh thì xong việc trước khi đủ hạn mức.
   // SDK chỉ chờ 600 s rồi bỏ kênh (miner không được trả, cọc khoá; 4 kênh tới 22/12, vd. 8 lượt xong
   // trong 151 s ở kênh 2400 block). Kênh còn hạn thì chờ tiếp tới UNTIL; hết hạn kênh thì vòng lặp của SDK tự dừng.
-  let need = null;
-  globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL ? Infinity : sdk);
-  globalThis[Symbol.for("flop.settleNote")] = (gn, cap, elapsed) => {
+  // Chờ lâu nên không được bỏ kênh vì MỘT lần đứt RPC (SDK coi lỗi đọc là hỏng), và không hỏi RPC công cộng mỗi giây suốt
+  // 30 phút: biết còn thiếu bao nhiêu block thì ngủ gần tới lúc đó, mỗi lần tối đa POLL.
+  const POLL = Number(process.env.FLOP_SETTLE_POLL_MS) || 30000;
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  let need = null, slept = 0;                   // slept: phần ngủ thêm, tính vào hạn chờ của SDK khi đã quá UNTIL
+  globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL ? Infinity : sdk - Math.floor(slept / 1000));
+  globalThis[Symbol.for("flop.settleRead")] = async (read, extra = 0) => {
+    for (let bad = 0; ; bad++) {
+      let timer;
+      try {
+        const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("RPC không trả lời")), 60000); });
+        const got = await Promise.race([read(), late]);
+        if (bad) process.stderr.write("[settle-wait] RPC đọc lại được sau " + bad + " lần lỗi\\n");
+        return got;
+      } catch (e) {
+        if (Date.now() >= UNTIL + extra) throw e;
+        if (!bad) process.stderr.write("[settle-wait] RPC lỗi khi đọc kênh: " + String(e?.message ?? e).slice(0, 120) + " — thử lại\\n");
+      } finally {
+        clearTimeout(timer);
+      }
+      await nap(Math.min(5000, POLL));
+    }
+  };
+  globalThis[Symbol.for("flop.settleNote")] = async (gn, cap, elapsed, blockMs) => {
     const short = cap > 0n && gn > cap * elapsed;
     if (short && need === null) {
       need = Number((gn + cap - 1n) / cap);
@@ -1708,6 +1729,12 @@ if (UNTIL > 0) {
     } else if (!short && need !== null) {
       process.stderr.write("[settle-wait] đủ hạn mức ở block thứ " + elapsed + " — đóng kênh\\n");
       need = null;
+    }
+    if (!short) return;
+    const ms = Math.min(POLL, (need - Number(elapsed)) * Number(blockMs || 1000n) - 3000, UNTIL - Date.now());
+    if (ms > 0) {
+      slept += ms;
+      await nap(ms);
     }
   };
 }
@@ -1894,8 +1921,14 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (SU && HS.test(src)) {
-    src = src.replace(HS, '$1globalThis[Symbol.for("flop.settleLimit")]($2)$3globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed);\\n            $4');
-    process.stderr.write("[settle-wait] bật trong " + where + "\\n");
+    const read = "await this.rt.channel(live.channelId)";
+    const safe = (extra) => 'await globalThis[Symbol.for("flop.settleRead")](() => this.rt.channel(live.channelId), ' + extra + ")";
+    const whole = src.match(HS)[3].includes(read);
+    src = src.replace(HS, (_, a, limit, body, test) => a + 'globalThis[Symbol.for("flop.settleLimit")](' + limit + ")"
+      + body.replace(read, () => safe(0)) + 'await globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed, this.rt.blockMs);\\n            ' + test);
+    // Sau khi miner nhận lệnh đóng: đọc chain lỗi thì đọc lại (tối đa 9 phút nữa) chứ không ghi "kết quả không rõ".
+    src = src.replace(/(async closedAtFinality\\([\\s\\S]{0,200}?)await this\\.rt\\.channel\\(live\\.channelId\\)/, (_, a) => a + safe(540000));
+    if (whole) process.stderr.write("[settle-wait] bật trong " + where + "\\n");
     hit = true;
   }
   if (OO && HB.test(src)) {
