@@ -150,12 +150,27 @@ def pick_stats(rows: list, st: dict, now: int) -> dict:
     f = (lambda x: None if x is None else round(x, 3))
     return {"n": len(esc), "esc_min": f(min(esc, default=None)), "esc_p25": f(_q(esc, .25)), "esc_p50": f(_q(esc, .5)),
             "dur_p25": _q(dur, .25), "dur_p50": _q(dur, .5), "gps_p50": f(_q(gps, .5)), "gps_p90": f(_q(gps, .9)),
-            "cap": st.get("cap") or (caps[0] if caps else None),
+            "cap": st.get("cap"), "chan_cap": caps[0] if caps else None,      # tổng của miner / phần của MỘT kênh
             "room": round(float(c[3] or 0), 2) if c else None, "chans": c[4] if c else None,
             "offer_min": om[0] if om else None, "offer_age_m": (now - int(om[1])) // 60 if om else None,
             "turn_s": st.get("turn_s"), "turn_max": st.get("turn_max"),
             "turn_age_m": (now - int(st["turn_at"])) // 60 if st.get("turn_at") else None,
             "slow_fails": len([t for t in st.get("slow_fails") or [] if now - int(t) < ms.DAY])}
+
+
+def live_offer(miner: str, now: int) -> dict:
+    """Offer miner đăng trên explorer (chỉ đọc, không xin offer): cọc tối thiểu và thời hạn của offer mới nhất."""
+    try:
+        r = requests.get(f"{EXPLORER}/api/session-offers", headers=UA, timeout=15, params={"miner": miner, "limit": "20"})
+        r.raise_for_status()
+        rows = [x["offer"] for x in r.json().get("data") or [] if isinstance(x, dict) and isinstance(x.get("offer"), dict)]
+    except Exception as e:  # noqa: BLE001
+        return {"lo_err": type(e).__name__}
+    if not rows:
+        return {"lo_n": 0}
+    o = max(rows, key=lambda x: int(str(x.get("validUntil") or x.get("expiresAt") or x.get("expiry") or 0)))
+    return {"lo_n": len(rows), "lo_min": round(int(str(o.get("minEscrow") or 0)) / 1e18, 3), "lo_dur": o.get("maxDuration"),
+            "lo_mins": sorted({round(int(str(x.get("minEscrow") or 0)) / 1e18, 3) for x in rows})}
 
 
 def own_states() -> dict:
@@ -175,6 +190,9 @@ def main() -> int:
     if disc:
         print(f"[stab] + {len(disc)} miner qwen3-14b agent tự tìm (chưa có trong cấu hình)")
     miners = miners + disc
+    only = os.environ.get("FLOP_STAB_ONLY", "").split()
+    if only:
+        miners = [m for m in miners if any(m["miner"].startswith(x) for x in only if len(x) >= 8)]
     print(f"[stab] {len(miners)} miner ứng viên (có endpoint), explorer {EXPLORER}, tối đa {MAX_PAGES} trang/miner")
     silk = silk_listed()
     print(f"[stab] SilkNodes: trang miner liệt kê {len(silk)} ví (chỉ tham khảo; bảng Paid/Gₙ không còn trong HTML)")
@@ -191,6 +209,8 @@ def main() -> int:
         nets[a] = ms.net_stats(rows, now) if rows or not err else None
         states[a] = owns.get(fd._mkey(a)) or {}
         picks[a] = pick_stats(rows, states[a], now)
+        if only:
+            picks[a].update(live_offer(a, now))
         why = fd.miner_ready(m["endpoint"], a, model=m.get("model") or "", genesis=flop_agent_claim.DEFAULT_GENESIS)
         if not why:
             why = fd.miner_info_check(m["endpoint"], m.get("model") or "", toks)

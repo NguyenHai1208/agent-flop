@@ -5,6 +5,10 @@ name: miner-stability
 on:
   workflow_dispatch:
     inputs:
+      only:
+        description: 'Chỉ đọc các miner này (8+ ký tự đầu, cách nhau bằng khoảng trắng); trống = tất cả'
+        required: false
+        default: ''
       pages:
         description: 'Số trang explorer tối đa mỗi miner (100 kênh/trang)'
         required: false
@@ -43,6 +47,7 @@ jobs:
         env:
           FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS || '1024' }}
+          FLOP_STAB_ONLY: ${{ inputs.only }}
           FLOP_STAB_MAX_PAGES: ${{ github.event.inputs.pages }}
           FLOP_STAB_WITH_DISCOVERED: ${{ github.event.inputs.discovered }}
         run: python tools/miner_stability_dry.py
