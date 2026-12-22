@@ -3093,7 +3093,10 @@ def mt_max_sec() -> int:
 
 
 def mt_session_timeout(rpc_s: int) -> int:
-    return mt_max_sec() + 600 + MT_CLOSE_MARGIN_SEC + rpc_s   # lượt cuối (<= 600 s) + đóng kênh
+    """FLOP_DIRECT_MT_SESSION_SEC (mặc định 3000, trần 3000 — vừa direct_deadline): tổng thời gian tối đa của một phiên
+    nhiều lượt. Không thấp hơn mức cần để CLI tự đóng kênh: các lượt + lượt cuối (<= 600 s) + đóng kênh + kết nối RPC."""
+    need = mt_max_sec() + 600 + MT_CLOSE_MARGIN_SEC + rpc_s
+    return max(need, _int_env("FLOP_DIRECT_MT_SESSION_SEC", 3000, 600, 3000))
 
 
 def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int, indexer: str, name: str) -> list:

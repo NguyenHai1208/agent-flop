@@ -1491,9 +1491,9 @@ def test_open_channels_are_never_dropped_by_age():
 def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
-    assert ac.direct_deadline() == 4300.0
+    assert ac.direct_deadline() == 4700.0
     monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 4300.0
+    assert ac.direct_deadline() == 4700.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 
@@ -5917,3 +5917,20 @@ def test_multiturn_launch_passes_the_rpc_timeout_as_a_global_option(monkeypatch)
     assert c[i + 1] == "60000" and i < c.index("launch")          # tuỳ chọn chung của CLI: đứng trước lệnh con
     monkeypatch.setenv("FLOP_DIRECT_RPC_TIMEOUT_MS", "90000")
     assert "90000" in cmd()
+
+
+def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypatch):
+    import re
+    assert fd.mt_session_timeout(60) == 3000
+    monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "700")       # thấp hơn mức cần để đóng kênh: giữ mức cần
+    monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
+    assert fd.mt_session_timeout(60) == 2460
+    monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "9999")
+    assert fd.mt_session_timeout(60) == 3000
+    monkeypatch.setattr(ac, "_RUN_STARTED", 0.0)
+    monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
+    assert ac.direct_deadline() - (3000 + fd.IMPORT_RESERVE_SEC + 30) >= 600     # còn >= 10 phút đầu lượt để mở phiên
+    here = os.path.dirname(os.path.abspath(fd.__file__))
+    with open(os.path.join(here, ".github", "workflows", "agent_cron.yml"), encoding="utf-8") as f:
+        mins = int(re.search(r"^    timeout-minutes: (\d+)", f.read(), re.M).group(1))
+    assert mins * 60 - ac.direct_deadline() >= 300

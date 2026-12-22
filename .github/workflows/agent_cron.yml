@@ -49,10 +49,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Run thường ~1–2 phút (dài nhất đo được ~7,4 phút, faucet có thể chờ trong run ~10 phút).
     # Mặc định GitHub là 6 GIỜ: một run treo sẽ giữ hàng đợi `concurrency` và mọi run sau
-    # phải chờ (~72 run lỡ). 50 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
-    # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 2 400 s (FLOP_DIRECT_RUN_BUDGET_SEC). concurrency
+    # phải chờ (~72 run lỡ). 70 phút: phiên theo offer miner phải sống tới hạn kênh khi miner lỗi (euinfer ký maxDuration
+    # 1800 block -> CLI sống ~2 040 s); ngân sách bước direct tối đa 3 700 s (FLOP_DIRECT_RUN_BUDGET_SEC). concurrency
     # cancel-in-progress=false: lượt dài không bị huỷ giữa chừng, các lượt cron đang chờ chỉ bị gộp lại.
-    timeout-minutes: 60
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
 
@@ -500,11 +500,13 @@ jobs:
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '5' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1200' }}
+          # Tổng thời gian tối đa của một phiên nhiều lượt (giây); quá mức này CLI bị ngắt.
+          FLOP_DIRECT_MT_SESSION_SEC: ${{ vars.FLOP_DIRECT_MT_SESSION_SEC || '3000' }}
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '130000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
           FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}
-          # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 2400, trần 2400): phiên phải sống quá
+          # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 3700, trần 3700): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC }}
           FLOP_DIRECT_PACE_WINDOW_H: ${{ vars.FLOP_DIRECT_PACE_WINDOW_H }}

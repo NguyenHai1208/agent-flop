@@ -6621,11 +6621,12 @@ def direct_network(testnet: bool) -> str:
 def direct_deadline() -> float:
     """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống quá maxDuration của kênh + biên (offer miner ký 04/12:
     1200 block = 1200 s), nên không vừa ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu
-    KV). Mặc định 2 400 s, trần 2 400 s: job có timeout-minutes 50 và còn các bước dựng môi trường/lưu cache ngoài Python.
+    KV). Mặc định và trần 3 700 s: phiên tối đa 3 000 s + ~10 phút đầu lượt để tìm miner; job có timeout-minutes 70 và còn
+    các bước dựng môi trường/lưu cache ngoài Python.
     Trần cũ 1 720 s không vừa offer maxDuration 1800 block (CLI phải sống ~2 040 s) -> các miner đó bị bỏ qua lặng lẽ."""
     if _RUN_STARTED is None:
         return float("inf")
-    return _RUN_STARTED + max(60.0, min(3300.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 3300)))
+    return _RUN_STARTED + max(60.0, min(3700.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 3700)))
 
 
 def run_deadline() -> float:
