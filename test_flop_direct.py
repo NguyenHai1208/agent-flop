@@ -7089,3 +7089,53 @@ def test_multiturn_step_passes_the_offer_window_to_the_child_agent(monkeypatch):
     row["offer"]["maxDuration"] = "1200"
     assert step({}, LaunchCLI(), offers=[row], prompts=["Q?"])["outcome"] == "opened"
     assert seen == [810]
+
+
+def _live_turn_env(monkeypatch):
+    for k, v in {"MULTITURN": "on", "MT_TURNS": "10", "MT_MIN_TURNS": "8", "LONG_PROMPT_BYTES": "120000",
+                 "MT_MAX_SEC": "1200", "MT_SESSION_SEC": "3000"}.items():
+        monkeypatch.setenv("FLOP_DIRECT_" + k, v)
+
+
+def test_turns_fit_matches_real_channels(monkeypatch):
+    """Số lượt ước so với kênh thật 22-23/12: miner chạy 3-6 lượt bị loại, miner chạy từ 8 lượt thì không."""
+    _live_turn_env(monkeypatch)
+    st = lambda share, dur=0: {"ccap": [NOW, 1, 1, 0.5, 3, share], **({"offer_dur": [dur, NOW]} if dur else {})}
+    for share, dur in ((3628, 2400), (6090, 2400), (6170, 2400), (5229, 1200)):
+        assert "cần ít nhất 8" in fd.few_turns_block(st(share, dur), NOW), share
+    for share, dur in ((8528, 2400), (8577, 2400), (9854, 2400), (10231, 2400), (14094, 1200), (14619, 1200)):
+        assert fd.few_turns_block(st(share, dur), NOW) == "", share
+    assert fd.few_turns_block(st(9854, 1200), NOW) and not fd.few_turns_block(st(9854), NOW)     # hạn offer ngắn
+    old = {**st(9854), "offer_dur": [1200, NOW - fd.CHAIN_CAPS_KEEP_SEC - 1]}
+    assert fd.few_turns_block(old, NOW) == ""                                   # hạn offer cũ: hỏi lại miner
+    assert fd.few_turns_block({}, NOW) == "" and fd.few_turns_block(st(0), NOW) == ""            # chưa biết: không chặn
+    monkeypatch.setenv("FLOP_DIRECT_MT_TURNS", "3")
+    assert fd.mt_min_turns() == 3                                               # không đòi nhiều hơn số lượt tối đa
+    monkeypatch.setenv("FLOP_DIRECT_MT_MIN_TURNS", "0")
+    assert fd.few_turns_block(st(100), NOW) == ""
+
+
+def test_weak_share_miner_is_skipped_before_and_after_the_offer(monkeypatch, three_miners):
+    _live_turn_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", MINER[:8])
+    cc = lambda s: {"ccap": [NOW - 60, 1, 1, 0.5, 3, s]}
+
+    def run(shares, dur=2400):
+        asks, logs, cli = [], [], LaunchCLI()
+        state = {fd.KEY: {"miners": {fd._mkey(a): cc(s) for a, s in shares.items()}}}
+
+        def offers(miner, mh):
+            asks.append(miner)
+            row = offer(miner=miner, model_hash=mh or MH)
+            row["offer"]["maxDuration"] = str(dur)
+            return [row]
+        out = step(state, cli, log=logs.append, offers_fn=offers, prompts=["Q?"])
+        ran = [c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.calls if "launch" in c["cmd"]]
+        return out, asks, ran, logs
+    _, asks, ran, logs = run({MINER: 3628, M2: 14500, M3: 14500})
+    assert MINER not in asks and ran and MINER not in ran                       # không xin offer (khỏi giữ chỗ)
+    assert sum("khoảng 3 lượt" in x for x in logs) == 1, logs
+    _, asks, ran, logs = run({MINER: 9854, M2: 9854, M3: 9854}, dur=1200)
+    assert ran == [] and len(asks) == len(set(asks)) == 3                       # mỗi miner hỏi đúng một lần rồi thôi
+    assert any("hạn offer 1200 block" in x for x in logs), logs
+    assert run({MINER: 9854, M2: 3628, M3: 3628})[2] == [MINER]

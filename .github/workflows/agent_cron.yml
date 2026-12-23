@@ -507,6 +507,8 @@ jobs:
           # `session run` một lượt. off = như cũ. Dừng mở lượt mới sau MT_MAX_SEC giây (ngắn = ít gặp WS đứt giữa kênh).
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '10' }}
+          # 23/12: chỉ mở kênh với miner chia đủ công suất để quyết toán ít nhất chừng này lượt (0 = tắt).
+          FLOP_DIRECT_MT_MIN_TURNS: ${{ vars.FLOP_DIRECT_MT_MIN_TURNS || '8' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1200' }}
           # Phiên kéo dài ít nhất chừng này giây rồi mới đóng kênh, các lượt giãn đều trong khoảng đó (0 = tắt).
           FLOP_DIRECT_MT_MIN_SEC: ${{ vars.FLOP_DIRECT_MT_MIN_SEC || '900' }}

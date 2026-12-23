@@ -3042,6 +3042,39 @@ def close_sec_est(st: dict, net, now: int) -> float:
     return max(settle, n * (120.0 if t is None else t))
 
 
+FEW_TURNS_BLOCK_SEC = 1.6           # giây/block để ước số lượt: hơi nhanh hơn mức đo 1,7-1,75 để không loại nhầm miner sát mức
+FEW_TURNS_START_SEC = 90            # khởi động CLI + mở kênh, và 30 s SDK vá chừa trước mốc chờ
+
+
+def mt_min_turns() -> int:
+    """FLOP_DIRECT_MT_MIN_TURNS (0 = tắt): không mở kênh với miner mà phần công suất chia cho kênh không đủ quyết toán chừng
+    này lượt (23/12: miner 3.628 Gn/block chỉ chạy được 3/10 lượt, vẫn tốn cọc 1,15 + phí mở như phiên đủ lượt)."""
+    return min(_int_env("FLOP_DIRECT_MT_MIN_TURNS", 0, 0, 100), mt_turns()) if multiturn_on() else 0
+
+
+def turns_fit(st: dict, now: int):
+    """Số lượt miner quyết toán kịp trong một phiên, cùng cách tính với flop.tooLong của SDK vá; None = chưa biết phần chia.
+    Hạn kênh lấy theo offer gần nhất của miner (offer_dur); chưa biết thì chỉ tính theo thời hạn phiên."""
+    share = channel_share(st, now)
+    if not share:
+        return None
+    blocks = (mt_session_timeout(rpc_timeout_ms() // 1000) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / FEW_TURNS_BLOCK_SEC
+    od = st.get("offer_dur")
+    if isinstance(od, list) and len(od) == 2 and int(od[0] or 0) > 0 and now - int(od[1] or 0) <= CHAIN_CAPS_KEEP_SEC:
+        blocks = min(blocks, int(od[0]) - min(150, int(od[0]) * 3 // 10))
+    size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
+    return max(0, int(share * blocks / (size * GN_PER_PROMPT_BYTE) - 0.05))
+
+
+def few_turns_block(st: dict, now: int) -> str:
+    """Lý do bỏ qua miner vì không chạy đủ số lượt tối thiểu, hoặc ''. Chưa biết phần chia -> không chặn."""
+    need = mt_min_turns()
+    n = turns_fit(st, now) if need else None
+    if n is None or n >= need:
+        return ""
+    return f"chỉ quyết toán kịp khoảng {n} lượt, cần ít nhất {need} (phần chia {channel_share(st, now)} Gn/block mỗi kênh)"
+
+
 def share_reorder(items: list, dep, close) -> list:
     """Chỉ đổi chỗ các miner CỌC BẰNG NHAU với nhau, kênh đóng được sớm hơn đi trước: chỗ của từng mức cọc trong hàng giữ
     nguyên nên miner cọc cao không vượt thêm miner cọc thấp nào. Chưa biết cọc (None) thì đứng yên."""
@@ -4909,6 +4942,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 _slow_logged.add(_mkey(m["miner"]))
                 log(f"[direct] loại miner chậm {m['miner'][:8]}… ({m.get('endpoint') or '?'}): {sw}")
             return "slow"
+        ft = few_turns_block(st, now)
+        if ft:
+            if _mkey(m["miner"]) not in _slow_logged:
+                _slow_logged.add(_mkey(m["miner"]))
+                if _is_preferred(m["miner"], prefer_miners()):         # chỉ in miner nhóm ưu tiên, khỏi ngập log
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}…: {ft}")
+            return "few_turns"
         if stable_select_on():
             ex = _stab_score(m)["excl"]
             if ex:
@@ -5917,6 +5957,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     continue
                 if info["max_duration"]:
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
+                    st["offer_dur"] = [int(info["max_duration"]), int(now)]
+                    ft = few_turns_block(st, now)          # hạn offer ngắn: từ đây blocked() cũng loại, không xin offer lại
+                    if ft:
+                        last = ("few_turns", f"miner {m['miner'][:8]}…: {ft}")
+                        log(f"[direct] bỏ qua miner {m['miner'][:8]}… — hạn offer {info['max_duration']} block: {ft}; thử miner kế tiếp")
+                        continue
                 esc = _flop_str(info["min_escrow"])
                 if max_flop is None:
                     # Định cỡ theo việc thật: GFLOP/token (đã học, hoặc suy từ cỡ model), công suất miner, giá.
