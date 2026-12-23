@@ -2730,7 +2730,7 @@ STAB_FRESH_SEC = 300           # ngay trước khi mở: số liệu mạng củ
 STAB_RESCAN_SEC = 90
 STAB_MIN_FREE_SLOTS = 2        # kênh nhiều lượt giữ chỗ lâu: cần >= 2 chỗ trống (khi biết số chỗ của miner)           # không miner nào đạt nấc: chờ chừng này rồi quét lại MỘT lần, vẫn không có thì bỏ lượt
 STAB_REFRESH_COLD = 24          # miner CHƯA có số liệu mạng (lượt đầu / sau 6h): làm mới nhiều hơn để xếp hạng đủ
-STAB_REFRESH_PREFER = 48        # bậc đầu FLOP_DIRECT_PREFER_MINERS: làm mới TRƯỚC, tối đa chừng này mỗi lượt (~0.8 s/miner)
+STAB_REFRESH_PREFER = 90        # bậc đầu FLOP_DIRECT_PREFER_MINERS: làm mới TRƯỚC, tối đa chừng này mỗi lượt (~0.8 s/miner)
 STAB_MAX_AGE_SEC = 6 * 3600
 STAB_STALE_MAX_SEC = 12 * 3600     # explorer đang lỗi: dùng số liệu chụp tới chừng này, chấm "PAID gần đây" theo lúc chụp
 
@@ -3007,6 +3007,15 @@ def turn_sec_est(st: dict, net, now: int):
     return None, ""
 
 
+def deposit_est(st: dict, net):
+    """(mức cọc FLOP, "offer" | "ước") — offer miner ký gần nhất, không thì ước từ kênh PAID trên explorer; (None, "") khi chưa biết."""
+    om = st.get("offer_min") if isinstance(st, dict) else None
+    if isinstance(om, list) and len(om) == 2 and om[0]:
+        return float(om[0]), "offer"
+    d = (net or {}).get("dep")
+    return (float(d), "ước") if isinstance(d, (int, float)) and d > 0 else (None, "")
+
+
 def cheap_fast_cost(st: dict, net, now: int, limit) -> float:
     """Thấp = nên thử trước: cọc miner đòi / trần cọc một phiên + giây mỗi lượt / 120, hai phần ngang nhau.
     Chưa biết cọc hoặc tốc độ -> tính như đúng bằng mức trần (1.0), để miner có số liệu tốt đi trước."""
@@ -3014,6 +3023,8 @@ def cheap_fast_cost(st: dict, net, now: int, limit) -> float:
     dep = 1.0                                       # cọc lần ký gần nhất, không giới hạn tuổi: chỉ để xếp thứ tự
     if isinstance(om, list) and len(om) == 2 and limit and float(limit) > 0:
         dep = float(om[0] or 0) / float(limit)
+    elif limit and float(limit) > 0 and deposit_est(st, net)[0] is not None:      # chưa từng ký offer cho mình: chỉ kéo lên trước
+        dep = min(1.0, deposit_est(st, net)[0] / float(limit))
     t, _ = turn_sec_est(st, net, now)
     return round(dep + (1.0 if t is None else t / 120.0), 3)
 
@@ -4787,7 +4798,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             while n < len(rr) and _key(rr[n])[:3] == (0, 0, 0):
                 n += 1
             if first and n > 1:
-                rr[:n] = share_reorder(rr[:n], lambda m: (mstate(m).get("offer_min") or [None])[0],
+                rr[:n] = share_reorder(rr[:n], lambda m: deposit_est(mstate(m), _stab_net(m))[0],
                                        lambda m: close_sec_est(mstate(m), _stab_net(m), now))
 
     def _stab_recheck(m):
@@ -5200,8 +5211,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # (agent thấy 4/33 miner đạt nấc, số liệu tươi cùng lúc là 12/33). Bậc đầu làm mới trước, phần còn lại như cũ.
         pt = prefer_tiers()[:1]
         in_first = {_mkey(m["miner"]) for m in rr if pt and prefer_tier(m["miner"], pt) == 0}
+        weak = {_mkey(m["miner"]) for m in rr if few_turns_block(mstate(m), now)}   # blocked() loại sẵn: đọc sau cùng
+        in_first -= weak
         stale = sorted((m for m in rr if _stab_stale(m)),
-                       key=lambda m: (_mkey(m["miner"]) not in in_first, int((mstate(m).get("stab") or {}).get("at") or 0)))
+                       key=lambda m: (_mkey(m["miner"]) in weak, _mkey(m["miner"]) not in in_first, int((mstate(m).get("stab") or {}).get("at") or 0)))
         n_first = min(STAB_REFRESH_PREFER, sum(1 for m in stale if _mkey(m["miner"]) in in_first))
         fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
@@ -5237,9 +5250,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if pf and pf[0]:
             in_g = [m for m in top if prefer_tier(m["miner"], pf) == 0]
             def _cf(m):
-                om = mstate(m).get("offer_min") or [None]
+                om, osrc = deposit_est(mstate(m), _stab_net(m))
                 t, src = turn_sec_est(mstate(m), _stab_net(m), now)
-                return (f"{m['miner'][:8]}… cọc {'?' if om[0] is None else om[0]}, "
+                return (f"{m['miner'][:8]}… cọc {'?' if om is None else ('~' if osrc == 'ước' else '') + f'{om:g}'}, "
                         + ("tốc độ ?" if t is None else f"{'~' if src == 'ước' else ''}{t:.0f}s/lượt")
                         + (f", {sh} Gn/block mỗi kênh" if (sh := channel_share(mstate(m), now)) else ""))
             log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước"

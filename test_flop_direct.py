@@ -5967,6 +5967,9 @@ def test_first_tier_stats_are_refreshed_before_older_miners(monkeypatch, three_m
         return next(s for x, s in logs if "xếp hạng ổn định" in x)
     assert reads("") == [M2]                                                   # như cũ: cũ nhất trước
     assert reads(MINER[:8]) == [MINER, M2]                                     # bậc đầu trước, rồi phần của miner khác
+    with monkeypatch.context() as mp:                                          # M3 không đủ 8 lượt: đọc sau cùng
+        mp.setattr(fd, "few_turns_block", lambda st, now: "ít lượt" if (st.get("stab") or {}).get("at") == NOW - 8000 else "")
+        assert reads(f"{MINER[:8]} {M3[:8]}") == [MINER, M2]
     monkeypatch.setattr(fd, "STAB_REFRESH_PREFER", 1)
     assert reads(f"{MINER[:8]} {M3[:8]}") == [M3, MINER]                       # có trần mỗi lượt, cũ nhất trước
 
@@ -7139,3 +7142,23 @@ def test_weak_share_miner_is_skipped_before_and_after_the_offer(monkeypatch, thr
     assert ran == [] and len(asks) == len(set(asks)) == 3                       # mỗi miner hỏi đúng một lần rồi thôi
     assert any("hạn offer 1200 block" in x for x in logs), logs
     assert run({MINER: 9854, M2: 3628, M3: 3628})[2] == [MINER]
+
+
+def test_unknown_deposit_is_estimated_from_paid_channels(monkeypatch, three_miners):
+    """Miner chưa từng ký offer cho ví: cọc ước từ kênh PAID trên explorer, để miner cọc 0.5 mới thêm không xếp sau miner 1.15."""
+    import miner_stability
+    rows = lambda *esc: [{"paymentStatus": "PAID", "escrow": str(int(e * 10**18))} for e in esc]
+    assert miner_stability.paid_deposit(rows(0.5, 0.5, 0.5, *[3.0] * 8)) == 0.5
+    assert miner_stability.paid_deposit(rows(0.5, *[3.0] * 10)) == 3.0            # một kênh cọc lạ không tính
+    assert miner_stability.paid_deposit(rows(0.5, 0.5, 0.5)) is None and miner_stability.paid_deposit([{}, None]) is None
+    assert fd.deposit_est({"offer_min": [1.15, 5]}, {"dep": 0.5}) == (1.15, "offer")
+    assert fd.deposit_est({}, {"dep": 0.5}) == (0.5, "ước") and fd.deposit_est({}, None) == (None, "")
+    assert fd.cheap_fast_cost({}, {"dep": 0.5}, NOW, "1.25") == 1.4 and fd.cheap_fast_cost({}, {"dep": 9}, NOW, "1.25") == 2.0
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", f"{MINER[:8]} {M2[:8]}")
+    paid = lambda e: [{**r, "escrow": str(int(e * 10**18))} for r in _paid_rows(40, age=3700)]
+    hist = {MINER: paid(1.15), M2: paid(0.5), M3: _paid_rows(3)}
+    logs, cli = [], MultiCLI()
+    ms = {fd._mkey(MINER): {"offer_min": [1.15, NOW - 60]}}
+    step({fd.KEY: {"miners": ms}}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a])
+    assert cli.miners()[0] == M2 and any("cọc ~0.5" in x for x in logs), logs

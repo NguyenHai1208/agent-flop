@@ -159,9 +159,21 @@ def net_stats(rows, now: int) -> dict:
             "d1": _count(k for t, k in mature if now - t <= DAY),
             "d7": _count(k for _, k in mature),
             "young": sum(1 for t, _ in items if now - t < MATURE_SEC),
-            "open_now": open_now(rows, now), "secs": paid_secs(rows, now),
+            "open_now": open_now(rows, now), "secs": paid_secs(rows, now), "dep": paid_deposit(rows),
             "last_paid": max(paid_ts) if paid_ts else None,
             "oldest": items[-1][0] if items else None, "n_rows": len(items)}
+
+
+def paid_deposit(rows):
+    """Mức cọc miner nhận, ước từ các kênh đã PAID: mức thấp thứ ba (một hai kênh cọc lạ không kéo số xuống); None khi ít kênh."""
+    esc = []
+    for r in rows or []:
+        try:
+            if str(r.get("paymentStatus") or "").upper() == "PAID" and int(r.get("escrow")) > 0:
+                esc.append(int(r["escrow"]) / 1e18)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return round(sorted(esc)[2], 2) if len(esc) >= 10 else None
 
 
 def paid_secs(rows, now: int):
