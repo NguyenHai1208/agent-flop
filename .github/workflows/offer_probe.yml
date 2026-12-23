@@ -25,4 +25,4 @@ jobs:
         env:
           FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP || '1' }}
-        run: python tools/offer_probe.py
+        run: python tools/miner_pick.py
