@@ -1403,7 +1403,8 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset", "op_hold")
+                "fail_run", "wallet", "split_round", "fee_ceiling_reset_1212", "mt_cfg_reset", "op_hold",
+                "op_502")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist", "gate", "own_opens", "turn_s", "turn_at", "slow_fails", "busy_slots")
@@ -1491,6 +1492,10 @@ def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
     if level >= 1 and isinstance(out.get("op_hold"), dict):
         out["op_hold"] = {k: v for k, v in out["op_hold"].items()
                           if isinstance(v, dict) and int(v.get("until") or 0) > now}
+    if "op_502" in out:
+        out["op_502"] = prune_op_502(out["op_502"], now)
+        if not out["op_502"]:
+            del out["op_502"]
     if slim and isinstance(out.get("done"), list):
         out["done"] = out["done"][-_SLIM_DONE:]
     miners = {}
@@ -2245,6 +2250,42 @@ def catalog_miners(rows, model: str):
 # một thì agent đi lần lượt hết các nút cùng cụm -> tạm bỏ cả cụm (cùng tên miền) OP_HOLD_SEC.
 OP_HOLD_ERRORS = ("pre-lock queue deadline", "timeouterror: session")
 OP_HOLD_SEC = 3 * 3600
+# Lỗi 502 ở một nút có thể chỉ là nút đó khởi động lại -> chỉ nghỉ cả cụm khi OP_502_NODES nút KHÁC NHAU cùng cụm hỏng
+# lượt vì 502 trong OP_502_WINDOW_SEC (23/12: thefmdev flop-mining-7/58/8 hỏng lần lượt trong ~35 phút, cọc kẹt cả ba).
+# Nghỉ ngắn: cùng cụm vẫn có nút trả tốt (5H5ozpqX).
+OP_502_RE = re.compile(r"/session/\S+\s*(?:→|->)\s*502\b")
+OP_502_NODES = 2
+OP_502_WINDOW_SEC = 30 * 60
+OP_502_HOLD_SEC = 30 * 60
+
+
+def prune_op_502(seen, now: int) -> dict:
+    """{cụm: {miner: giờ hỏng 502 gần nhất}} — chỉ giữ các lần còn trong OP_502_WINDOW_SEC."""
+    out = {}
+    for op, nodes in (seen.items() if isinstance(seen, dict) else ()):
+        keep = {k: t for k, t in (nodes.items() if isinstance(nodes, dict) else ())
+                if isinstance(t, (int, float)) and now - t < OP_502_WINDOW_SEC}
+        if keep:
+            out[op] = keep
+    return out
+
+
+def note_op_502(g: dict, op: str, miner: str, at: int) -> int:
+    """Ghi một lần hỏng 502 của nút `miner` lúc `at`; đủ OP_502_NODES nút khác nhau thì cho cả cụm nghỉ tới at +
+    OP_502_HOLD_SEC (không rút ngắn lệnh nghỉ dài hơn đang có). -> số nút hỏng gần đây nếu vừa cho nghỉ, không thì 0."""
+    seen = prune_op_502(g.get("op_502"), at)
+    seen[op] = {**(seen.get(op) or {}), _mkey(miner)[:16]: int(at)}
+    g["op_502"] = seen
+    n = len(seen[op])
+    if n < OP_502_NODES:
+        return 0
+    oh = dict(g.get("op_hold") or {})
+    cur = oh.get(op) if isinstance(oh.get(op), dict) else {}
+    if int(cur.get("until") or 0) >= at + OP_502_HOLD_SEC:
+        return 0
+    oh[op] = {"until": int(at) + OP_502_HOLD_SEC, "miner": miner, "why": f"{n} nút lỗi 502"}
+    g["op_hold"] = oh
+    return n
 
 
 def operator_key(endpoint: str) -> str:
@@ -5432,6 +5473,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     g["op_hold"] = oh
                     log(f"[direct] tạm bỏ cả cụm miner {op} {OP_HOLD_SEC // 3600}h — nút {m['miner'][:8]}… hỏng "
                         f"lượt {int(res.get('turns') or 0) + 1}: {why_op}")
+                elif op and not rec.get("no_blame") and OP_502_RE.search(te):
+                    # Giờ THỰC lúc hỏng, không phải `now` (giờ bắt đầu lượt): lượt chạy 15-25 phút sẽ nuốt gần hết 30 phút.
+                    n_502 = note_op_502(g, op, m["miner"], now + max(0, int(clock() - t0)))
+                    if n_502:
+                        log(f"[direct] tạm bỏ cả cụm miner {op} {OP_502_HOLD_SEC // 60} phút — {n_502} nút lỗi 502 trong "
+                            f"{OP_502_WINDOW_SEC // 60} phút, mới nhất {m['miner'][:8]}…")
             out["opened"] += 1
             out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
             st["sessions"] = int(st.get("sessions") or 0) + 1

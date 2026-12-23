@@ -5339,6 +5339,90 @@ def test_miner_overload_holds_the_whole_operator(monkeypatch, three_miners):
     assert any('AbortError: Pre-lock queue deadline exceeded"' in x for x in logs), logs
 
 
+_ERR_502 = ('turn 9: HTTP 422 {\\"error\\":{\\"type\\":\\"api_error\\",\\"message\\":\\"FLOP turn failed: '
+            'https://n1.pool.example/session/turn → 502 \\",\\"code\\":\\"turn_failed\\"}}')
+
+
+def _pool_env(monkeypatch, order):
+    """Ba miner, hai nút đầu cùng cụm pool.example."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    hosts = {MINER: "n1.pool.example", M2: "n2.pool.example"}
+    monkeypatch.setenv("FLOP_DIRECT_MINERS", "\n".join(f"{a} https://{hosts[a]} qwen/qwen3-14b" for a in order))
+
+
+def _fail_502(st, at, monkeypatch, miner, **kw):
+    _pool_env(monkeypatch, [miner])
+    logs = []
+    cli = LaunchCLI(channels=(CH if miner == MINER else CH2,), state="orphaned", turns=8, error=_ERR_502)
+    step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], now=at, log=logs.append, **kw)
+    return cli, logs
+
+
+def test_two_nodes_failing_502_hold_the_operator_for_30_minutes(monkeypatch, three_miners):
+    """23/12: thefmdev hỏng 502 lần lượt ở 3 nút -> nút thứ hai hỏng thì nghỉ cả cụm 30 phút, tính từ LÚC HỎNG."""
+    st = {}
+    cli, logs = _fail_502(st, NOW, monkeypatch, MINER)
+    assert len(cli.sessions()) == 1 and not st[fd.KEY].get("op_hold"), logs         # một nút: chưa nghỉ cả cụm
+    t = [0]
+
+    def clock():
+        return t[0]
+
+    class Slow(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                t[0] += 600                                                          # phiên chạy 10 phút rồi hỏng
+            return super().__call__(cmd, env, timeout)
+    _pool_env(monkeypatch, [M2])
+    at, logs = NOW + 900, []
+    step(st, Slow(channels=(CH2,), state="orphaned", turns=8, error=_ERR_502), now=at, clock=clock, log=logs.append,
+         offers=[offer(miner=M2, min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    hold = st[fd.KEY]["op_hold"]["pool.example"]
+    assert hold["until"] == at + 600 + fd.OP_502_HOLD_SEC, logs
+    assert any("tạm bỏ cả cụm miner pool.example 30 phút — 2 nút lỗi 502" in x for x in logs), logs
+
+
+def test_operator_held_for_502_is_not_opened_until_the_hold_ends(monkeypatch, three_miners):
+    for left, n in ((60, 0), (-1, 1)):
+        _pool_env(monkeypatch, [MINER])
+        cli, st = LaunchCLI(), {fd.KEY: {"op_hold": {"pool.example": {"until": NOW + left, "miner": M2, "why": "x"}}}}
+        step(st, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+        assert len(cli.sessions()) == n
+
+
+def test_502_hold_needs_two_nodes_of_one_operator_close_together():
+    W = fd.OP_502_WINDOW_SEC
+    g = {}
+    assert fd.note_op_502(g, "a.example", MINER, NOW) == 0
+    assert fd.note_op_502(g, "a.example", MINER, NOW + 60) == 0                      # cùng một nút hỏng lại
+    assert fd.note_op_502(g, "b.example", M2, NOW + 60) == 0                         # cụm khác
+    assert fd.note_op_502(g, "a.example", M2, NOW + 60 + W) == 0                     # quá cách xa nhau
+    assert not g.get("op_hold")
+    assert fd.note_op_502(g, "a.example", MINER, NOW + 120 + W) == 2
+    assert g["op_hold"]["a.example"]["until"] == NOW + 120 + W + fd.OP_502_HOLD_SEC
+
+
+def test_502_hold_never_shortens_a_longer_hold():
+    g = {"op_hold": {"a.example": {"until": NOW + 9000}}, "op_502": {"a.example": {"x": NOW}}}
+    assert fd.note_op_502(g, "a.example", MINER, NOW) == 0 and g["op_hold"]["a.example"]["until"] == NOW + 9000
+
+
+@pytest.mark.parametrize("err,hit", [
+    ("FLOP turn failed: https://m/session/turn → 502 ", True), ("https://m/session/turn → 502 <!DOCTYPE html>", True),
+    ("https://m/session/turn → 500 {}", False), ("https://m/session/turn → 5021", False), ("got 502 tokens", False)])
+def test_502_pattern_matches_only_a_miner_502(err, hit):
+    assert bool(fd.OP_502_RE.search(err)) is hit
+
+
+def test_502_failures_survive_the_kv_backup_and_expire():
+    g = {"op_502": {"a.example": {"x": NOW - 60, "y": NOW - fd.OP_502_WINDOW_SEC}, "b.example": {"z": 1}}}
+    for level in (0, 1):
+        assert fd.durable_view(g, level=level, now=NOW)["op_502"] == {"a.example": {"x": NOW - 60}}
+    st = {}
+    assert fd.restore(st, fd.durable_view(g, now=NOW)) and st[fd.KEY]["op_502"] == {"a.example": {"x": NOW - 60}}
+
+
 def test_miner_missing_from_gateway_catalog_is_skipped(three_miners):
     logs, cli = [], CLI()
     st = {fd.KEY: {"cat_seen_since": NOW - fd.CATALOG_SEEN_SEC - 1}}
