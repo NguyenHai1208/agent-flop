@@ -76,6 +76,8 @@ SPEND_MISSING_RETRY = 600
 # (claimed-onchain) khi ví đã hết tiền -> không chi được -> không bao giờ xin lại (kẹt).
 SPEND_GATE_MAX_SEC = 1800
 _CLAIMED = ("claimed", "claimed-async", "claimed-onchain", "claimed-queued")
+# Faucet ghi lần cấp là HỎNG, chưa trả (SDK 0.19 faucet.js xếp cả hai là từ chối dứt khoát): nonce đó không dùng lại được.
+_TRANSFER_FAILED = ("transfer_failed", "transfer_preparation_failed")
 _TRANSFERS = {"transfer", "transferkeepalive", "transferallowdeath"}
 _BATCHES = {"batch", "batchall", "forcebatch"}
 _PLANCK = 10 ** 18
@@ -372,7 +374,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         wait = _wait_s(hdr, body)
         if st == 200 and state_ in ("included", "finalized"):
             return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
-        if st == 502 or state_ == "transfer_failed":
+        if st == 502 or state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
             rec["nonce"] = None                                    # kết quả cuối, chưa trả: nonce mới cao hơn
             rec.pop("receipt", None)
             return done("async-transfer-failed", retry=60)
@@ -500,9 +502,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                "Agent tạm dừng xin 7 ngày; cần FLOP xác nhận faucet có nhận ví ed25519 không."))
         if reason == "grant_pending":
             rec["queued"] = nonce                                # faucet đã nhận nonce này, đang xếp hàng cấp
-        if reason == "transfer_failed":
+        if reason in _TRANSFER_FAILED:
             rec["nonce"] = None                                  # kết quả cuối, chưa trả: ký nonce cao hơn
-            return done("refused:transfer_failed", retry=max(60, wait or 0))
+            return done(f"refused:{reason}", retry=max(60, wait or 0))
         if reason == "faucet_busy" and body.get("queue") != "busy":
             # Hàng đợi CỦA faucet đầy: grant chưa ký bị rút và nonce bị ghi là hỏng -> lần sau ký nonce CAO HƠN. Chỉ
             # queue="busy" (đầy ở edge/proxy, chưa tới faucet) mới gửi lại cùng nonce. Trước đây luôn giữ nonce ->

@@ -709,3 +709,21 @@ def test_spread_counts_the_faucets_wait_from_the_answer_not_from_the_start_of_th
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda *_: None)
     assert len(c.sent) == 4 and not out.startswith("retry:503")
     assert c.t + wait - 2 <= rec["next_ts"] <= c.t + wait + fac.EDGE_MARGIN_SEC + 2
+
+
+@pytest.mark.parametrize("reason", ["transfer_failed", "transfer_preparation_failed"])
+def test_a_failed_unpaid_transfer_is_final_and_the_next_claim_signs_a_higher_nonce(reason):
+    sent = []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([(503, {"reason": reason}, None)], sent))
+    assert out == f"refused:{reason}" and rec["nonce"] is None and rec["next_ts"] == int(NOW) + 60
+    fac.run_step(rec, KEY, ADDR, NOW + 61, _get(), _post([BUSY], sent))
+    assert int(sent[1][1]["nonce"]) > int(sent[0][1]["nonce"])
+
+
+@pytest.mark.parametrize("status", [{"status": "transfer_preparation_failed"},
+                                    {"status": "failed", "reason": "transfer_preparation_failed"}])
+def test_an_accepted_claim_whose_transfer_could_not_be_prepared_is_dropped(status):
+    sent = []
+    rec, out, _ = fac.run_step({"wallet": ADDR, "nonce": str(int(NOW * 1000)), "receipt": "r"}, KEY, ADDR, NOW, _get(),
+                               _post([], sent), http_status=lambda u, r: (200, status, {}))
+    assert out == "async-transfer-failed" and not sent and rec["nonce"] is None and "receipt" not in rec
