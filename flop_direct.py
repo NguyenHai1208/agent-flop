@@ -738,7 +738,10 @@ def min_miner_fee_ceiling() -> float:
 # giữ chỗ cho ví (miner đếm offer chưa dùng vào số chỗ) -> không gửi giao dịch nào khi chỗ đã bị lấy.
 # Hỏi song song từng nhóm SLOT_WATCH_BATCH miner theo thứ tự ưu tiên, dừng khi đủ offer cho số phiên còn mở được (offer
 # đã ký mà không dùng vẫn chiếm chỗ của miner tới khi hết hạn).
-SLOT_WATCH_EVERY = 15
+# 24/12: nhiều ví cùng tranh chỗ trống, và miner hết chỗ tự hẹn "retry_after_seconds": 3 -> hỏi mỗi 5 s thay vì 15 s.
+# Miner TẠM DỪNG thì vẫn 15 s: hỏi dày hơn vô ích.
+SLOT_WATCH_EVERY = 5
+SLOT_WATCH_PAUSED_EVERY = 15
 SLOT_WATCH_N = 12
 SLOT_WATCH_BATCH = 4
 SLOT_WATCH_TIMEOUT = 8
@@ -6079,7 +6082,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return stop
 
     # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
-    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}}
+    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}}
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
     def fit(x) -> bool:
@@ -6103,9 +6106,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return [x for x in price_miss.values() if not blocked(x)
                 and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights)]
 
+    def watch_rank(x) -> int:
+        """0 = lần ký gần nhất (24 giờ) đòi cọc trong trần, 1 = chưa biết, 2 = từng đòi quá trần."""
+        low, limit = offer_min_known(mstate(x), now), cfg.get("max_flop") or cfg.get("escrow_cap")
+        return 1 if not low or not limit else 0 if Decimal(str(low)) <= Decimal(str(limit)) else 2
+
     def busy_list():
         got = []
-        for x in rr:
+        for x in sorted(rr, key=watch_rank):                          # sort ổn định: cùng hạng giữ thứ tự nhóm
             if (len(got) < SLOT_WATCH_N and x.get("endpoint") and blocked(x) == "backoff"
                     and str(mstate(x).get("wait_why") or "") in WATCH_WHY
                     and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)
@@ -6118,7 +6126,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         t0 = clock()
         tick()                            # 24/12: canh chỗ ~8 phút không xin faucet -> lỡ 4/12 khung giờ xin, ví cạn cứ cạn
         _sleep(SLOT_WATCH_EVERY)
-        eps = {str(x["endpoint"]).rstrip("/"): x for x in busy}
+        # Mốc theo watch["spent"]: vòng này rơi vào giây spent + SLOT_WATCH_EVERY của đợt canh.
+        eps = {str(x["endpoint"]).rstrip("/"): x for x in busy
+               if watch["next"].get(_mkey(x["miner"]), 0) <= watch["spent"] + SLOT_WATCH_EVERY}
         need = max(1, min(cfg["per_run"] - out["opened"], cfg["parallel"]) - len(flights))
         limit = cfg.get("max_flop") or cfg.get("escrow_cap")
         got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need, limit) if eps else {}
@@ -6129,6 +6139,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             x, k, why = eps[ep], _mkey(eps[ep]["miner"]), OFFER_STATUS.get(ep) or ""
             s = mstate(x)
             wait_s, wait_why = offer_refusal_wait(why)
+            if not rows and wait_why == PAUSED_WHY:
+                watch["next"][k] = watch["spent"] + SLOT_WATCH_PAUSED_EVERY
             low = offer_rows_min(rows)
             if low is not None:
                 note_offer_min(s, low, now)
@@ -6209,7 +6221,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         log(f"[direct] chờ giá trở lại trong danh mục, tối đa {PRICE_WAIT_SEC}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in price_waiting()) if not busy else
                             f"[direct] mọi miner tốt đều kín chỗ hoặc tạm dừng — canh chỗ trống {len(busy)} miner, mỗi "
-                            f"{SLOT_WATCH_EVERY}s, tối đa {slot_watch_sec()}s: "
+                            f"{SLOT_WATCH_EVERY}s (tạm dừng: {SLOT_WATCH_PAUSED_EVERY}s), tối đa {slot_watch_sec()}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy))
                     watch_round(busy)
                     continue

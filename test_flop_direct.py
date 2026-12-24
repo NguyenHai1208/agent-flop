@@ -5389,7 +5389,7 @@ def test_slot_watch_retries_busy_miners_and_opens_when_one_frees(monkeypatch, th
     logs, st, cli = [], {}, MultiCLI()
     r = step(st, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
     assert cli.miners() == [M2] and r["outcome"] == "opened"
-    assert any("canh chỗ trống" in x for x in logs) and any("vừa có chỗ (trước đó 2/2) sau 15 giây canh" in x for x in logs), logs
+    assert any("canh chỗ trống" in x for x in logs) and any("vừa có chỗ (trước đó 2/2) sau 5 giây canh" in x for x in logs), logs
 
 
 def _gone(miner, mh):
@@ -5422,7 +5422,7 @@ def test_slot_watch_uses_every_offer_signed_in_one_round_without_asking_again(mo
          log=logs.append)
     assert sorted(cli.miners()) == sorted([M2, M3]), logs
     assert len(first) == 3 and len(mail) == 1 and len(polled) == 6
-    assert sum("vừa có chỗ" in x and "sau 30 giây canh" in x for x in logs) == 2, logs
+    assert sum("vừa có chỗ" in x and "sau 10 giây canh" in x for x in logs) == 2, logs
 
 
 def test_slot_watch_opens_on_a_paused_miner_that_resumes(monkeypatch, three_miners):
@@ -5440,7 +5440,7 @@ def test_slot_watch_opens_on_a_paused_miner_that_resumes(monkeypatch, three_mine
         return [offer(miner=M2, model_hash=MH)] if "m2" in ep and polled.count(ep) == 3 else paused(ep)
     cli, logs = MultiCLI(), []
     step({}, cli, offers_fn=_gone, request_offer_fn=paused, watch_offer_fn=poll, log=logs.append)
-    assert cli.miners() == [M2] and any("vừa có chỗ sau 45 giây canh" in x for x in logs), logs
+    assert cli.miners() == [M2] and any("vừa có chỗ sau 35 giây canh" in x for x in logs), logs
 
 
 def test_slot_watch_drops_a_miner_that_fails_and_never_reserves_on_an_unusable_one(monkeypatch, three_miners):
@@ -5459,7 +5459,7 @@ def test_slot_watch_drops_a_miner_that_fails_and_never_reserves_on_an_unusable_o
     cli = MultiCLI()
     step(st, cli, offers_fn=_gone, request_offer_fn=_busy_everywhere([]), watch_offer_fn=poll)
     ms = st[fd.KEY]["miners"]
-    assert not cli.miners() and polled.count("https://m1.example") == 4 and polled.count("https://m2.example") == 1
+    assert not cli.miners() and polled.count("https://m1.example") == 12 and polled.count("https://m2.example") == 1
     assert not any("m3" in e for e in polled) and "404" in ms[fd._mkey(M2)]["wait_why"]
 
 
@@ -5517,6 +5517,44 @@ def test_model_missing_from_the_catalog_only_skips_that_miner(monkeypatch, three
     assert len(held) == 1 and held[0]["wait_until"] == NOW + 900 and not held[0].get("fail_streak")
 
 
+def test_slot_watch_asks_a_full_miner_every_5s_and_a_paused_one_every_15s(monkeypatch, three_miners):
+    naps, polled = [], []
+    monkeypatch.setattr(fd, "_sleep", naps.append)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
+
+    def busy(ep):
+        fd.OFFER_STATUS[ep.rstrip("/")] = ('HTTP 503 {"error":"miner_temporarily_paused"}' if "m2" in ep
+                                           else 'HTTP 503 {"error":"no free capacity for another offer"}')
+        return []
+
+    def poll(ep):
+        polled.append((sum(naps), ep))
+        return busy(ep)
+    step({}, MultiCLI(), offers_fn=_gone, request_offer_fn=busy, watch_offer_fn=poll)
+    at = {h: [t for t, ep in polled if h in ep] for h in ("m1", "m2", "m3")}
+    assert at["m1"] == at["m3"] == list(range(5, 61, 5)) and at["m2"] == [5, 20, 35, 50], at
+
+
+def test_slot_watch_puts_miners_known_to_take_a_deposit_under_the_cap_first(monkeypatch, three_miners):
+    """M1 từng đòi quá trần (đã quá 6 giờ nên được canh lại), M2 chưa biết giá, M3 từng nhận 0,5: chỉ đủ chỗ canh 2 miner."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setattr(fd, "SLOT_WATCH_N", 2)
+    monkeypatch.setattr(fd, "SLOT_WATCH_BATCH", 1)
+    for k, v in {"SLOT_WATCH_SEC": "10", "MAX_FLOP": "1.25", "ESCROW_BY_OFFER": "on"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    old = NOW - fd.OVER_CAP_SEC - 60
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(MINER): {"offer_min": [4, old]},
+                                                         fd._mkey(M3): {"offer_min": [0.5, old]}}}}
+    polled = []
+
+    def poll(ep):
+        polled.append(ep)
+        fd.OFFER_STATUS[ep] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    step(st, MultiCLI(), offers_fn=_gone, request_offer_fn=_busy_everywhere([]), watch_offer_fn=poll)
+    assert [e[8:10] for e in polled] == ["m3", "m2", "m3", "m2"], polled
+
+
 def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
@@ -5545,7 +5583,7 @@ def test_the_faucet_keeps_its_rhythm_while_the_bot_watches_for_a_free_slot(monke
         raise RuntimeError("faucet hỏng không được làm hỏng lượt")
 
     step({}, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=req, tick_fn=tick, log=logs.append)
-    assert len(ticks) == 4 and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), ticks
+    assert len(ticks) == 12 and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), ticks
 
 
 @pytest.mark.parametrize("bal,age,by_offer,stops", [
@@ -7680,8 +7718,8 @@ def test_multiturn_gates_use_the_real_session_length(monkeypatch, three_miners):
     r = step({}, cli, request_offer_fn=lambda e: asked.append(e) or [offer(miner=MINER, model_hash=MH)],
              deadline=1000.0 + 2900, **kw)                                  # đủ cho 2700, không đủ cho 3000 + nạp keystore
     assert r["outcome"] == "run_budget" and asked == [] and cli.calls == []
-    # Còn đủ giờ mở ngay nhưng không đủ để canh thêm 30 s: hỏi mỗi miner một lần, không ngủ canh chỗ.
-    step({}, MultiCLI(), request_offer_fn=_busy_everywhere(asked), deadline=1000.0 + 3000 + fd.IMPORT_RESERVE_SEC + 35, **kw)
+    # Còn đủ giờ mở ngay nhưng không đủ để canh thêm một vòng: hỏi mỗi miner một lần, không ngủ canh chỗ.
+    step({}, MultiCLI(), request_offer_fn=_busy_everywhere(asked), deadline=1000.0 + 3000 + fd.IMPORT_RESERVE_SEC + 34, **kw)
     assert len(asked) == 3 and fd.SLOT_WATCH_EVERY not in naps
 
 
