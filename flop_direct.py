@@ -1729,6 +1729,33 @@ globalThis[Symbol.for("flop.offerWhy")] = (get) => {
     return "?";
   }
 };
+// Offer sống ~1-4 phút mà gateway chậm nên lúc mở kênh offer hay đã (sắp) hết hạn. SDK xin miner ký lại đúng MỘT lần; miner
+// còn giữ chỗ cho offer cũ (SDK đòi hơn 30 block, offer cũ còn dưới mức đó) thì từ chối và mất phiên (26/90 phiên, 24/12).
+// Xin lại đều đặn tới khi chỗ được nhả, chỉ nhận offer còn đủ hạn tính cả thời gian đã chờ. Offer không vừa vì lý do khác: một lần như cũ.
+const OFFER_WAIT = Math.min(180000, Number(String(process.env.FLOP_OFFER_WAIT_MS || "0").replace(/[^0-9]/g, "")) || 0);
+if (OFFER_WAIT > 0) {
+  const EVERY = Number(process.env.FLOP_OFFER_POLL_MS) || 5000, MARGIN = 30, MIN_BLOCK_MS = 1400;
+  const say = (m) => process.stderr.write("[fresh-offer] " + m + "\\n");
+  globalThis[Symbol.for("flop.freshOffer")] = async (ask, listed, block) => {
+    const left = (o) => Number(o.expiry) - Number(block);
+    if (!listed.length || !listed.every(({ offer }) => left(offer) <= MARGIN)) return ask();
+    const t0 = Date.now(), sec = () => Math.round((Date.now() - t0) / 1000);
+    for (let n = 1; ; n++) {
+      let got = [];
+      try { got = (await ask()) || []; } catch { got = []; }
+      const need = MARGIN + 5 + (Date.now() - t0) / MIN_BLOCK_MS;
+      if (got.some(({ offer }) => left(offer) > need)) {
+        say("offer cũ hết hạn — miner ký offer mới sau " + n + " lần xin, " + sec() + " s");
+        return got;
+      }
+      if (Date.now() - t0 + EVERY > OFFER_WAIT) {
+        say("offer cũ hết hạn — miner không ký offer mới sau " + n + " lần xin, " + sec() + " s");
+        return [];
+      }
+      await new Promise((r) => setTimeout(r, EVERY));
+    }
+  };
+}
 const UNTIL = Number(process.env.FLOP_SETTLE_UNTIL_MS) || 0;
 if (UNTIL > 0) {
   // Chain chỉ cho quyết toán <= hạn mức miner x số block kênh đã mở: miner chạy nhanh thì xong việc trước khi đủ hạn mức.
@@ -2038,12 +2065,15 @@ const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
 // Tip cho miner: mức cọc mở kênh tối thiểu của SDK (cfg.minChannelPlanck, CLI không có tham số đặt).
 const OA = String(process.env.FLOP_OPEN_ATOMS || "").replace(/[^0-9]/g, "");
 const HO = /(const openingMinimum = max\\(worst, )cfg\\.minChannelPlanck \\?\\? 0n(?=\\);)/;
+// Xin lại offer khi offer cũ hết hạn (flop.freshOffer).
+const OW = Number(String(process.env.FLOP_OFFER_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
+const HW = /requested = await this\\.rt\\.requestOffer\\(\\);/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH && !SU && !OO && !OA) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU && !OO && !OA && !OW) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -2096,6 +2126,11 @@ export async function load(url, context, nextLoad) {
   if (OO && HB.test(src)) {
     src = src.replace(HB, '$1if (true) throw new Error("no miner-signed offer fits this session; bare open is off (" + globalThis[Symbol.for("flop.offerWhy")]?.(() => [listed, offers, block, rate, worstGn, cfg.maxChannelPlanck]) + ")");\\n            $2');
     process.stderr.write("[offer-only] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (OW && HW.test(src)) {
+    src = src.replace(HW, 'requested = await globalThis[Symbol.for("flop.freshOffer")](() => this.rt.requestOffer(), listed, block);');
+    process.stderr.write("[fresh-offer] bật trong " + where + "\\n");
     hit = true;
   }
   if (OA && HO.test(src)) {
@@ -2168,6 +2203,7 @@ def turn_timeout_ms() -> int:
     return 0 if n in (0, 60000) else max(60000, min(600000, n))
 
 
+OFFER_WAIT_MS = 90_000             # offer cũ hết hạn lúc mở kênh: xin miner ký lại tối đa chừng này (30 block chót của offer cũ ~62 s)
 MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
 
 
@@ -3854,7 +3890,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
         pass
     _write_sdk_hook(work)
     return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
-            "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000),
+            "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000), "FLOP_OFFER_WAIT_MS": str(OFFER_WAIT_MS),
             "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -4031,7 +4067,7 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
-_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]")     # dòng hook SDK in ra stderr
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]")     # dòng hook SDK in ra stderr
 
 
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
@@ -4066,6 +4102,9 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
         if env.get("FLOP_OFFER_ONLY") and chans and not any(x.startswith("[offer-only] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chặn mở kênh không cần offer không khớp mã SDK trong image CLI")
+        if env.get("FLOP_OFFER_WAIT_MS") and "no miner-signed offer fits" in txt and not any(
+                x.startswith("[fresh-offer] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá xin lại offer không khớp mã SDK trong image CLI — SDK chỉ xin offer mới một lần")
         if env.get("FLOP_OPEN_ATOMS") and chans and not any(x.startswith("[tip] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá tip không khớp mã SDK trong image CLI — kênh mở ở mức miner đòi, KHÔNG có tip")
         if env.get("FLOP_SETTLE_UNTIL_MS") and any("calibrated allowance cannot cover" in str(c.get("note")) for c in chans or []) \

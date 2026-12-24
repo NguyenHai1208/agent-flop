@@ -7081,6 +7081,57 @@ console.log(JSON.stringify([await go(true), await go(false)]));
         assert any(key in b.lower() for key, _, _ in fd.PRE_OPEN_SOFT)
 
 
+@pytest.mark.parametrize("on,left,replies,want", [
+    (True, 20, [None, None, 500], [500, 3]),       # miner nhả chỗ ở lần xin thứ ba
+    (True, -55, [25, 500], [500, 2]),              # offer trả về cũng sắp hết hạn: xin tiếp
+    (True, -55, [], ["none", "many"]),             # miner không ký nữa: dừng khi hết giờ
+    (True, 474, [None, 500], ["none", 1]),         # offer cũ còn hạn, hỏng vì lý do khác: một lần như SDK
+    (False, 20, [None, 500], ["none", 1]),
+])
+def test_sdk_hook_asks_again_when_the_offer_expired(tmp_path, on, left, replies, want):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text("""export class LongSession {
+    async planPurchase(listed, block) {
+            let requested = [];
+            try {
+                requested = await this.rt.requestOffer();
+            }
+            catch { /* the miner has none to give */ }
+            return requested[0]?.offer.expiry - block;
+    }
+}
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const [left, replies] = JSON.parse(process.argv[2]);
+let n = 0;
+const s = new LongSession();
+s.rt = { requestOffer: async () => { const r = replies[n++]; if (r === undefined) throw new Error("503"); return r === null ? [] : [{ offer: { expiry: 1000n + BigInt(r) } }]; } };
+let got;
+try { got = Number(await s.planPurchase([{ offer: { expiry: 1000n + BigInt(left) } }], 1000n)); } catch { got = "none"; }
+console.log(JSON.stringify([got, n]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_OFFER_POLL_MS": "10"}
+    if on:
+        env["FLOP_OFFER_WAIT_MS"] = "300"
+    p = subprocess.run([node, "main.js", json.dumps([left, replies])], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    got, n = json.loads(p.stdout)
+    assert got == want[0] and (n > 3 if want[1] == "many" else n == want[1])
+    assert ("[fresh-offer] bật trong" in p.stderr) is on
+    assert ("miner không ký offer mới" in p.stderr) is (want[1] == "many")
+
+
+def test_multiturn_sessions_ask_for_a_fresh_offer(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    cli = LaunchCLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    assert cli.sessions() and all(c["env"]["FLOP_OFFER_WAIT_MS"] == str(fd.OFFER_WAIT_MS) for c in cli.sessions())
+
+
 @pytest.mark.parametrize("via,want", [("offer", "1"), ("auto", None)])
 def test_multiturn_channels_are_offer_only_when_configured(monkeypatch, via, want):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
