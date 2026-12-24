@@ -5164,6 +5164,29 @@ def test_the_fee_of_every_session_is_kept_before_it_opens(monkeypatch, three_min
     assert len(cli.sessions()) == sessions, logs
 
 
+@pytest.mark.parametrize("balance,cheap,opens", [("6.2", 0.5, True), ("6.2", None, False), ("6.0", 0.5, False)])
+def test_a_miner_asking_more_than_the_wallet_has_does_not_end_the_run(monkeypatch, three_miners, balance, cheap, opens):
+    """Ví còn 0.6 FLOP dùng được: miner đòi 1.25 làm dừng cả lượt dù miner khác chỉ đòi 0.5 (nhánh cũ cần dư >= 4 FLOP)."""
+    for k, v in {"MULTITURN": "on", "MAX_FLOP": "1.25", "ESCROW_BY_OFFER": "on", "MAX_PER_RUN": "3", "PARALLEL": "3",
+                 "MIN_SESSION_FLOP": "4", "FEE_RESERVE": "4.5", "FEE_PER_SESSION": "1", "OPEN_PRIORITY_FLOP": "0.1"}.items():
+        monkeypatch.setenv("FLOP_DIRECT_" + k, v)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    ep, asked = {e["endpoint"].rstrip("/"): e for e in fd.config()[0]["miners"]}, []
+
+    def ask(endpoint, *a, **k):
+        e = ep[endpoint.rstrip("/")]
+        asked.append(e["miner"])
+        amt = 5 * 10 ** 17 if cheap and e["miner"] == M3 else 125 * 10 ** 16
+        return [offer(miner=e["miner"], min_escrow=amt, model_hash=e["model_hash"] or MH, max_turns=1024)]
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(M3): {"offer_min": [cheap, NOW - 8 * 3600]}} if cheap else {}}}
+    cli, logs = LaunchCLI(), []
+    r = step(st, cli, offers_fn=_no_indexer, request_offer_fn=ask, prompts=["Q?"], balance_fn=lambda a: balance, log=logs.append)
+    used = [c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.sessions()]
+    assert used == ([M3] if opens else []), logs
+    if not opens:
+        assert r["outcome"] == "low_balance" and len(asked) == 1, (r, asked)          # không ai rẻ hơn: thôi, khỏi giữ chỗ
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,

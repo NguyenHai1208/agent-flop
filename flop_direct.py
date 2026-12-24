@@ -6560,7 +6560,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             av = avail()
             if av is not None and Decimal(max_flop) > av:
                 last = ("low_balance", low_reason(max_flop))
-                if esc is not None and Decimal(esc) > av >= min_session_flop():
+                # Cọc theo offer: đi tiếp khi biết (24 giờ qua) còn miner nhận mức vừa ví; không ai rẻ hơn thì dừng, khỏi giữ chỗ.
+                fits = by_offer and any(0 < offer_min_known(mstate(x), now) <= av for x in miners)
+                if esc is not None and Decimal(esc) > av and (fits or av >= min_session_flop()):
                     # Chỉ MINER NÀY đòi cọc tối thiểu vượt số khả dụng: miner khác có thể nhận cọc nhỏ hơn.
                     st.update(wait_until=now + 300, wait_why="đòi cọc tối thiểu vượt số khả dụng")
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — đòi cọc tối thiểu {esc} FLOP > khả dụng "
