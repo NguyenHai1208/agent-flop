@@ -3809,7 +3809,7 @@ def _claim_wallet_txs(addr):
 
 
 MID_CLAIM_SEC = 60    # giữa lượt mua trực tiếp: gọi bước faucet tối đa mỗi phút (rẻ: ngoài giờ/khung thì không gọi mạng),
-                      # để không lỡ cửa 5 phút đầu khung :10/:30/:50 của GitHub
+                      # để nhịp xin rải đều (hoặc cửa đầu khung khi tắt rải đều) không bị ngắt trong lượt dài
 
 
 def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
@@ -6382,7 +6382,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
 
         def mid_claim():
             # Lượt chờ phiên dài (tới ~50 phút) chặn các lượt 5 phút -> faucet chỉ được xin ~1 lần/giờ. Giữa lượt: thử xin
-            # theo nhịp của bước faucet (tự đợi đủ 20 phút giữa các đợt; tối đa 1 lần gọi mỗi MID_CLAIM_SEC). Chạy nền:
+            # theo nhịp của bước faucet (tự giữ khoảng cách giữa các lần xin; tối đa 1 lần gọi mỗi MID_CLAIM_SEC). Chạy nền:
             # phiên xong giữa đợt vẫn được xử lý ngay.
             if not testnet:
                 return

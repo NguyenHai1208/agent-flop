@@ -115,6 +115,19 @@ SLOT_LEN_MIN = 10
 SLOT_END_MARGIN_SEC = 20
 GITHUB_SLOT_OFFSET_MIN = 10
 HOME_SLOT_OFFSET_MIN = 0
+# RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
+# 5 phút xin của mỗi khung. Mỗi lần gửi cách lần trước chừng này giây, nối tiếp qua các lượt 5 phút, xin trong mọi khung giờ.
+# 80 s = 15 lần / 20 phút, bằng tổng số lần của lịch khung. Một lượt gửi trong tối đa SPREAD_RUN_SEC để không đè lượt sau.
+SPREAD_RUN_SEC = 240
+
+
+def spread_sec() -> int:
+    """FLOP_FAUCET_SPREAD_SEC: giây giữa hai lần xin khi rải đều (60..240); rỗng / 0 / sai = tắt (xin theo khung)."""
+    try:
+        v = int(float(os.environ.get("FLOP_FAUCET_SPREAD_SEC", "").strip() or 0))
+    except (ValueError, OverflowError):
+        return 0
+    return max(60, min(SPREAD_RUN_SEC, v)) if v > 0 else 0
 
 
 def slot_offset(env: str, default: int):
@@ -285,8 +298,15 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     gate_fresh = now_i - int(rec.get("last_ok_ts") or 0) < SPEND_GATE_MAX_SEC
     if after_grant and spent_since is not None and not spent_ok and not rec.get("receipt") and gate_fresh:
         return rec, "wait", None                       # chưa chi đủ phần cấp trước: faucet sẽ từ chối, khỏi gửi
-    if now_i < int(rec.get("next_ts") or 0) and not (after_grant and spent_ok):
-        return rec, "wait", None
+    spread = spread_sec() if sleep is not None else 0
+    due_in = int(rec.get("next_ts") or 0) - now_i
+    run_left = SPREAD_RUN_SEC
+    if due_in > 0 and not (after_grant and spent_ok):
+        if due_in > spread:
+            return rec, "wait", None
+        sleep(due_in)                              # rải đều: lần kế tiếp sắp tới giờ, chờ ngay trong lượt để giữ nhịp
+        now, now_i, run_left = now + due_in, now_i + due_in, run_left - due_in
+    t0 = time.monotonic()
     base = base_url()
 
     def done(outcome, alert=None, retry=None):
@@ -389,7 +409,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             elif r[0] != "lost":
                 return r
 
-    slot = slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN) if sleep is not None else None
+    slot = slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN) if sleep is not None and not spread else None
     slot_ok, slot_left, slot_next = slot_info(now_i, slot)
     was_closed = str(rec.get("last_outcome") or "").startswith("faucet-closed")
     if not slot_ok and not was_closed:
@@ -422,6 +442,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     use_async = chain.get("asyncClaims") is True and http_status is not None
     wrapped = rec.get("variant") == "wrapped"
     tries, pause, busy_wait = burst_config() if sleep is not None else (1, 0, 0)
+    if spread:
+        tries, pause = 1 + max(0, run_left) // spread, spread
     if slot is not None:
         tries = slot_tries(tries, pause, slot_left)    # đợt phải xong trước khung của máy nhà
         busy_wait = slot_next                          # đợt sau: đúng đầu khung kế tiếp của GitHub
@@ -498,6 +520,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 sleep(pause)
                 slept += pause
                 continue
+            if spread:
+                # Lần kế tiếp đúng một nhịp sau lần vừa gửi (tính cả thời gian chờ faucet trả lời), thường ở lượt sau.
+                gone = max(slept, int(time.monotonic() - t0))
+                return done(f"retry:{st}:{reason}:spread{busy_n}", retry=gone + max(spread, wait or 0))
             if tries > 1:
                 # Hết đợt mà vẫn bận (hoặc faucet hẹn lâu hơn nhịp đợt): đợt sau tính từ ĐẦU đợt này.
                 return done(f"retry:{st}:{reason}:burst{busy_n}",

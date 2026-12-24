@@ -624,3 +624,77 @@ def test_spend_missing_refusal_is_marked_and_cleared_by_a_grant():
     rec2, out2, _ = fac.run_step(dict(rec, next_ts=0), KEY, ADDR, NOW + 700, _get(),
                                  _post([(200, {"success": True, "amount": 10, "txHash": "0x1"}, None)], sent), spent_since=1.0)
     assert out2.startswith("claimed") and "spend_missing_ts" not in rec2
+
+
+# --- rải đều các lần xin (24/12) --------------------------------------------------------------------------------------
+class _Clock:
+    """Đồng hồ giả: ngủ và mỗi lần gửi (`cost` giây) đều làm giờ trôi."""
+
+    def __init__(self, monkeypatch, start, cost=1.0):
+        self.t, self.cost, self.sent = float(start), cost, []
+        monkeypatch.setattr(fac.time, "monotonic", lambda: self.t)
+
+    def sleep(self, s):
+        assert s > 0
+        self.t += s
+
+    def post(self, answer):
+        def p(url, body):
+            self.sent.append((self.t, body["nonce"]))
+            self.t += self.cost
+            return answer() if callable(answer) else answer
+        return p
+
+
+def _spread(monkeypatch, v="80"):
+    monkeypatch.setenv("FLOP_FAUCET_SPREAD_SEC", v)
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+
+
+@pytest.mark.parametrize("cost", [0.3, 9.0])
+def test_spread_keeps_one_even_pace_across_runs_in_every_slot(monkeypatch, cost):
+    _spread(monkeypatch)
+    base = 1_795_599_600
+    c, rec, free = _Clock(monkeypatch, base, cost), {}, base
+    for i in range(24):                                                     # 2 giờ, mỗi 5 phút một lượt (không chồng nhau)
+        c.t = max(base + 300 * i + 25, free)
+        t0 = c.t
+        rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(BUSY), sleep=c.sleep, log=lambda *_: None)
+        rec = json.loads(json.dumps(rec))
+        assert out.startswith("retry:503:faucet_busy:spread")
+        assert c.t - t0 <= fac.SPREAD_RUN_SEC + 5 * cost                    # xong trước lượt sau
+        free = c.t + 5
+    ts = [t for t, _ in c.sent]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    assert min(gaps) >= 79 and max(gaps) <= 150, gaps                       # không dồn, không có khoảng trống dài
+    assert 70 <= len(ts) <= 90                                              # lịch khung cũ: 6 đợt x 15 = 90 lần
+    assert {int(t % 1200) // 300 for t in ts} == {0, 1, 2, 3}               # có xin ở mọi phần của chu kỳ 20 phút
+    assert len({n for _, n in c.sent}) == 1                                 # bận ở edge: giữ nguyên nonce
+
+
+def test_spread_stops_at_a_grant_and_respects_longer_waits(monkeypatch):
+    _spread(monkeypatch)
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    c, ans = _Clock(monkeypatch, NOW), iter([BUSY, ok])
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda *_: None)
+    assert out == "claimed" and len(c.sent) == 2 and rec["nonce"] is None
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t + 5, _get(), c.post(BUSY), sleep=c.sleep, spent_since=0.0)
+    assert out == "wait" and len(c.sent) == 2                               # chưa chi: không gửi
+    for wait, sent in ((3000, 1), (7200, 1)):                               # faucet hẹn xa: dừng ngay, chờ đúng giờ hẹn
+        c = _Clock(monkeypatch, NOW)
+        slow = (503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": wait}, None)
+        rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), c.post(slow), sleep=c.sleep, log=lambda *_: None)
+        assert len(c.sent) == sent and rec["next_ts"] >= int(NOW) + wait
+        assert fac.run_step(rec, KEY, ADDR, NOW + 300, _get(), c.post(slow), sleep=c.sleep)[1] == "wait"
+    c = _Clock(monkeypatch, NOW)                                            # Cloudflare chặn: giữ nonce, nghỉ >= 15 phút
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), c.post((429, None, {})), sleep=c.sleep, log=lambda *_: None)
+    assert out == "edge-rate-limited:429" and rec["nonce"] and rec["next_ts"] >= int(NOW) + fac.EDGE_LIMIT_WAIT
+
+
+def test_spread_off_or_invalid_keeps_the_slot_schedule(monkeypatch):
+    for v, want in (("", 0), ("0", 0), ("abc", 0), ("inf", 0), ("-5", 0), ("5", 60), ("80", 80), ("9999", 240)):
+        monkeypatch.setenv("FLOP_FAUCET_SPREAD_SEC", v)
+        assert fac.spread_sec() == want
+    _spread(monkeypatch, "0")
+    rec, out, _ = fac.run_step({}, KEY, ADDR, 1_795_599_600 + 300, _get(), _post([], []), sleep=lambda s: None)
+    assert out == "wait-slot"
