@@ -6150,7 +6150,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 log(f"[direct] miner {x['miner'][:8]}… có giá trở lại sau {watch['spent']} giây — xét lại")
         watch["ready"] = free
         watch["keys"] = free or [_mkey(x["miner"]) for x in busy]
-        watch["extra"] += len(free)
+        # Miner vừa thả ra luôn còn lượt thử, kể cả khi vòng chọn trước đã đếm quá giới hạn.
+        watch["extra"] = max(watch["extra"], tried - len(miners) * cfg["per_run"]) + len(free)
 
     def need_sec():
         """Thời gian một phiên cần từ lúc này: nhiều lượt = cả mt_session_timeout (dài hơn cfg["timeout"]) + nạp keystore."""
@@ -6186,6 +6187,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 m = order[i]
                 why = ("đang chạy phiên song song" if any(_mkey(f.ctx["m"]["miner"]) == _mkey(m["miner"]) for f in flights)
                        else blocked(m))
+                if not why and _mkey(m["miner"]) in price_miss and no_price(m):
+                    # 24/12 08:22Z: vắng giá không có giờ nghỉ nên bị chọn lại liên tục, hết số lần thử của lượt -> miner có
+                    # giá / có chỗ trở lại lúc canh không còn được thử.
+                    why = "no_price"
                 if not why:
                     pick = m
                     tried += 1 if watch["keys"] else i + 1
@@ -6277,6 +6282,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     log(f"[direct] miner {m['miner'][:8]}… đang vắng giá trong danh mục — chưa xin offer, thử miner khác")
                 last = ("no_price", f"miner {m['miner'][:8]}…: đang vắng giá trong danh mục")
                 continue
+            price_miss.pop(_mkey(m["miner"]), None)
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None

@@ -5105,6 +5105,40 @@ def test_a_miner_whose_price_comes_back_is_used_in_the_same_run(monkeypatch, thr
         assert not used and not asked and len(sleeps) == fd.PRICE_WAIT_SEC // fd.SLOT_WATCH_EVERY, (len(sleeps), logs)
 
 
+@pytest.mark.parametrize("back", ["price", "slot"])
+@pytest.mark.parametrize("per_run", ["1", "2", "3"])
+def test_an_unpriced_miner_does_not_use_up_the_tries_of_the_run(monkeypatch, three_miners, back, per_run):
+    """24/12 08:22Z: miner vắng giá bị chọn lại liên tục -> hết số lần thử, miner có giá / có chỗ trở lại không được thử."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", per_run)
+    miners = fd.config()[0]["miners"]
+    model, ep = {e["miner"]: e["model"] for e in miners}, {e["endpoint"].rstrip("/"): e["miner"] for e in miners}
+    store, cli, logs, sleeps, free = fd.CatalogStore(lambda: None), LaunchCLI(), [], [], set()
+    stranger = fg.ss58_encode(bytes([99]) * 32)
+
+    def rows(*priced):
+        return [_cat_row(stranger, *(a for a in priced if model[a] == mo), model=mo) for mo in sorted(set(model.values()))]
+    store.note(rows(M2, M3))                                       # MINER vắng giá, M2 và M3 kín chỗ
+
+    def sleep(sec):
+        sleeps.append(sec)
+        assert len(sleeps) < 500
+        if len(sleeps) == 4:
+            store.note(rows(MINER, M2, M3)) if back == "price" else free.add(M2)
+    monkeypatch.setattr(fd, "_sleep", sleep)
+
+    def ask(endpoint, *a, **k):
+        who = ep[endpoint.rstrip("/")]
+        if who == MINER or who in free:
+            return [offer(miner=who, min_escrow=5 * 10 ** 17)]
+        fd.OFFER_STATUS[endpoint.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    step({}, cli, offers_fn=_no_indexer, request_offer_fn=ask, prompts=["Q?"], catalog_store=store, log=logs.append)
+    used = {c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.sessions()}
+    assert used == {MINER if back == "price" else M2}, logs
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,
