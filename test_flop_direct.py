@@ -5072,6 +5072,39 @@ def test_miners_without_a_price_are_not_asked_for_an_offer(monkeypatch, three_mi
     assert MINER in run(None)[0]                                                     # không đọc được danh mục: như cũ
 
 
+@pytest.mark.parametrize("back_after,busy", [(4, False), (4, True), (None, False)])
+def test_a_miner_whose_price_comes_back_is_used_in_the_same_run(monkeypatch, three_miners, back_after, busy):
+    """24/12 07:35Z: một lần đọc danh mục thiếu giá của mọi miner tốt -> lượt kết thúc sau 1 phút, không chờ giá trở lại."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    miners = fd.config()[0]["miners"]
+    model, ep = {e["miner"]: e["model"] for e in miners}, {e["endpoint"].rstrip("/"): e["miner"] for e in miners}
+    store, asked, cli, logs, sleeps = fd.CatalogStore(lambda: None), [], LaunchCLI(), [], []
+    stranger = fg.ss58_encode(bytes([99]) * 32)
+    # Mỗi model đều có trong danh mục, nhưng chỉ của miner lạ (và của M3 đang kín chỗ khi `busy`).
+    base = {mo: [stranger] + ([M3] if busy and model[M3] == mo else []) for mo in model.values()}
+    store.note([_cat_row(*who, model=mo) for mo, who in base.items()])
+
+    def sleep(sec):
+        sleeps.append(sec)
+        if len(sleeps) == back_after:
+            store.note([_cat_row(*who, *([MINER] if mo == model[MINER] else []), model=mo) for mo, who in base.items()])
+    monkeypatch.setattr(fd, "_sleep", sleep)
+
+    def ask(endpoint, *a, **k):
+        asked.append(ep[endpoint.rstrip("/")])
+        if asked[-1] == M3:
+            fd.OFFER_STATUS[endpoint.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+            return []
+        return [offer(miner=asked[-1], min_escrow=5 * 10 ** 17)]
+    r = step({}, cli, offers_fn=_no_indexer, request_offer_fn=ask, prompts=["Q?"], catalog_store=store, log=logs.append)
+    used = [c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.sessions()]
+    if back_after:
+        assert used == [MINER] and r["outcome"] == "opened" and any("có giá trở lại sau" in x for x in logs), logs
+    else:
+        assert not used and not asked and len(sleeps) == fd.PRICE_WAIT_SEC // fd.SLOT_WATCH_EVERY, (len(sleeps), logs)
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,
@@ -5413,6 +5446,42 @@ def test_slot_watch_gives_up_after_its_budget(monkeypatch, three_miners):
     logs, cli = [], MultiCLI()
     step({}, cli, offers_fn=_no_indexer, request_offer_fn=req, log=logs.append)
     assert not cli.miners() and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), logs
+
+
+def test_the_faucet_keeps_its_rhythm_while_the_bot_watches_for_a_free_slot(monkeypatch, three_miners):
+    """24/12: canh chỗ ~8 phút mỗi lượt không gọi bước faucet -> lỡ 4/12 khung giờ xin trong lúc ví cạn."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "60")
+    ticks, logs = [], []
+
+    def req(endpoint):
+        fd.OFFER_STATUS[endpoint.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+
+    def tick():
+        ticks.append(1)
+        raise RuntimeError("faucet hỏng không được làm hỏng lượt")
+
+    step({}, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=req, tick_fn=tick, log=logs.append)
+    assert len(ticks) == 4 and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), ticks
+
+
+@pytest.mark.parametrize("bal,age,by_offer,stops", [
+    ("0.48", 60, "on", True), ("0.5", 60, "on", False),              # đủ mức thấp nhất từng biết: vẫn dò
+    ("0.48", 7 * 3600, "on", False),                                  # giá đã cũ: dò lại một lượt, phòng miner hạ giá
+    ("0.48", 60, "off", False)])
+def test_a_wallet_below_every_known_deposit_stops_before_asking_any_miner(monkeypatch, three_miners, bal, age, by_offer, stops):
+    for k, v in {"MULTITURN": "on", "ESCROW_BY_OFFER": by_offer, "MAX_FLOP": "1.25", "FEE_RESERVE": "0",
+                 "FEE_PER_SESSION": "0"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "0")
+    asked = []
+    st = {fd.KEY: {"mt_cfg_reset": fd.MT_CFG_RESET_TAG, "miners": {
+        fd._mkey(MINER): {"offer_min": [1.0, NOW - age]}, fd._mkey(M2): {"offer_min": [0.5, NOW - 8 * 3600]}}}}
+    r = step(st, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=lambda e: asked.append(e) or [],
+             balance_fn=lambda a: Decimal(bal))
+    assert (not asked and r["outcome"] == "low_balance" and "0.5 FLOP" in r["reason"]) is stops, (r, asked)
 
 
 def test_orphaned_multiturn_channel_is_tracked_as_error_for_recovery(monkeypatch):
