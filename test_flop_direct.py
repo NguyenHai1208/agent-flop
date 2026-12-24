@@ -7124,6 +7124,54 @@ def test_an_unsigned_open_gives_its_deposit_and_fee_back_once(monkeypatch, three
     assert r["opened"] == opened, r
 
 
+_UNCONFIRMED = 'turn 1: HTTP 422 {"error":{"message":"FLOP turn failed: Transaction outcome unconfirmed (Timeout, 0x21)"}}'
+
+
+@pytest.mark.parametrize("old_record", [False, True])
+def test_an_unconfirmed_open_is_not_a_session_and_leaves_once_the_chain_has_no_channel(monkeypatch, old_record):
+    """24/12: chain nghẽn, giao dịch mở không vào block: kênh ma ghi "xong", tính miner nuốt cọc, chiếm chỗ chờ 48 giờ."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, logs = {}, []
+    step(st, LaunchCLI(state="opening", turns=0, error=_UNCONFIRMED), offers=[offer(min_escrow=5 * 10 ** 17)],
+         prompts=["Q?"], log=logs.append)
+    s, g = mst(st), st[fd.KEY]
+    p = g["pending"][0]
+    assert p["error"] == fd.OPEN_UNCONFIRMED_ERR and p["no_blame"] and "own_ok" not in s
+    assert not s.get("empty_streak") and not s.get("own_hist") and not s.get("own_fail")
+    assert any("chưa mở được" in x for x in logs) and not any("xong, kênh" in x or "KHÔNG có câu trả lời" in x for x in logs)
+    if old_record:
+        g["pending"] = [{k: v for k, v in p.items() if k not in ("error", "no_blame")} | {"empty": True}]
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "off")
+    cli = RecoverCLI(recover={CH: {"state": "none", "action": "none"}})
+    step(st, cli, explorer={}, now=NOW + fd.RECOVER_AFTER_SEC + 60)
+    g = st[fd.KEY]
+    assert len(cli.recover_calls) == 1 and g["stats"]["never_opened"] == 1
+    assert not any(x.get("error") for x in g["pending"]) and fd._short(CH) in g["done"]
+
+
+def test_the_channels_checked_longest_ago_go_first_so_every_channel_gets_its_turn():
+    """24/12: 38 kênh chờ, mỗi lượt hỏi 8 theo thứ tự cố định: các kênh cuối danh sách không bao giờ được hỏi chain."""
+    ids = ["0x" + f"{i:02x}" * 32 for i in range(1, 21)]
+    st = {fd.KEY: {"pending": [{"channel": c, "ts": NOW - 7200, "network": "testnet", "miner": M2, "error": "x", "rec_at": NOW - 3600}
+                               for c in ids]}}
+    asked = []
+    for k in range(3):
+        cli = RecoverCLI(recover={c: {"state": "open", "action": "timeout"} for c in ids})
+        step(st, cli, explorer={}, now=NOW + k * 660)
+        asked += cli.recover_calls[0]["env"]["FLOP_RECOVER_CHANNELS"].split(",")
+    assert set(ids) <= set(asked), len(set(asked) & set(ids))
+
+
+def test_an_unconfirmed_open_that_did_reach_the_chain_stays_tracked(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st = {}
+    step(st, LaunchCLI(state="opening", turns=0, error=_UNCONFIRMED), offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])
+    step(st, RecoverCLI(recover={CH: {"state": "open", "action": "wait"}}), explorer={}, now=NOW + fd.RECOVER_AFTER_SEC + 60)
+    assert CH in [p["channel"] for p in st[fd.KEY]["pending"]] and "never_opened" not in (st[fd.KEY].get("stats") or {})
+
+
 def test_only_the_never_opened_channel_is_dropped():
     ghost, real = {"channel": CH, "state": "closed", "note": "never opened"}, {"channel": CH2, "state": "closed"}
     done = '{"mt":1,"ev":"done","turns":2,"error":null}'

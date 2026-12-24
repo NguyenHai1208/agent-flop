@@ -4017,6 +4017,7 @@ def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int,
 MT_SINCE_TS = 1797534000            # 17/12 19:00Z: bật kênh nhiều lượt; kênh "force" mở từ đó là kênh nhiều lượt ghi nhầm
 MT_UNTIL_TS = 1797595200            # 18/12 12:00Z: từ đây kênh nhiều lượt mang cờ "mt"
 MT_ORPHAN_ERR = "kênh nhiều lượt bị bỏ dở — chờ hết hạn để lấy lại cọc"
+OPEN_UNCONFIRMED_ERR = "giao dịch mở kênh chưa được xác nhận"   # journal SDK dừng ở "opening": có thể chưa từng vào block
 STUCK_OPEN_SEC = 2 * 3600          # kênh còn khoá (LOCKED) quá chừng này: coi như bỏ dở, lấy lại cọc, không chiếm chỗ chờ
 STUCK_RETRY_SEC = 30 * 60
 STUCK_MAX_TRIES = 48
@@ -4900,6 +4901,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 p = {**p, "error": f"còn khoá quá {STUCK_OPEN_SEC // 3600} giờ"}
                 log(f"[direct] kênh {p['channel'][:12]}… còn khoá {age // 60} phút — coi như bỏ dở, lấy lại cọc khi chain "
                     "cho phép (không chiếm chỗ chờ)")
+            if kind == "missing" and age >= RECOVER_FIRST_SEC and p.get("mt") and p.get("empty") and not p.get("error"):
+                p = {**p, "error": OPEN_UNCONFIRMED_ERR}          # bản ghi cũ (trước 24/12) của phiên chưa từng mở được
             tries = int(p.get("rec_tries") or 0)
             if (age >= RECOVER_FIRST_SEC and kind in ("open", "missing") and not p.get("rec_tx")
                     and ((now - int(p.get("rec_at") or 0) >= RECOVER_RETRY_SEC and tries < RECOVER_MAX_TRIES)
@@ -4952,6 +4955,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # Kênh chỉ chain biết đi TRƯỚC: chúng chỉ có ở lượt quét chain (mỗi CHAIN_SCAN_SEC); kênh đang theo dõi thì lượt
         # nào cũng được thử lại.
         to_recover = [c for c in to_recover if c in extra] + [c for c in to_recover if c not in extra]
+    # Mỗi lượt chỉ hỏi được 8 kênh: kênh lâu chưa hỏi đi trước. 24/12: 38 kênh theo thứ tự cố định, hơn 20 lượt liền chỉ hỏi
+    # lại các kênh cũ nhất, kênh chưa từng mở được không bao giờ tới lượt nên không được bỏ theo dõi.
+    rec_at = {str(p.get("channel")): int(p.get("rec_at") or 0) for p in g["pending"]}
+    to_recover.sort(key=lambda c: (c not in extra, rec_at.get(c, 0)))
     # Lấy lại escrow theo lô VỪA thời gian còn lại của lượt (mỗi kênh ~90 s + 150 s khởi động), không phải cả lô hoặc
     # không gì: trước đây điều kiện tính cho cả 8 kênh (870 s) mà bước này chạy khi lượt đã đi ~380/1020 s -> 7 kênh
     # PendingAck quá hạn bị bỏ qua MỖI lượt, không một dòng log (30/11).
@@ -5683,6 +5690,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 rec["no_blame"] = True
                 st.update(wait_until=now + OWN_ORPHAN_WAIT_SEC, wait_why="own side: channel not settled")
                 log(f"[direct] kênh với miner {m['miner'][:8]}… bỏ dở do phía mình ({res['own_side']}) — không tính lỗi cho miner")
+            # Giao dịch mở gửi rồi mà không thấy vào block (24/12: 14 phiên khi chain nghẽn). Trước đây ghi "xong", tính là miner
+            # nuốt cọc và giữ một chỗ chờ tới 48 giờ. Đánh dấu lỗi: chain không có kênh sau RECOVER_AFTER_SEC thì bỏ theo dõi.
+            unconfirmed = bool(res.get("multiturn") and not res.get("turns") and (res.get("states") or [""])[0] == "opening")
+            if unconfirmed:
+                rec.update(no_blame=True, error=OPEN_UNCONFIRMED_ERR)
             # Escrow đã trả (settle hợp tác trả CẢ escrow) mà không có câu trả lời: 0 token, hoặc CLI có trường
             # `reply` mà rỗng. Đếm liên tiếp theo miner; tới EMPTY_STREAK_MAX thì ngừng miner đó EMPTY_HOLD_SEC.
             if rec.get("no_blame"):
@@ -5755,9 +5767,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             out["opened"] += 1
             out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
             st["sessions"] = int(st.get("sessions") or 0) + 1
+            own_note_open(st, now)
+            if unconfirmed:
+                log(f"[direct] phiên với miner {m['miner'][:8]}… chưa mở được: giao dịch mở kênh {ch[:12]}… chưa được xác nhận "
+                    f"— kiểm trên chain sau {RECOVER_AFTER_SEC // 60} phút, không tính lỗi cho miner")
+                last = ("open_unconfirmed", "giao dịch mở kênh chưa được xác nhận")
+                return "continue"
             st.pop("fail_streak", None)
             st["own_ok"] = now
-            own_note_open(st, now)
             breaker_ok(g)
             log(f"[direct] phiên với miner {m['miner'][:8]}… xong, kênh {ch[:12]}… "
                 f"({res.get('completion_tokens') or '?'} token, escrow {max_flop}) — chờ explorer finalized để ghi sổ")
