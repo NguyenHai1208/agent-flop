@@ -5397,12 +5397,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         out["balance"] = float(b)
                 except Exception as e:
                     log(f"[direct] đọc số dư ví lỗi ({type(e).__name__}) — không thu escrow theo số dư lượt này")
-        return bal["avail"]
+        return None if bal["avail"] is None else bal["avail"] - next_fee()
+
+    def next_fee() -> Decimal:
+        """Phí của phiên KẾ TIẾP khi lượt đã mở phiên (hold_back() chỉ giữ phí phiên đầu). Phải trừ TRƯỚC khi mở: 24/12 chỉ trừ
+        sau khi mở nên phiên thứ 2, thứ 3 đưa ví xuống dưới mức chừa."""
+        return cfg.get("fee_session", Decimal(0)) if bal.get("started") and not cfg.get("escrow_all") else Decimal(0)
 
     split_base = []                  # số dư khả dụng lúc định cỡ phiên ĐẦU của lượt (chia đều cho các phiên)
 
     def low_reason(need):
-        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(hold_back())} "
+        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(hold_back() + next_fee())} "
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
 
     offer_cache = {}
@@ -6066,7 +6071,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             try:
                 b = balance_fn(addr)
                 if b is not None:
-                    fresh = Decimal(str(b)) - hold_back()
+                    fresh = Decimal(str(b)) - hold_back() + next_fee()      # phí các phiên đã mở đã trả; avail() tự trừ phí phiên kế
                     back = max(bal["avail"] - held0, Decimal(str(done_fl.ctx["max_flop"])))   # handle() có thể đã trả lại cọc
                     bal["avail"] = min(fresh, held0 + back)
             except Exception:

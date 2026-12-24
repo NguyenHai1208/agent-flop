@@ -5139,6 +5139,31 @@ def test_an_unpriced_miner_does_not_use_up_the_tries_of_the_run(monkeypatch, thr
     assert used == {MINER if back == "price" else M2}, logs
 
 
+@pytest.mark.parametrize("parallel", ["1", "3"])
+@pytest.mark.parametrize("balance,sessions", [("6.05", 0), ("6.1", 1), ("7.69", 1), ("7.7", 2), ("9.3", 3), ("30", 3)])
+def test_the_fee_of_every_session_is_kept_before_it_opens(monkeypatch, three_miners, balance, sessions, parallel):
+    """Phiên thứ 2, thứ 3 của lượt mở xong mới trừ phí của nó -> ví xuống dưới mức chừa (ví 6.2 FLOP mở 2 phiên, còn 3.4)."""
+    for k, v in {"MULTITURN": "on", "MAX_FLOP": "1.25", "ESCROW_BY_OFFER": "on", "MAX_PER_RUN": "3", "PARALLEL": parallel,
+                 "FEE_RESERVE": "4.5", "FEE_PER_SESSION": "1", "OPEN_PRIORITY_FLOP": "0.1"}.items():
+        monkeypatch.setenv("FLOP_DIRECT_" + k, v)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    ep = {e["endpoint"].rstrip("/"): e for e in fd.config()[0]["miners"]}
+
+    def ask(endpoint, *a, **k):
+        e = ep[endpoint.rstrip("/")]
+        return [offer(miner=e["miner"], min_escrow=5 * 10 ** 17, model_hash=e["model_hash"] or MH, max_turns=1024)]
+    ids = iter("0x" + f"{i:064x}" for i in range(1, 99))
+
+    class Pays(LaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            if "launch" in cmd:
+                self.channels = [next(ids)]
+            return super().__call__(cmd, env, timeout)
+    cli, logs = Pays(), []
+    step({}, cli, offers_fn=_no_indexer, request_offer_fn=ask, prompts=["Q?"], balance_fn=lambda a: balance, log=logs.append)
+    assert len(cli.sessions()) == sessions, logs
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,
