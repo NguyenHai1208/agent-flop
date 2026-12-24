@@ -4073,6 +4073,10 @@ PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận 
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
                  ("info proof refused", 15 * 60, "miner từ chối info-proof"),
                  ("offernonceused", 15 * 60, "offer của miner đã có người dùng trước"),
+                 ("computechannel.offerexpired", 180, "offer hết hạn trước khi giao dịch vào block"),
+                 # SDK đã đối chiếu block chốt ("never opened"): giao dịch hết hiệu lực mà không vào block. Lỗi của chain nghẽn,
+                 # không phải của miner — trước 24/12 bị tính là miner hỏng (nghỉ 1 giờ, gấp đôi mỗi lần) và cộng vào cầu dao.
+                 ("transaction outcome unconfirmed", 180, "giao dịch mở kênh không kịp vào block, chain đã bỏ, không mất phí"),
                  ("offer was already taken; not signing", 60, "offer vừa bị ví khác dùng, chưa ký, không mất phí"),
                  ("offer is about to expire; not signing", 60, "offer sắp hết hạn, chưa ký, không mất phí"))
 # Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
@@ -5992,7 +5996,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         soft = next((x for x in PRE_OPEN_SOFT if x[0] in low), None) if (refused and not has_ch) else None
         if soft:
             st.update(wait_until=now + soft[1], wait_why=soft[0][:60])
-            if soft[0] != "offernonceused":                 # lỗi này đến từ giao dịch đã lên chain: phí đã mất
+            if soft[0] not in ("offernonceused", "computechannel.offerexpired"):     # giao dịch đã lên chain: phí đã mất
                 release_fee()
             log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {soft[2]} (chưa mở kênh, không mất cọc); thử miner kế tiếp, "
                 f"kiểm lại miner này sau {soft[1] // 60} phút")

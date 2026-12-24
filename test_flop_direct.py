@@ -7236,6 +7236,23 @@ console.log(JSON.stringify(out));
     assert out["full"] == [5, []] and "không kiểm được chỗ trống" in err
 
 
+@pytest.mark.parametrize("why,free", [
+    ("Transaction outcome unconfirmed (Invalid, 0xab); reconcile finalized state before retrying the original intent", True),
+    ("Transaction outcome unconfirmed (Timeout, 0xab); reconcile finalized state before retrying the original intent", True),
+    ("computeChannel.OfferExpired: The standing offer expired against the finalized head.", False)])
+def test_an_open_the_chain_dropped_is_not_the_miners_fault(monkeypatch, why, free):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, blamed, fails = {}, [], []
+    monkeypatch.setattr(fd, "breaker_fail", lambda *a: fails.append(a))
+    r = step(st, LaunchCLI(turns=0, error=_TURN1 % why, note="never opened"), offers=[offer(min_escrow=5 * 10 ** 17)],
+             prompts=["Q?"], log=blamed.append)
+    s = mst(st)
+    assert r["opened"] == 0 and st[fd.KEY]["pending"] == [] and st[fd.KEY]["day"]["escrow"] == 0 and fails == []
+    assert not s.get("fail_streak") and not s.get("own_fail") and s["wait_until"] == NOW + 180
+    assert any("không mất phí" in x for x in blamed) is free
+
+
 def test_sdk_hook_shortens_opens_and_refuses_used_or_expiring_offers(tmp_path):
     """24/12 15:57Z: giao dịch mở kênh chờ 42 block, offer đã bị ví khác dùng -> OfferNonceUsed, mất 1,27 FLOP phí."""
     import subprocess
