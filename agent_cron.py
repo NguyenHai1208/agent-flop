@@ -5877,7 +5877,7 @@ def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> 
                 and not any(fg_same(x[0], m["miner"]) for m in known)]
         for m in found:
             keep = [x for x in keep if not fg_same(x[0], m["miner"])] + [[m["miner"], m["endpoint"], m["model"], int(now)]]
-        disc = {"at": int(now), "miners": keep[-200:], "stats": st, "v": DISCOVER_VERSION}
+        disc = {"at": int(now), "miners": keep[-300:], "stats": st, "v": DISCOVER_VERSION}
         g["discover"] = disc
         print(f"[direct] tự tìm miner: dò {st['probed']} endpoint lân cận, {st['answered']} trả lời, {st['ready']} sẵn sàng, "
               f"{st['model']} chạy {model}, {st['catalog']} có giá trong catalog"
