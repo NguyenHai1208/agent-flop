@@ -6390,7 +6390,7 @@ def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, 
     assert env["FLOP_MINER_RETRIES"] == "3" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
     # Gửi lại muộn nhất vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt; agent con chờ thêm cả lúc chờ block chốt (mở kênh
     # / nạp thêm nằm trong lượt), và phiên chừa đủ cho một lượt cuối như vậy + đóng kênh.
-    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + 90000
+    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + 90000 + fd.OFFER_WAIT_MS
     assert 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
     assert fd.mt_session_timeout(60) >= fd.mt_max_sec() + cfg["turn_ms"] / 1000 + fd.MT_CLOSE_MARGIN_SEC + 60
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "99")
@@ -6398,7 +6398,7 @@ def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, 
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "0")
     env = fd.mt_prepare(str(tmp_path), "/work", "mt-2", ["q"], 256)
     assert env["FLOP_MINER_RETRIES"] == "0"
-    assert json.loads((tmp_path / "home" / "mt-2" / "mt.json").read_text())["turn_ms"] == 330000 + 90000
+    assert json.loads((tmp_path / "home" / "mt-2" / "mt.json").read_text())["turn_ms"] == 330000 + 90000 + fd.OFFER_WAIT_MS
 
 
 def test_miner_retry_lines_are_logged_and_never_become_the_error(monkeypatch, tmp_path):
@@ -6644,7 +6644,7 @@ def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypat
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "700")       # thấp hơn mức cần để đóng kênh: giữ mức cần
     monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
-    assert fd.mt_session_timeout(60) == 1200 + 660 + 600 + 60
+    assert fd.mt_session_timeout(60) == 1200 + 750 + 600 + 60      # lượt đầu 750 = 300 + 30 + 240 + 90 chờ block + 90 xin lại offer
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "9999")
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setattr(ac, "_RUN_STARTED", 0.0)
@@ -7081,14 +7081,17 @@ console.log(JSON.stringify([await go(true), await go(false)]));
         assert any(key in b.lower() for key, _, _ in fd.PRE_OPEN_SOFT)
 
 
-@pytest.mark.parametrize("on,left,replies,want", [
-    (True, 20, [None, None, 500], [500, 3]),       # miner nhả chỗ ở lần xin thứ ba
-    (True, -55, [25, 500], [500, 2]),              # offer trả về cũng sắp hết hạn: xin tiếp
-    (True, -55, [], ["none", "many"]),             # miner không ký nữa: dừng khi hết giờ
-    (True, 474, [None, 500], ["none", 1]),         # offer cũ còn hạn, hỏng vì lý do khác: một lần như SDK
-    (False, 20, [None, 500], ["none", 1]),
+@pytest.mark.parametrize("on,left,replies,now,want", [
+    (True, 20, [None, None, 500], 0, [500, 3]),    # miner nhả chỗ ở lần xin thứ ba
+    (True, -55, [25, 500], 0, [500, 2]),           # offer trả về cũng sắp hết hạn: xin tiếp
+    (True, -55, [31], 0, [31, 1]),                 # vừa đủ hạn theo block thật: nhận, không vứt offer tốt
+    (True, -55, [70, 80], 45, [80, 2]),            # block đã trôi 45: 70 chỉ còn 25
+    (True, -55, [500], None, [500, 1]),            # không đọc được block: ước theo thời gian đã chờ
+    (True, -55, [], 0, ["none", "many"]),          # miner không ký nữa: dừng khi hết giờ
+    (True, 474, [None, 500], 0, ["none", 1]),      # offer cũ còn hạn, hỏng vì lý do khác: một lần như SDK
+    (False, 20, [None, 500], 0, ["none", 1]),
 ])
-def test_sdk_hook_asks_again_when_the_offer_expired(tmp_path, on, left, replies, want):
+def test_sdk_hook_asks_again_when_the_offer_expired(tmp_path, on, left, replies, now, want):
     import subprocess
     node = _node()
     assert fd._write_sdk_hook(str(tmp_path))
@@ -7105,10 +7108,11 @@ def test_sdk_hook_asks_again_when_the_offer_expired(tmp_path, on, left, replies,
 }
 """, encoding="utf-8")
     (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
-const [left, replies] = JSON.parse(process.argv[2]);
+const [left, replies, now] = JSON.parse(process.argv[2]);
+const block = now === null ? null : 1000n + BigInt(now);
 let n = 0;
 const s = new LongSession();
-s.rt = { requestOffer: async () => { const r = replies[n++]; if (r === undefined) throw new Error("503"); return r === null ? [] : [{ offer: { expiry: 1000n + BigInt(r) } }]; } };
+s.rt = { finalizedBlock: async () => { if (block === null) throw new Error("rpc"); return block; }, requestOffer: async () => { const r = replies[n++]; if (r === undefined) throw new Error("503"); return r === null ? [] : [{ offer: { expiry: 1000n + BigInt(r) } }]; } };
 let got;
 try { got = Number(await s.planPurchase([{ offer: { expiry: 1000n + BigInt(left) } }], 1000n)); } catch { got = "none"; }
 console.log(JSON.stringify([got, n]));
@@ -7116,12 +7120,20 @@ console.log(JSON.stringify([got, n]));
     env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_OFFER_POLL_MS": "10"}
     if on:
         env["FLOP_OFFER_WAIT_MS"] = "300"
-    p = subprocess.run([node, "main.js", json.dumps([left, replies])], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    p = subprocess.run([node, "main.js", json.dumps([left, replies, now])], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
     assert p.returncode == 0, p.stderr
     got, n = json.loads(p.stdout)
     assert got == want[0] and (n > 3 if want[1] == "many" else n == want[1])
     assert ("[fresh-offer] bật trong" in p.stderr) is on
     assert ("miner không ký offer mới" in p.stderr) is (want[1] == "many")
+
+
+def test_first_turn_deadline_covers_the_offer_wait(monkeypatch):
+    # Kết nối lại bắt đầu muộn nhất + SDK chờ miner + chờ block chốt + xin lại offer: agent không được bỏ lượt trước SDK.
+    for k, v in {"TURN_TIMEOUT_MS": "300000", "RPC_LAG_WAIT_SEC": "90", "MINER_RETRIES": "3", "MT_MAX_SEC": "1200", "MT_SESSION_SEC": "3000"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    assert fd.mt_turn_ms() >= 300000 + 90000 + fd.MINER_RETRY_WINDOW_MS + fd.OFFER_WAIT_MS
+    assert fd.mt_session_timeout(60) == 3000
 
 
 def test_multiturn_sessions_ask_for_a_fresh_offer(monkeypatch):

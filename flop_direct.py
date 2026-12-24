@@ -1731,20 +1731,21 @@ globalThis[Symbol.for("flop.offerWhy")] = (get) => {
 };
 // Offer sống ~1-4 phút mà gateway chậm nên lúc mở kênh offer hay đã (sắp) hết hạn. SDK xin miner ký lại đúng MỘT lần; miner
 // còn giữ chỗ cho offer cũ (SDK đòi hơn 30 block, offer cũ còn dưới mức đó) thì từ chối và mất phiên (26/90 phiên, 24/12).
-// Xin lại đều đặn tới khi chỗ được nhả, chỉ nhận offer còn đủ hạn tính cả thời gian đã chờ. Offer không vừa vì lý do khác: một lần như cũ.
+// Xin lại đều đặn tới khi chỗ được nhả, chỉ nhận offer còn đủ hạn ở block chốt MỚI đọc lại (SDK so với block cũ). Offer không vừa vì lý do khác: một lần như cũ.
 const OFFER_WAIT = Math.min(180000, Number(String(process.env.FLOP_OFFER_WAIT_MS || "0").replace(/[^0-9]/g, "")) || 0);
 if (OFFER_WAIT > 0) {
-  const EVERY = Number(process.env.FLOP_OFFER_POLL_MS) || 5000, MARGIN = 30, MIN_BLOCK_MS = 1400;
+  const EVERY = Number(process.env.FLOP_OFFER_POLL_MS) || 5000, MARGIN = 30, BLOCK_MS = 2000;
   const say = (m) => process.stderr.write("[fresh-offer] " + m + "\\n");
-  globalThis[Symbol.for("flop.freshOffer")] = async (ask, listed, block) => {
+  globalThis[Symbol.for("flop.freshOffer")] = async (ask, listed, block, head) => {
     const left = (o) => Number(o.expiry) - Number(block);
     if (!listed.length || !listed.every(({ offer }) => left(offer) <= MARGIN)) return ask();
     const t0 = Date.now(), sec = () => Math.round((Date.now() - t0) / 1000);
     for (let n = 1; ; n++) {
       let got = [];
       try { got = (await ask()) || []; } catch { got = []; }
-      const need = MARGIN + 5 + (Date.now() - t0) / MIN_BLOCK_MS;
-      if (got.some(({ offer }) => left(offer) > need)) {
+      let passed = (Date.now() - t0) / BLOCK_MS;             // đọc block lỗi thì ước theo giờ đã chờ
+      if (got.length) try { passed = Number(await head()) - Number(block); } catch {}
+      if (got.some(({ offer }) => left(offer) > MARGIN + passed)) {
         say("offer cũ hết hạn — miner ký offer mới sau " + n + " lần xin, " + sec() + " s");
         return got;
       }
@@ -2129,7 +2130,7 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (OW && HW.test(src)) {
-    src = src.replace(HW, 'requested = await globalThis[Symbol.for("flop.freshOffer")](() => this.rt.requestOffer(), listed, block);');
+    src = src.replace(HW, 'requested = await globalThis[Symbol.for("flop.freshOffer")](() => this.rt.requestOffer(), listed, block, () => this.rt.finalizedBlock());');
     process.stderr.write("[fresh-offer] bật trong " + where + "\\n");
     hit = true;
   }
@@ -3793,9 +3794,10 @@ def mt_min_sec(stop_sec: int = 0) -> int:
 
 
 def mt_turn_ms() -> int:
-    """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký."""
+    """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký
+    + xin lại offer hết hạn. Bỏ lượt đầu sớm hơn SDK là bỏ kênh vừa cọc."""
     return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)
-            + rpc_lag_wait_sec() * 1000)
+            + rpc_lag_wait_sec() * 1000 + OFFER_WAIT_MS)
 
 
 def mt_session_timeout(rpc_s: int) -> int:
