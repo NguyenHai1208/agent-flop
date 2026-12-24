@@ -1975,6 +1975,23 @@ if (FRESH > 0) {
   // NHẤT ngay trước khi ký; kín thì không ký. Không đọc được (quá ROOM ms / RPC lỗi) thì ký như cũ.
   const ROOM = Number(process.env.FLOP_ROOM_CHECK_MS) || 5000;
   const say = (m) => process.stderr.write("[fresh-head] " + String(m).replace(/[\\r\\n]+/g, " ").slice(0, 200) + "\\n");
+  // Offer của miner dùng MỘT lần: ví khác dùng trước thì giao dịch của mình hỏng (OfferNonceUsed) mà vẫn mất phí.
+  const assertUnused = async (api, tx) => {
+    const offer = (tx?.method?.args ?? []).find((a) => a?.miner && a?.nonce && a?.expiry);
+    if (!offer) return;
+    let used, timer;
+    try {
+      used = await Promise.race([
+        (async () => (await api.at(await api.rpc.chain.getBlockHash())).query.computeChannel.usedOfferNonces(offer.miner, offer.nonce))(),
+        new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); }),
+      ]);
+    } catch (e) {
+      return say("không xem được offer đã bị dùng chưa (" + (e?.message ?? e) + ") — ký như cũ");
+    } finally { clearTimeout(timer); }
+    if (!used?.isSome) return;
+    say("offer vừa bị ví khác dùng — không ký, không mất phí");
+    throw new Error("the miner offer was already taken; not signing");
+  };
   const assertRoom = async (api, tx) => {
     let miner = null;
     for (const a of tx?.method?.args ?? []) {
@@ -2026,13 +2043,28 @@ if (FRESH > 0) {
         turned = false;
       }
       if (fresh) {
-        await assertRoom(api, tx);
+        await Promise.all([assertUnused(api, tx), assertRoom(api, tx)]);
         return head;
       }
       await new Promise((r) => setTimeout(r, 3000));
     }
   };
 }
+// Giao dịch mở kênh sống 32 block thay vì 64 (SDK dùng sẵn cả hai mức, đối soát ví nhận cả hai). 21-24/12: 4/5 lần mở hỏng là
+// giao dịch chờ 27-63 block mới vào chain — offer đã hết hạn hay đã bị ví khác dùng — mất 1,17-1,27 FLOP phí mỗi lần; lần mở được
+// thường chờ 7-8 block. Quá 32 block chain tự bỏ giao dịch, không mất phí. Offer không sống hết 32 block đó thì không ký.
+globalThis[Symbol.for("flop.openEra")] = (tx, period, birth) => {
+  if (period !== 64n || !/^openChannel/.test(String(tx?.method?.method))) return period;
+  for (const a of tx.method.args ?? []) {
+    const expiry = a?.toJSON?.()?.expiry;
+    if (expiry != null && BigInt(expiry) < birth + 32n) {
+      process.stderr.write("[open-era] offer của miner chỉ còn " + (BigInt(expiry) - birth) + " block — không ký, không mất phí\\n");
+      throw new Error("the miner offer is about to expire; not signing");
+    }
+  }
+  process.stderr.write("[open-era] giao dịch mở kênh chỉ có hiệu lực 32 block\\n");
+  return 32n;
+};
 globalThis[Symbol.for("flop.openTip")] = (tx, atoms) => {
   const say = (m) => process.stderr.write("[priority] " + m + "\\n");
   if (!/^openChannel/.test(String(tx?.method?.method))) return {};
@@ -2129,6 +2161,7 @@ const T = String(process.env.FLOP_TURN_TIMEOUT_MS || "").replace(/[^0-9]/g, "");
 const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g, "")) > 0;
 const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
+const HL = /const eraBirth = checkpoint\\?\\.height \\?\\? finalized;/;
 const HM = /export async function readMinerCapacity\\(/;
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
@@ -2177,6 +2210,11 @@ export async function load(url, context, nextLoad) {
   if (FH && HR.test(src)) {
     src = src.replace(HR, 'const head = await globalThis[Symbol.for("flop.freshHead")](api, (h) => assertFinalizedHeadFresh(api, h, Date.now(), eraPeriod), tx);');
     process.stderr.write("[fresh-head] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (FH && HL.test(src)) {
+    src = src.replace(HL, '$&\\n    if (!checkpoint) eraPeriod = globalThis[Symbol.for("flop.openEra")](tx, eraPeriod, eraBirth);');
+    process.stderr.write("[open-era] bật trong " + where + "\\n");
     hit = true;
   }
   if (FH && HM.test(src)) {
@@ -4034,7 +4072,9 @@ PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận 
                  (_MODEL_NOT_LISTED, 15 * 60, "catalog gateway đang không có model này"),
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
                  ("info proof refused", 15 * 60, "miner từ chối info-proof"),
-                 ("offernonceused", 15 * 60, "offer của miner đã có người dùng trước"))
+                 ("offernonceused", 15 * 60, "offer của miner đã có người dùng trước"),
+                 ("offer was already taken; not signing", 60, "offer vừa bị ví khác dùng, chưa ký, không mất phí"),
+                 ("offer is about to expire; not signing", 60, "offer sắp hết hạn, chưa ký, không mất phí"))
 # Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
 CHAIN_FULL_ERRORS = ("at the best block; not signing", "fully_reserved", "too_many_reservations", "minercapacityfullyreserved")
 AGENT_REQ_BACKOFF_SEC = 30 * 60
@@ -4272,7 +4312,7 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
-_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]", "[priority]")     # dòng hook SDK in ra stderr
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]", "[priority]", "[open-era]")     # dòng hook SDK in ra stderr
 
 
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
@@ -4305,6 +4345,8 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
         if env.get("FLOP_FRESH_HEAD_WAIT_MS", "0") != "0" and "finalized head is" in txt and not any(
                 x.startswith("[fresh-head] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
+        if env.get("FLOP_FRESH_HEAD_WAIT_MS", "0") != "0" and chans and not any(x.startswith("[open-era] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá hạn giao dịch mở kênh không khớp mã SDK trong image CLI — giao dịch vào block trễ vẫn có thể hỏng và tốn phí")
         if env.get("FLOP_OFFER_ONLY") and chans and not any(x.startswith("[offer-only] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chặn mở kênh không cần offer không khớp mã SDK trong image CLI")
         if env.get("FLOP_OFFER_WAIT_MS") and "no miner-signed offer fits" in txt and not any(
@@ -5809,7 +5851,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] chi tiết lỗi CLI: {json.dumps(extra, ensure_ascii=False, default=str)[:400]}")
         tail = [x.strip() for x in str(se or "").splitlines() if x.strip() and not x.strip().startswith("{")
                 and "[turn-timeout]" not in x and "[fee-ceiling]" not in x and "[miner-retry]" not in x
-                and "[fresh-head]" not in x and "[catalog]" not in x and "[settle-wait]" not in x and "[offer-only]" not in x]
+                and "[fresh-head]" not in x and "[catalog]" not in x and "[settle-wait]" not in x and "[offer-only]" not in x
+                and "[open-era]" not in x]
         if tail:
             log(f"[direct] stderr CLI (cuối): {' | '.join(tail[-4:])[:400]}")
         diag = err.get("diagnostics")

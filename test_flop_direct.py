@@ -7236,6 +7236,67 @@ console.log(JSON.stringify(out));
     assert out["full"] == [5, []] and "không kiểm được chỗ trống" in err
 
 
+def test_sdk_hook_shortens_opens_and_refuses_used_or_expiring_offers(tmp_path):
+    """24/12 15:57Z: giao dịch mở kênh chờ 42 block, offer đã bị ví khác dùng -> OfferNonceUsed, mất 1,27 FLOP phí."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text("""export async function assertFinalizedHeadFresh() {}
+export async function signMortal(api, tx, checkpoint, eraPeriod = 64n) {
+    const head = await api.rpc.chain.getFinalizedHead();
+    await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
+    const finalized = 100n;
+    const eraBirth = checkpoint?.height ?? finalized;
+    return Number(eraPeriod);
+}
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+const out = {};
+const go = async (k, method, expiry, used, checkpoint, period) => {
+  const o = { miner: "5Miner", nonce: "7", expiry }, asked = [];
+  const tx = { method: { method, args: [expiry ? { ...o, toJSON: () => o } : { toJSON: () => "0x00" }, { toJSON: () => 1 }] } };
+  const api = { rpc: { chain: { getFinalizedHead: async () => "fin", getHeader: async () => ({ number: 100 }), getBlockHash: async () => "best" } },
+    at: async (h) => ({ query: { computeChannel: { usedOfferNonces: async (m, n) => { asked.push([h, m, n]); return used(); } } } }) };
+  try { out[k] = [await signMortal(api, tx, checkpoint, period), asked.length]; } catch (e) { out[k] = [e.message, asked.length]; }
+  if (k === "open" && String(asked) !== "best,5Miner,7") out[k] = asked;
+};
+const free = async () => ({ isSome: false }), OPEN = "openChannelWithProfiledOffer";
+await go("open", OPEN, 132, free);
+await go("used", OPEN, 200, async () => ({ isSome: true }));
+await go("expiring", OPEN, 131, free);
+await go("rpc_error", OPEN, 200, async () => { throw new Error("WebSocket is not connected"); });
+await go("hangs", OPEN, 200, () => new Promise(() => {}));
+await go("top_up", "topUpEscrow", null, free);
+await go("wallet_quote", OPEN, 200, free, { height: 90n });
+await go("already_short", OPEN, 200, free, undefined, 32n);
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+        "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "10", "FLOP_ROOM_CHECK_MS": "200"})
+    assert p.returncode == 0, p.stderr
+    used, dying = "the miner offer was already taken; not signing", "the miner offer is about to expire; not signing"
+    assert json.loads(p.stdout) == {"open": [32, 1], "used": [used, 1], "expiring": [dying, 1], "rpc_error": [32, 1], "hangs": [32, 1],
+                                    "top_up": [64, 0], "wallet_quote": [64, 1], "already_short": [32, 1]}
+    assert "[open-era] bật trong" in p.stderr and "không xem được offer đã bị dùng chưa" in p.stderr
+    soft = [x[0] for x in fd.PRE_OPEN_SOFT]
+    assert all(any(x in why for x in soft) for why in (used, dying))
+
+
+@pytest.mark.parametrize("why", ["the miner offer was already taken; not signing", "the miner offer is about to expire; not signing"])
+def test_an_open_refused_before_signing_costs_nothing_and_does_not_blame_the_miner(monkeypatch, why):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    st, logs = {}, []
+    r = step(st, LaunchCLI(turns=0, error=_TURN1 % why, note="never opened"), offers=[offer(min_escrow=5 * 10 ** 17)],
+             prompts=["Q?"], log=logs.append)
+    s = mst(st)
+    assert r["opened"] == 0 and st[fd.KEY]["pending"] == [] and st[fd.KEY]["day"]["escrow"] == 0
+    assert not s.get("fail_streak") and not s.get("own_fail") and s["wait_until"] == NOW + 60
+    assert any("chưa ký, không mất phí" in x for x in logs), logs
+
+
 _TURN1 = 'turn 1: HTTP 422 {"error":{"type":"api_error","message":"FLOP turn failed: %s","code":"turn_failed"}}'
 
 
