@@ -5428,7 +5428,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # Ví không đủ cho cả mức cọc thấp nhất từng biết: dừng ngay, khỏi dò miner / canh chỗ ~10 phút (24/12: 0.48 FLOP dùng
     # được, miner đòi từ 0.5). Quá OVER_CAP_SEC không ai ký offer nào thì vẫn dò lại một lượt, phòng miner hạ giá.
     if escrow_by_offer():
-        mins = [om for m in miners if isinstance(om := mstate(m).get("offer_min"), list) and len(om) == 2 and om[0]]
+        mins = [mstate(m)["offer_min"] for m in miners if offer_min_known(mstate(m), now)]     # chỉ giá trong 24 giờ
         if any(now - int(om[1] or 0) <= OVER_CAP_SEC for om in mins):
             low = min(Decimal(str(om[0])) for om in mins)
             if avail() is not None and avail() < low:

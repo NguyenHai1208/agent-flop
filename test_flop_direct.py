@@ -5478,7 +5478,8 @@ def test_a_wallet_below_every_known_deposit_stops_before_asking_any_miner(monkey
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "0")
     asked = []
     st = {fd.KEY: {"mt_cfg_reset": fd.MT_CFG_RESET_TAG, "miners": {
-        fd._mkey(MINER): {"offer_min": [1.0, NOW - age]}, fd._mkey(M2): {"offer_min": [0.5, NOW - 8 * 3600]}}}}
+        fd._mkey(MINER): {"offer_min": [1.0, NOW - age]}, fd._mkey(M2): {"offer_min": [0.5, NOW - 8 * 3600]},
+        fd._mkey(M3): {"offer_min": [0.05, NOW - 3 * 86400]}}}}                # giá từ nhiều ngày trước: không còn tính
     r = step(st, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=lambda e: asked.append(e) or [],
              balance_fn=lambda a: Decimal(bal))
     assert (not asked and r["outcome"] == "low_balance" and "0.5 FLOP" in r["reason"]) is stops, (r, asked)
