@@ -1494,9 +1494,9 @@ def test_open_channels_are_never_dropped_by_age():
 def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
-    assert ac.direct_deadline() == 4700.0
-    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 4700.0
+    assert ac.direct_deadline() == 6500.0
+    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "9000")
+    assert ac.direct_deadline() == 6500.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 
@@ -4193,6 +4193,126 @@ def test_parallel_handles_a_failed_and_an_ok_session(monkeypatch, three_miners):
     r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_offers_for(MINER, M2, M3))
     assert len(cli.sessions()) == 3 and r["opened"] == 2           # phiên lỗi -> thử miner thứ ba
     assert int(st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_until"]) > NOW
+
+
+class _Rounds:
+    """Phiên đầu (MINER) chạy tới khi `until(self)` đúng; đồng hồ giả chạy theo _sleep và lúc chờ phiên."""
+
+    def __init__(self, monkeypatch, until):
+        import threading
+        _escrow_all(monkeypatch, per_day="1000")
+        monkeypatch.delenv("FLOP_DIRECT_ESCROW_ALL", raising=False)
+        monkeypatch.delenv("FLOP_DIRECT_ESCROW_SPLIT", raising=False)
+        monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+        monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
+        monkeypatch.setenv("FLOP_DIRECT_CHAIN_CAPS", "on")
+        monkeypatch.setenv("FLOP_DIRECT_RECOVER", "0")
+        monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+        monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "3")
+        self.t, self.free, self.logs, self.caps, me = 1000.0, threading.Event(), [], [], self
+
+        def go(sec):
+            me.t += sec
+            if until(me):
+                me.free.set()
+
+        def join(fl, timeout=None):
+            if timeout:
+                go(timeout)
+            threading.Thread.join(fl, 0.01 if timeout and not me.free.is_set() else 5)
+        monkeypatch.setattr(fd, "_sleep", go)
+        monkeypatch.setattr(fd._Flight, "join", join, raising=False)
+
+        class Par(MultiCLI):
+            def __call__(self, cmd, env, timeout):
+                r = super().__call__(cmd, env, timeout)
+                if "session" in cmd and cmd[cmd.index("--miner") + 1] == MINER:
+                    if until(me):
+                        me.free.set()
+                    assert me.free.wait(6)
+                return r
+        self.cli = Par()
+
+    def full(self, fits=0):
+        return [NOW, 1, fits, 0.0, 9, 20000]
+
+    def run(self, st, room=5500, **kw):
+        kw.setdefault("balance_fn", lambda a: Decimal("40"))
+        st.setdefault(fd.KEY, {})["image"] = fd._env("FLOP_DIRECT_IMAGE") or fd.DEFAULT_IMAGE     # không xoá giờ nghỉ của miner
+        return step(st, self.cli, offers_fn=_offers_for(MINER, M2, M3), log=self.logs.append, clock=lambda: self.t,
+                    deadline=1000.0 + room, prompts=["Q one?", "Q two?", "Q three?"], **kw)
+
+
+def test_the_run_keeps_looking_for_miners_while_a_session_runs(monkeypatch, three_miners):
+    """24/12: phiên chạy 25-35 phút, bot chỉ tìm ~10 phút đầu lượt rồi ngồi chờ dù còn 2 suất."""
+    w = _Rounds(monkeypatch, lambda w: M2 in w.cli.miners())
+    st = {fd.KEY: {"miners": {fd._mkey(M2): {"ccap": w.full()}, fd._mkey(M3): {"wait_until": NOW + 7200, "wait_why": "x"}}}}
+
+    def caps(g, now):
+        w.caps.append(now)
+        if len(w.caps) == 2:                                       # tới vòng thứ ba miner mới có chỗ
+            g["miners"][fd._mkey(M2)]["ccap"] = [now, 1, 1, 0.5, 4, 20000]
+    r = w.run(st, caps_refresh_fn=caps)
+    assert r["opened"] == 2 and w.cli.miners() == [MINER, M2], w.logs
+    assert NOW + 300 <= w.caps[0] <= NOW + 330 and w.caps[1] - w.caps[0] >= 300
+    ts = {p["miner"]: p["ts"] for p in st[fd.KEY]["pending"]}
+    assert ts[MINER] <= NOW + 60 and ts[M2] >= NOW + 600           # giờ mở thật, không phải giờ xong / giờ đầu lượt
+    assert any("tìm thêm miner, vòng 3" in x for x in w.logs)
+    assert "attempt" not in st[fd.KEY]
+
+
+def test_a_miner_whose_pause_ended_during_the_run_is_tried_again(monkeypatch, three_miners):
+    w = _Rounds(monkeypatch, lambda w: M3 in w.cli.miners())
+    st = {fd.KEY: {"miners": {fd._mkey(M2): {"wait_until": NOW + 7200, "wait_why": "x"},
+                              fd._mkey(M3): {"wait_until": NOW + 700, "wait_why": "x"}}}}
+    r = w.run(st)
+    assert r["opened"] == 2 and w.cli.miners() == [MINER, M3] and 1700 <= w.t <= 2100
+
+
+@pytest.mark.parametrize("later,landed,opened", [
+    ("40", True, 2),            # còn đủ tiền: mở thêm
+    ("5.5", True, 1),           # số dư thật thấp hơn đã tính: không mở, ví giữ mức chừa
+    ("5.5", False, 1)])
+def test_the_balance_is_read_again_before_another_session(monkeypatch, three_miners, later, landed, opened):
+    w = _Rounds(monkeypatch, lambda w: len(w.cli.miners()) > 1 or w.t > 3000)
+    st = {fd.KEY: {"miners": {fd._mkey(M2): {"wait_until": NOW + 200, "wait_why": "x"},
+                              fd._mkey(M3): {"wait_until": NOW + 7200, "wait_why": "x"}}}}
+    r = w.run(st, balance_fn=lambda a: Decimal("40" if w.t < 1200 else later),
+              nonce_fn=lambda a: 7 if w.t < 1020 or not landed else 8)
+    assert r["opened"] == opened, w.logs
+
+
+def test_money_not_yet_deducted_on_chain_is_not_counted_twice(monkeypatch, three_miners):
+    """Giao dịch mở kênh chưa vào chain thì số dư đọc lại còn nguyên: không coi là có thêm tiền."""
+    for landed, opened in ((False, 1), (True, 2)):
+        w = _Rounds(monkeypatch, lambda w: len(w.cli.miners()) > 1 or w.t > 3000)
+        st = {fd.KEY: {"miners": {fd._mkey(M2): {"wait_until": NOW + 200, "wait_why": "x"},
+                                  fd._mkey(M3): {"wait_until": NOW + 7200, "wait_why": "x"}}}}
+        first = Decimal("5") + Decimal(str(fd.config()[0].get("fee_session") or 0)) + Decimal("1.2")   # vừa đủ MỘT phiên
+        r = w.run(st, balance_fn=lambda a: first if w.t < 1200 or not landed else Decimal("40"),
+                  nonce_fn=lambda a: 7 if w.t < 1020 or not landed else 8)
+        assert r["opened"] == opened, (landed, w.logs)
+
+
+def test_the_search_stops_with_the_last_session_or_when_time_is_short(monkeypatch, three_miners):
+    def still_full(w):
+        def caps(g, now):
+            w.caps.append(now)
+            fd.apply_chain_caps(g, {x: {"cap": 9, "free": 0, "rate": 1, "live": True, "fits": False} for x in (M2, M3)}, now)
+        return caps
+    st0 = lambda w: {fd.KEY: {"miners": {fd._mkey(x): {"ccap": w.full()} for x in (M2, M3)}}}
+    w = _Rounds(monkeypatch, lambda w: w.t >= 2500)                 # phiên xong ở giây 1500: lượt kết thúc, không tìm tiếp
+    r = w.run(st0(w), caps_refresh_fn=still_full(w))
+    assert r["opened"] == 1 and len(w.cli.sessions()) == 1 and 2 <= len(w.caps) <= 5 and w.t < 2600
+    assert w.caps[-1] - NOW <= 1500 and w.cli.miners() == [MINER]
+    w = _Rounds(monkeypatch, lambda w: w.t >= 2500)                 # không còn đủ giờ cho một phiên: chỉ chờ phiên đang chạy
+    r = w.run(st0(w), room=fd.config()[0]["timeout"] + fd.IMPORT_RESERVE_SEC + 200, caps_refresh_fn=still_full(w))
+    assert w.caps == []
+    w = _Rounds(monkeypatch, lambda w: True)                        # không phiên nào đang chạy: lượt kết thúc sớm như cũ
+    st = st0(w)
+    st[fd.KEY]["miners"][fd._mkey(MINER)] = {"ccap": w.full()}
+    r = w.run(st, caps_refresh_fn=still_full(w))
+    assert r["opened"] == 0 and w.caps == [] and w.cli.sessions() == []
 
 
 def test_attempt_list_from_a_killed_parallel_run_marks_both_miners():

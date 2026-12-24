@@ -743,6 +743,10 @@ def min_miner_fee_ceiling() -> float:
 SLOT_WATCH_EVERY = 5
 SLOT_WATCH_PAUSED_EVERY = 15
 SLOT_WATCH_N = 12
+# TÌM TIẾP trong lúc phiên của lượt còn chạy: phiên mất 25-35 phút, trước 24/12 bot chỉ tìm ~10 phút đầu lượt rồi ngồi chờ dù còn
+# 2 suất. Mỗi vòng cách nhau ít nhất chừng này giây: đọc lại công suất trên chain + số dư, xét lại mọi miner, canh chỗ lại.
+ROUND_EVERY_SEC = 300
+ROUND_BALANCE_SEC = 240              # phiên vừa mở chưa đủ chừng này: phí / cọc có thể chưa trừ trên chain, chưa đọc lại số dư
 SLOT_WATCH_BATCH = 4
 SLOT_WATCH_TIMEOUT = 8
 BUSY_WHY = "miner hết chỗ nhận phiên"
@@ -4538,7 +4542,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None,
+             caps_refresh_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -4581,6 +4586,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     `nonce_fn(address)` -> nonce ví trên chain | None. Đọc lúc bắt đầu mỗi phiên; khoản giữ "không rõ kết quả" được gỡ
     sớm (NONCE_RELEASE_SEC) khi nonce vẫn y nguyên = chain chứng minh không giao dịch nào của ví đã được ghi.
+
+    `caps_refresh_fn({"miners": ...}, now)` đọc lại công suất on-chain vào trạng thái miner: gọi ở mỗi vòng tìm thêm (next_round).
 
     Chốt chặn theo TỪNG MINER (một miner hỏng không làm dừng miner khác): nghỉ sau lỗi / không có offer, giữ
     6 giờ khi không rõ kết quả, và không mở kênh mới với miner còn kênh LỖI chưa xong (có thể đang khoá FLOP).
@@ -5701,6 +5708,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         orphan_kw, sess_timeout, plan, tokens = c["orphan_kw"], c["sess_timeout"], c["plan"], c["tokens"]
         cmd, per_session = c["cmd"], c["per_session"]
         rc, so, se = c["res"]
+        opened_ts = min(now, int((orphan_kw or {}).get("start") or now))     # `now` có thể đã dời sau khi mở (next_round)
         dirty = True
         # Đề đã gửi tới miner (kể cả khi kết quả không rõ / kênh lỗi): xoay sang đề khác. Trước đây chỉ xoay khi
         # thành công -> phiên sau gửi LẠI cùng đề, prompt_hash trùng trên chain (tín hiệu lặp việc).
@@ -5732,7 +5740,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                       "ngừng miner này, kiểm tay.")
                 last = ("unknown_outcome", "thành công nhưng thiếu id kênh")
                 return "break"
-            rec = {"channel": ch, "ts": now, "network": network, "miner": m["miner"], "model": m["model"],
+            rec = {"channel": ch, "ts": opened_ts, "network": network, "miner": m["miner"], "model": m["model"],
                    "settle_tx": str(res.get("settle_tx") or "")[:80], "max_flop": max_flop}
             if res.get("cooperative") is False and not res.get("multiturn"):
                 rec["force"] = True              # chờ cửa sổ tranh chấp rồi tự finalize
@@ -5799,7 +5807,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             g["pending"] = g["pending"] + [rec]
             for j, xc in enumerate(res.get("extra_channels") or []):   # SDK mở thêm kênh khi kênh đầu hết hạn
                 if _CHANNEL_RE.match(str(xc)):
-                    xr = {"channel": str(xc), "ts": now, "network": network, "miner": m["miner"], "model": m["model"],
+                    xr = {"channel": str(xc), "ts": opened_ts, "network": network, "miner": m["miner"], "model": m["model"],
                           "max_flop": max_flop}
                     if j + 1 < len(states) and states[j + 1] == "orphaned":
                         if fsd.get(str(xc).lower()):
@@ -5882,7 +5890,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         refused = not ambiguous and (unsupported or runtime_old or below_min or err.get("ok") is False
                                      or _never_started(cmd, rc))
         if has_ch:
-            g["pending"] = g["pending"] + [{"channel": ch, "ts": now, "network": network, "miner": m["miner"],
+            g["pending"] = g["pending"] + [{"channel": ch, "ts": opened_ts, "network": network, "miner": m["miner"],
                                             "model": m["model"], "error": msg[:120], "max_flop": max_flop,
                                             "hold": now}]   # = unknown_since nếu phiên này bị giữ 6 giờ
         elif refused:
@@ -6131,6 +6139,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
     watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}}
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
+    rounds = {"n": 1, "at": clock(), "stop": False}                      # vòng tìm miner của lượt (next_round)
 
     def fit(x) -> bool:
         """Ngoài chuyện hết chỗ, miner có dùng được không (nhớ trong lượt): không xin offer — tức giữ chỗ — rồi bỏ."""
@@ -6171,6 +6180,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def watch_round(busy):
         """Một vòng canh: chờ rồi hỏi lại các miner `busy`; miner ký thì thả ra cho vòng chính mở phiên."""
         t0 = clock()
+        if deadline is not None and any(not f.is_alive() for f in flights):
+            rounds["stop"] = drain_any()     # phiên xong giữa lúc canh: ghi kết quả ngay, khỏi đợi hết đợt canh
+            if rounds["stop"]:
+                return
         tick()                            # 24/12: canh chỗ ~8 phút không xin faucet -> lỡ 4/12 khung giờ xin, ví cạn cứ cạn
         _sleep(SLOT_WATCH_EVERY)
         # Mốc theo watch["spent"]: vòng này rơi vào giây spent + SLOT_WATCH_EVERY của đợt canh.
@@ -6233,9 +6246,76 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 + ("" if room else " (sắp hết giờ của lượt)"))
         return ok
 
+    def opens_landed() -> bool:
+        """Giao dịch mở kênh của mọi phiên đang chạy đã vào chain (đủ lâu VÀ nonce ví đã tăng)."""
+        if any(now - int(f.ctx["orphan_kw"]["start"]) < ROUND_BALANCE_SEC for f in flights):
+            return False
+        before = [f.ctx.get("pre_nonce") for f in flights]
+        if nonce_fn is None or not all(isinstance(x, int) for x in before):
+            return False
+        n = nonce_fn(addr)
+        return isinstance(n, int) and n > max(before)
+
+    def next_round() -> bool:
+        """Đã xét hết miner và canh hết giờ mà phiên của lượt CÒN CHẠY: chờ tới vòng kế rồi xét lại từ đầu với số liệu mới.
+        False = thôi tìm (không còn phiên nào chạy, đủ số phiên, không còn đủ giờ cho một phiên, hoặc đang nghỉ chung)."""
+        nonlocal now, t0, tried, rpc_checked
+        if deadline is None:
+            return False
+        while True:
+            if any(not f.is_alive() for f in flights):
+                rounds["stop"] = drain_any() or rounds["stop"]
+                continue
+            if (rounds["stop"] or not flights or out["opened"] + len(flights) >= cfg["per_run"]
+                    or clock() + need_sec() > deadline):
+                return False
+            if clock() - rounds["at"] >= ROUND_EVERY_SEC:
+                break
+            flights[0].join(min(MID_RECOVER_POLL_SEC, max(1, ROUND_EVERY_SEC - (clock() - rounds["at"]))))
+            try:
+                mid_recover()
+            except Exception as e:
+                log(f"[direct] giữa lượt: lấy lại escrow lỗi ({type(e).__name__}: {str(e)[:160]})")
+        # Dời `now` tới giờ thực (kèm các mốc đo từ nó): giờ nghỉ của miner và số liệu "kín chỗ" mới hết hạn được.
+        d = int(clock() - t0)
+        if d > 0:
+            now, t0 = now + d, t0 + d
+            mid["t0"] += d
+        if int(g.get("wait_until") or 0) > now:
+            return False
+        if caps_refresh_fn is not None:
+            try:
+                view = {"miners": ms}
+                caps_refresh_fn(view, now)
+                if view.get("ccap_at"):                               # chỉ khi đọc được: lượt sau khỏi đọc lại ngay
+                    g["ccap_at"] = view["ccap_at"]
+            except Exception as e:
+                log(f"[direct] đọc lại công suất on-chain lỗi ({type(e).__name__}) — dùng số liệu cũ")
+        if balance_fn is not None and bal["avail"] is not None and not cfg.get("escrow_all"):
+            try:
+                b = balance_fn(addr)                                  # tiền faucet / cọc cũ vừa về cũng dùng được
+                if b is not None:
+                    fresh = Decimal(str(b)) - hold_back() + next_fee()
+                    # Chỉ tăng khi mọi giao dịch mở kênh của lượt chắc chắn đã trừ vào số dư (nonce ví đã qua), không thì chỉ hạ.
+                    bal["avail"] = fresh if opens_landed() else min(fresh, bal["avail"])
+                    out["balance"] = float(b)
+            except Exception:
+                pass
+        asked.clear()
+        offer_cache.clear()
+        price_miss.clear()
+        watch.update(spent=0, keys=[], ready=[], logged=False, extra=0, fit={}, next={}, ended=False)
+        tried, rpc_checked = 0, rpc_ready_fn is None               # RPC và hệ số phí chain: kiểm lại trước phiên kế tiếp
+        if stable_select_on():
+            _stab_sort()
+        rounds.update(n=rounds["n"] + 1, at=clock())
+        log(f"[direct] {len(flights)} phiên còn chạy — tìm thêm miner, vòng {rounds['n']}: "
+            f"{sum(1 for x in rr if not blocked(x))}/{len(rr)} miner dùng được")
+        return True
+
     try:
-        while out["opened"] + len(flights) < cfg["per_run"] and (
-                tried < len(miners) * cfg["per_run"] + watch["extra"] or can_watch()):
+        while not rounds["stop"] and out["opened"] + len(flights) < cfg["per_run"] and (
+                tried < len(miners) * cfg["per_run"] + watch["extra"] or can_watch() or next_round()):
             if dirty:
                 save()                                                # kết quả phiên trước (kênh mới) xuống đĩa
                 dirty = False
@@ -6271,6 +6351,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             f"{SLOT_WATCH_EVERY}s (tạm dừng: {SLOT_WATCH_PAUSED_EVERY}s), tối đa {slot_watch_sec()}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy))
                     watch_round(busy)
+                    continue
+                if next_round():
                     continue
                 if (stable_select_on() and not rescan["done"] and not out["opened"] and not flights
                         and miner_history_fn is not None and not _explorer["down"]

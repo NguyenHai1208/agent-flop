@@ -5836,6 +5836,14 @@ def direct_chain_caps(state: dict, now: int, run=None) -> None:
     g = state.setdefault(flop_direct.KEY, {})
     if now - int(g.get("ccap_at") or 0) < flop_direct.CHAIN_CAPS_EVERY_SEC:
         return
+    refresh_chain_caps(g, now, run)
+
+
+def refresh_chain_caps(g: dict, now: int, run=None) -> None:
+    """Đọc công suất + chỗ trống on-chain ngay, ghi vào g["miners"] (đầu lượt, và mỗi vòng tìm thêm của run_step)."""
+    import flop_direct
+    if not flop_direct.chain_caps_on():
+        return
     miners = [m["miner"] for m in flop_direct.miners_config([])]
     if not miners:
         return
@@ -6438,7 +6446,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
-            miner_history_fn=miner_history,
+            miner_history_fn=miner_history, caps_refresh_fn=refresh_chain_caps,
             miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer, watch_offer_fn=flop_direct.watch_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
@@ -6700,12 +6708,12 @@ def direct_network(testnet: bool) -> str:
 def direct_deadline() -> float:
     """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống quá maxDuration của kênh + biên (offer miner ký 04/12:
     1200 block = 1200 s), nên không vừa ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu
-    KV). Mặc định và trần 3 700 s: phiên tối đa 3 000 s + ~10 phút đầu lượt để tìm miner; job có timeout-minutes 70 và còn
-    các bước dựng môi trường/lưu cache ngoài Python.
+    KV). Mặc định và trần 5 500 s: phiên tối đa 3 000 s + ~40 phút để tìm miner (quá ~10 phút đầu chỉ tìm khi lượt đang có
+    phiên chạy — flop_direct.next_round; không có phiên nào thì lượt kết thúc sớm như cũ); job có timeout-minutes 100 và còn các bước dựng môi trường/lưu cache ngoài Python.
     Trần cũ 1 720 s không vừa offer maxDuration 1800 block (CLI phải sống ~2 040 s) -> các miner đó bị bỏ qua lặng lẽ."""
     if _RUN_STARTED is None:
         return float("inf")
-    return _RUN_STARTED + max(60.0, min(3700.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 3700)))
+    return _RUN_STARTED + max(60.0, min(5500.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 5500)))
 
 
 def run_deadline() -> float:
