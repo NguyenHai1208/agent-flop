@@ -842,6 +842,27 @@ def escrow_by_offer() -> bool:
     return _env("FLOP_DIRECT_ESCROW_BY_OFFER").lower() in ("1", "on", "true", "yes")
 
 
+TIP_MAX_FLOP = Decimal("1")          # trần cứng tip MỘT phiên, kể cả khi cấu hình sai
+
+
+def tip_flop() -> Decimal:
+    """FLOP_DIRECT_TIP_FLOP: tip mỗi phiên cho miner (FLOP, mặc định 0 = tắt), cọc THÊM trên minEscrow của offer. Giao thức
+    không có tip riêng; đóng kênh hợp tác thì miner nhận ~85% cọc nên cọc dư chính là tip: không tốn thêm giao dịch, phiên
+    hỏng thì phần tip nằm chung trong cọc chờ hoàn. Sai/âm -> 0; kẹp TIP_MAX_FLOP."""
+    try:
+        v = Decimal(_env("FLOP_DIRECT_TIP_FLOP") or 0)
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
+    return min(v, TIP_MAX_FLOP) if v.is_finite() and v > 0 else Decimal(0)
+
+
+def fit_tip(tip: Decimal, esc: Decimal, *limits) -> Decimal:
+    """Phần tip còn vừa mọi giới hạn cọc (trần phiên, số dư khả dụng, trần ngày... — None = không giới hạn), làm tròn xuống
+    0.001. Tip không bao giờ làm mất phiên: hết chỗ thì tip 0, phiên vẫn mở ở đúng mức miner đòi."""
+    room = [tip] + [Decimal(str(x)) - esc for x in limits if x is not None]
+    return max(Decimal(0), min(room).quantize(ESCROW_ALL_STEP, rounding=ROUND_DOWN))
+
+
 def min_session_flop() -> Decimal:
     """FLOP_DIRECT_MIN_SESSION_FLOP: cọc tối thiểu một phiên khi dồn số dư (mặc định 4). Sai/âm -> mặc định."""
     try:
@@ -2014,12 +2035,15 @@ const HN = /live\\.retire = next\\.reason;/;
 const HG = /(?=const live = await this\\.servable\\(worstGn\\);)/;
 const OO = process.env.FLOP_OFFER_ONLY === "1";
 const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
+// Tip cho miner: mức cọc mở kênh tối thiểu của SDK (cfg.minChannelPlanck, CLI không có tham số đặt).
+const OA = String(process.env.FLOP_OPEN_ATOMS || "").replace(/[^0-9]/g, "");
+const HO = /(const openingMinimum = max\\(worst, )cfg\\.minChannelPlanck \\?\\? 0n(?=\\);)/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH && !SU && !OO) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU && !OO && !OA) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -2072,6 +2096,11 @@ export async function load(url, context, nextLoad) {
   if (OO && HB.test(src)) {
     src = src.replace(HB, '$1if (true) throw new Error("no miner-signed offer fits this session; bare open is off (" + globalThis[Symbol.for("flop.offerWhy")]?.(() => [listed, offers, block, rate, worstGn, cfg.maxChannelPlanck]) + ")");\\n            $2');
     process.stderr.write("[offer-only] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (OA && HO.test(src)) {
+    src = src.replace(HO, "$1" + OA + "n");
+    process.stderr.write("[tip] bật trong " + where + "\\n");
     hit = true;
   }
   if (R && HT.test(src)) {
@@ -4002,7 +4031,7 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
-_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]")     # dòng hook SDK in ra stderr
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]")     # dòng hook SDK in ra stderr
 
 
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
@@ -4037,6 +4066,8 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             log("[direct] ⚠️ bản vá chờ block chốt không khớp mã SDK trong image CLI — SDK vẫn từ chối ký ngay")
         if env.get("FLOP_OFFER_ONLY") and chans and not any(x.startswith("[offer-only] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chặn mở kênh không cần offer không khớp mã SDK trong image CLI")
+        if env.get("FLOP_OPEN_ATOMS") and chans and not any(x.startswith("[tip] bật trong ") for x in retry):
+            log("[direct] ⚠️ bản vá tip không khớp mã SDK trong image CLI — kênh mở ở mức miner đòi, KHÔNG có tip")
         if env.get("FLOP_SETTLE_UNTIL_MS") and any("calibrated allowance cannot cover" in str(c.get("note")) for c in chans or []) \
                 and not any(x.startswith("[settle-wait] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ hạn mức quyết toán không khớp mã SDK trong image CLI — SDK vẫn bỏ kênh sau 600 s")
@@ -5947,6 +5978,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
+            tip = Decimal(0)                               # phần cọc thêm cho miner (FLOP_DIRECT_TIP_FLOP)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
@@ -6121,6 +6153,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # 22/12: SDK vốn mở kênh ở minEscrow (22/22 kênh đã chốt), MAX_FLOP chỉ để nạp thêm giữa kênh, nhưng sổ
                     # và kiểm số dư lại tính theo MAX_FLOP. Đặt đúng mức miner đòi cho cả ba (offer đòi 0: giữ trần).
                     max_flop, by_offer = esc, True
+                    if multiturn_on() and tip_flop() > 0:
+                        tip = fit_tip(tip_flop(), Decimal(esc), cfg["max_flop"], avail(), combined_left(),
+                                      Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None)
+                        if tip > 0:
+                            max_flop = _flop_str(Decimal(esc) + tip)
+                        log(f"[direct] tip miner {m['miner'][:8]}…: " + (
+                            f"+{_flop_str(tip)} FLOP (cọc {esc} -> {max_flop})" if tip > 0
+                            else f"bỏ qua — không còn chỗ trong trần phiên/ngày hoặc số dư (cọc {esc})"))
                 if cfg["max_flop"] is not None:
                     # Cọc cố định vẫn phải thu SỐ TOKEN cho vừa công suất miner: SDK hoàn kênh (không settle) khi việc
                     # đã kiểm vượt cap x thời hạn kênh. 04/12: miner 3 GFLOP/s, kênh 1200 s, agent xin 1024 token
@@ -6305,6 +6345,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 if cfg["via"] == "offer":
                     mt_env["FLOP_OFFER_ONLY"] = "1"
+                if tip > 0:                                # SDK tự mở ở minEscrow: ép mức cọc mở kênh = minEscrow + tip
+                    mt_env["FLOP_OPEN_ATOMS"] = str(int(Decimal(max_flop) * 10 ** 18))
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):
                     env_run["NODE_OPTIONS"] = (env_run.get("NODE_OPTIONS", "") + " " + imp).strip()

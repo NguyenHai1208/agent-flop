@@ -5778,6 +5778,72 @@ def test_escrow_follows_the_miners_ask_with_max_flop_as_ceiling(monkeypatch):
     assert cmd[cmd.index("--budget-flop") + 1] == "1.25"
 
 
+def _tip_run(monkeypatch, tip, ask=5 * 10 ** 17, **kw):
+    for k, v in {"MULTITURN": "on", "ESCROW_BY_OFFER": "on", "MAX_FLOP": "1.25", "TIP_FLOP": tip}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    st, cli, logs = {}, LaunchCLI(channels=(CH,), turns=3), []
+    r = step(st, cli, offers=[offer(min_escrow=ask)], prompts=["Q?"], log=logs.append, **kw)
+    s = cli.sessions()
+    return r, st, (s[0] if s else None), logs
+
+
+def test_tip_raises_the_deposit_above_the_offer(monkeypatch):
+    r, st, s, logs = _tip_run(monkeypatch, "0.1")
+    assert [s["cmd"][s["cmd"].index(o) + 1] for o in ("--budget-flop", "--max-channel-flop")] == ["0.6", "0.6"]
+    assert s["env"]["FLOP_OPEN_ATOMS"] == "600000000000000000"
+    assert r["escrow"] == "0.6" and float(st[fd.KEY]["day"]["escrow"]) == 0.6             # sổ tính cả tip
+    assert any("+0.1 FLOP (cọc 0.5 -> 0.6)" in x for x in logs), logs
+    assert any("bản vá tip không khớp" in x for x in logs)                                # CLI giả không in "[tip] bật"
+
+
+@pytest.mark.parametrize("tip", ["", "0", "-1", "abc", "nan", "inf"])
+def test_tip_is_off_by_default_and_on_bad_values(monkeypatch, tip):
+    r, _, s, logs = _tip_run(monkeypatch, tip)
+    assert r["escrow"] == "0.5" and "FLOP_OPEN_ATOMS" not in s["env"] and not any("tip" in x for x in logs)
+
+
+def test_tip_shrinks_to_the_session_cap_and_balance_but_keeps_the_session(monkeypatch):
+    assert _tip_run(monkeypatch, "0.5", ask=115 * 10 ** 16)[0]["escrow"] == "1.25"        # trần phiên 1.25
+    assert _tip_run(monkeypatch, "99")[0]["escrow"] == "1.25"
+    r, _, s, logs = _tip_run(monkeypatch, "0.5", ask=125 * 10 ** 16)
+    assert r["escrow"] == "1.25" and "FLOP_OPEN_ATOMS" not in s["env"] and any("bỏ qua — không còn chỗ" in x for x in logs)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    assert _tip_run(monkeypatch, "0.5", balance_fn=lambda a: 2.7)[0]["escrow"] == "0.7"   # khả dụng 0.7
+    r, _, s, _ = _tip_run(monkeypatch, "0.5", balance_fn=lambda a: 2.5)
+    assert r["escrow"] == "0.5" and s                                                    # vừa đủ cọc: vẫn mở, không tip
+
+
+def test_tip_is_clamped_to_the_hard_limit(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_TIP_FLOP", "50")
+    assert fd.tip_flop() == fd.TIP_MAX_FLOP
+    assert fd.fit_tip(fd.Decimal("0.5"), fd.Decimal("1"), None, 1.2345) == fd.Decimal("0.234")
+
+
+@pytest.mark.parametrize("atoms,want", [("600", ["600", "700"]), (None, ["500", "700"])])
+def test_sdk_hook_opens_at_the_tipped_deposit(tmp_path, atoms, want):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text("""const max = (a, b) => (a > b ? a : b);
+export class LongSession {
+    plan(worst, minEscrow, cfg = {}) {
+        const openingMinimum = max(worst, cfg.minChannelPlanck ?? 0n);
+        return max(minEscrow, openingMinimum);
+    }
+}
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const s = new LongSession(); console.log(JSON.stringify([s.plan(1n, 500n), s.plan(700n, 500n)].map(String)));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           **({"FLOP_OPEN_ATOMS": atoms} if atoms else {})}
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == want and ("[tip] bật trong" in p.stderr) == bool(atoms)
+
+
 def _any_offer(miner, mh):
     return [offer(miner=miner, model_hash=mh or MH)]
 
