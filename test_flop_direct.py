@@ -5033,6 +5033,45 @@ def test_sessions_get_the_saved_catalog_file(monkeypatch):
     assert store._path is None                                                   # xong lượt: thôi ghi
 
 
+def test_catalog_store_knows_whether_a_miner_has_a_price():
+    t = [1000.0]
+    s = fd.CatalogStore(lambda: None, clock=lambda: t[0])
+    assert s.priced("m", MINER) is None                                             # chưa đọc được bản nào
+    s.note([_cat_row(MINER, model="m"), _cat_row(M2, model="other")])
+    assert (s.priced("m", MINER), s.priced("m", M2), s.priced("lạ", MINER)) == (True, False, None)
+    t[0] += 400
+    s.note([_cat_row(M2, model="m")])
+    assert s.priced("m", MINER) is True                                              # vừa vắng: CLI vẫn dùng giá đã lưu
+    t[0] += 200
+    s.note([_cat_row(M2, model="m")])
+    assert s.priced("m", MINER) is False
+    t[0] += fd.CatalogStore.PRICED_SEC + 1
+    assert s.priced("m", M2) is None                                                 # lâu không đọc được: không kết luận
+    assert fd.CatalogStore.PRICED_SEC * 1000 < 600000
+
+
+def test_miners_without_a_price_are_not_asked_for_an_offer(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+
+    def run(rows):
+        store, asked, cli, logs = fd.CatalogStore(lambda: None), [], LaunchCLI(), []
+        if rows:
+            store.note(rows)
+        ep = {e["endpoint"].rstrip("/"): e["miner"] for e in fd.config()[0]["miners"]}
+
+        def ask(endpoint, *a, **k):
+            asked.append(ep[endpoint.rstrip("/")])
+            return [offer(miner=asked[-1], min_escrow=5 * 10 ** 17)]
+        step({}, cli, offers_fn=_any_offer, request_offer_fn=ask, prompts=["Q?"], catalog_store=store, log=logs.append)
+        used = {c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.sessions()}
+        return set(asked), used, logs
+    model = fd.config()[0]["miners"][0]["model"]
+    asked, used, logs = run([_cat_row(M2, model=model)])
+    assert asked == used == {M2} and any("vắng giá trong danh mục" in x for x in logs), logs
+    assert MINER in run(None)[0]                                                     # không đọc được danh mục: như cũ
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,
@@ -6576,7 +6615,9 @@ def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, 
     assert env["FLOP_MINER_RETRIES"] == "3" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
     # Gửi lại muộn nhất vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt; agent con chờ thêm cả lúc chờ block chốt (mở kênh
     # / nạp thêm nằm trong lượt), và phiên chừa đủ cho một lượt cuối như vậy + đóng kênh.
-    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + 90000 + fd.OFFER_WAIT_MS
+    # Lượt đầu mà miner bận GPU thì chờ thêm MINER_BUSY_FIRST_MS (kênh vừa mở, còn nguyên thời hạn). 900 s là trần của mt_agent.mjs.
+    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + fd.MINER_BUSY_FIRST_MS + 90000 + fd.OFFER_WAIT_MS <= 900000
+    assert env["FLOP_MINER_BUSY_FIRST_MS"] == str(fd.MINER_BUSY_FIRST_MS)
     assert 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
     assert fd.mt_session_timeout(60) >= fd.mt_max_sec() + cfg["turn_ms"] / 1000 + fd.MT_CLOSE_MARGIN_SEC + 60
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "99")
@@ -6652,6 +6693,44 @@ for (const p of ["/a/session/info-proof", "/a/session/open", "/a/session/close",
 srv.closeAllConnections(); srv.close();
 console.log(JSON.stringify(out));
 """
+
+
+_BUSY_MAIN = """import { HttpSessionTransport } from "./transport-http.js";
+const real = setTimeout; let now = 0; Date.now = () => now;       // mỗi lần nghỉ / mỗi lần gửi đẩy đồng hồ giả
+globalThis.setTimeout = (f, ms, ...a) => { now += ms; return real(f, 1, ...a); };
+const out = {}, busy = '429 {"error":"gpu_busy","code":"turn_queue_timeout"}';
+for (const [k, done, answers] of [["later", 7, Array(99).fill(busy)], ["first", 0, Array(99).fill(busy)],
+  ["mixed", 7, ["502 x", ...Array(99).fill(busy)]], ["other429", 7, Array(99).fill("429 {}")], ["free", 7, [busy, busy, "ok"]]]) {
+  const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done;
+  const serve = t.answers.shift.bind(t.answers); t.answers.shift = () => { now += 100000; return serve(); };
+  const t0 = now; let r;
+  try { r = await t.serveTurn("q"); } catch (e) { r = e.name + " " + (e.reason ?? "").slice(0, 28); }
+  out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 100000)];
+}
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.parametrize("exported", [True, False])
+def test_busy_miner_keeps_the_finished_turns(tmp_path, exported):
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    cls = ("export class MinerTurnRejectedError extends Error { constructor(status, reason) { super(reason); this.reason = reason; "
+           "this.name = 'MinerTurnRejectedError'; } }\n" if exported else "")
+    (tmp_path / "transport-http.js").write_text(cls + _FAKE_TRANSPORT)
+    (tmp_path / "main.js").write_text(_BUSY_MAIN)
+    p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": "3", "FLOP_MINER_BUSY_FIRST_MS": str(fd.MINER_BUSY_FIRST_MS)})
+    assert p.returncode == 0, p.stderr
+    r = json.loads(p.stdout)
+    keep = "MinerTurnRejectedError enough work for this session"
+    assert r["later"] == ([keep, 3, 7, 3] if exported else ["Error ", 3, 8, 3])       # giữ các lượt đã xong
+    assert r["first"][0] == "Error " and r["first"][1] == 4                            # lượt đầu: chờ lâu hơn
+    assert r["mixed"][0] == "Error " and r["other429"][0] == "Error "                  # không chắc miner chưa chạy: như cũ
+    assert r["free"] == ["q", 3, 8, 3]
+    assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported
 
 
 def _node():
@@ -6830,7 +6909,7 @@ def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypat
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "700")       # thấp hơn mức cần để đóng kênh: giữ mức cần
     monkeypatch.setenv("FLOP_DIRECT_MT_MAX_SEC", "1200")
-    assert fd.mt_session_timeout(60) == 1200 + 750 + 600 + 60      # lượt đầu 750 = 300 + 30 + 240 + 90 chờ block + 90 xin lại offer
+    assert fd.mt_session_timeout(60) == 1200 + 900 + 600 + 60      # lượt đầu 750 = 300 + 30 + 240 + 90 chờ block + 90 xin lại offer
     monkeypatch.setenv("FLOP_DIRECT_MT_SESSION_SEC", "9999")
     assert fd.mt_session_timeout(60) == 3000
     monkeypatch.setattr(ac, "_RUN_STARTED", 0.0)

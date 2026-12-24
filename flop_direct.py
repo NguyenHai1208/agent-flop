@@ -2072,11 +2072,16 @@ if (TRIES > 0) {
   // Lượt hỏi: SDK bỏ cả kênh sau MỘT lỗi, nên gửi lại ở đây, trước khi SDK thấy lỗi (chữ ký yêu cầu được ký mới mỗi lần).
   // Chỉ khi chưa nhận chunk nào. Không trả tiền hai lần: SDK chỉ ký cho biên nhận khớp đúng thứ tự lượt; miner đã chạy
   // xong lượt mà mất câu trả lời thì từ chối / biên nhận lệch -> kênh bị bỏ như trước đây.
-  globalThis[Symbol.for("flop.minerRetry")] = (Transport) => {
+  // 429 "GPU bận" (gpu_busy / turn_queue_timeout): miner chưa chạy lượt, số thứ tự lượt không đổi (24/12: gửi lại cùng lượt
+  // là xong, 2/2 lần). Vẫn bận khi hết hạn thử: đã có lượt xong thì báo SDK "bị từ chối trước khi chạy" — SDK giữ kênh, agent
+  // giả dừng, CLI đóng kênh và quyết toán các lượt đã xong (trước đây bỏ cả kênh: 7 lượt, cọc 1 FLOP). Lượt đầu: chờ lâu hơn.
+  const BUSY_FIRST = Number(process.env.FLOP_MINER_BUSY_FIRST_MS) || 0;
+  const BUSY = /\\/session\\/turn \\u2192 429 .*(gpu_busy|turn_queue_timeout)/;
+  globalThis[Symbol.for("flop.minerRetry")] = (Transport, Rejected) => {
     const serve = Transport.prototype.serveTurn;
     Transport.prototype.serveTurn = async function (input) {
       const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame;
-      let frames = 0;
+      let frames = 0, clean = true;            // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
       opts.onFrame = (f) => { frames += 1; return onFrame?.(f); };
       try {
         for (let i = 0; ; i++) {
@@ -2088,10 +2093,18 @@ if (TRIES > 0) {
             const msg = String(e?.message ?? e), code = codeOf(e);
             const again = NOT_SENT.test(code) || DROPPED.test(code) || e?.name === "MinerTurnError"
               || /\\/session\\/turn \\u2192 (429|500|502|503|504) /.test(msg);
-            if (!again || frames > 0 || i >= TRIES || opts.signal?.aborted || Date.now() - t0 > WINDOW) throw e;
+            const busy = BUSY.test(msg), first = served === 0;
+            clean = clean && busy;
+            const spent = Date.now() - t0 > WINDOW + (busy && first ? BUSY_FIRST : 0);
+            if (!again || frames > 0 || (i >= TRIES && !busy) || opts.signal?.aborted || spent) {
+              if (!busy || !clean || first || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
+              this.servedTurns = served;
+              say("miner bận GPU suốt " + Math.round((Date.now() - t0) / 1000) + " s ở lượt " + (served + 1) + " — đóng kênh, quyết toán " + served + " lượt đã xong");
+              throw new Rejected(429, "enough work for this session: miner GPU busy, " + served + " turns done");
+            }
             this.servedTurns = served;
             say("lượt " + (served + 1) + " lỗi (" + msg.replace(/https?:\\/\\/[^/ ]+/g, "").slice(0, 140) + (code ? " " + code : "")
-              + ") — kết nối lại " + (i + 1) + "/" + TRIES);
+              + ") — kết nối lại " + (i + 1) + (busy ? "" : "/" + TRIES));
             await pause(i);
           }
         }
@@ -2217,7 +2230,7 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (R && HT.test(src)) {
-    src += "\\n;globalThis[Symbol.for('flop.minerRetry')]?.(HttpSessionTransport);\\n";
+    src += "\\n;globalThis[Symbol.for('flop.minerRetry')]?.(HttpSessionTransport, typeof MinerTurnRejectedError === 'function' ? MinerTurnRejectedError : null);\\n";
     process.stderr.write("[miner-retry] bật trong " + where + "\\n");
     hit = true;
   }
@@ -2282,6 +2295,7 @@ def turn_timeout_ms() -> int:
 
 
 OFFER_WAIT_MS = 90_000             # offer cũ hết hạn lúc mở kênh: xin miner ký lại tối đa chừng này (30 block chót của offer cũ ~62 s)
+MINER_BUSY_FIRST_MS = 150_000      # lượt ĐẦU mà miner báo GPU bận: chờ thêm chừng này (chưa có lượt nào để quyết toán, bỏ là mất cọc + phí)
 MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
 
 
@@ -2377,10 +2391,12 @@ class CatalogStore:
     giữ dòng giá thấy gần nhất tới KEEP_SEC kèm giờ thấy; hook SDK tự xét tuổi. Chỉ dữ liệu công khai, không ký gì."""
     FILE = "catalog.json"
     EVERY_SEC, KEEP_SEC = 60, 30 * 60
+    PRICED_SEC = 8 * 60              # hook SDK nhận giá thấy trong 10 phút (SNAP_PRICE_MS); trừ thời gian khởi động CLI
 
     def __init__(self, fetch, clock=time.time):
         self.fetch, self.clock = fetch, clock
         self._merged, self._old, self._path, self._models = None, {}, None, None
+        self._read = None                                    # lần đọc được gần nhất
         self._lock, self._stop, self._thread = threading.Lock(), threading.Event(), None
         self.tries, self.good = 0, 0
 
@@ -2396,6 +2412,7 @@ class CatalogStore:
             self._old = {mid: keep for mid, seen in self._old.items()
                          if (keep := {a: v for a, v in seen.items() if at - v[0] <= self.KEEP_SEC})}
             self._merged = self._merge(rows)
+            self._read = at
         self._write()
 
     @staticmethod
@@ -2407,6 +2424,15 @@ class CatalogStore:
     def rows(self):
         """Bản mới nhất, bù dòng giá (và model) vừa vắng mặt; None khi chưa đọc được lần nào."""
         return self._merged
+
+    def priced(self, model: str, miner: str):
+        """CLI có tìm được giá của miner này không: True | False (chắc chắn vắng) | None (không biết: chưa đọc được, bản đọc
+        đã cũ, hoặc danh mục đang không có model). False thì xin offer chỉ tổ giữ chỗ rồi để offer hết hạn."""
+        with self._lock:
+            read, seen, at = self._read, dict(self._old.get(model) or {}), self.clock()
+        if read is None or at - read > self.PRICED_SEC or not seen:
+            return None
+        return any(at - v[0] <= self.PRICED_SEC and fg.same_account(a, miner) for a, v in seen.items())
 
     def _merge(self, rows) -> list:
         out, left = [], dict(self._old)
@@ -3967,8 +3993,8 @@ def mt_min_sec(stop_sec: int = 0) -> int:
 
 def mt_turn_ms() -> int:
     """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký
-    + xin lại offer hết hạn. Bỏ lượt đầu sớm hơn SDK là bỏ kênh vừa cọc."""
-    return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS if miner_retries() else 0)
+    + xin lại offer hết hạn (tổng <= 900 s, trần của agent giả). Bỏ lượt đầu sớm hơn SDK là bỏ kênh vừa cọc."""
+    return ((turn_timeout_ms() or 60000) + 30000 + (MINER_RETRY_WINDOW_MS + MINER_BUSY_FIRST_MS if miner_retries() else 0)
             + rpc_lag_wait_sec() * 1000 + OFFER_WAIT_MS)
 
 
@@ -4065,7 +4091,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     _write_sdk_hook(work)
     return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
             "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000), "FLOP_OFFER_WAIT_MS": str(OFFER_WAIT_MS),
-            "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
+            "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "FLOP_MINER_BUSY_FIRST_MS": str(MINER_BUSY_FIRST_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
@@ -5189,7 +5215,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _gate[k] = ("explorer lỗi, không chấm được chất lượng", 0, 0)
         return _gate[k]
 
-    _op_logged, _cat_logged, _cat_sane, _slow_logged = set(), set(), {}, set()
+    _op_logged, _cat_logged, _cat_sane, _slow_logged, _price_logged = set(), set(), {}, set(), set()
     if isinstance(g.get("op_hold"), dict):
         g["op_hold"] = {k: v for k, v in g["op_hold"].items()
                         if isinstance(v, dict) and int(v.get("until") or 0) > now}
@@ -6034,12 +6060,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 s["wait_until"] = wu
         return watch["fit"][k]
 
+    def no_price(x) -> bool:
+        return catalog_store is not None and multiturn_on() and catalog_store.priced(x["model"], x["miner"]) is False
+
     def busy_list():
         got = []
         for x in rr:
             if (len(got) < SLOT_WATCH_N and x.get("endpoint") and blocked(x) == "backoff"
                     and str(mstate(x).get("wait_why") or "") in WATCH_WHY
-                    and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)):
+                    and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)
+                    and not no_price(x)):
                 got.append(x)
         return got
 
@@ -6191,6 +6221,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {fw}")
                     last = ("unstable", f"miner {m['miner'][:8]}…: {fw}")
                     continue
+            if no_price(m):
+                # Không ghi thời gian nghỉ: giá hay trở lại sau 1-2 phút, vòng chọn sau của lượt này xét lại.
+                k = _mkey(m["miner"])
+                watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
+                if k not in _price_logged:
+                    _price_logged.add(k)
+                    log(f"[direct] miner {m['miner'][:8]}… đang vắng giá trong danh mục — chưa xin offer, thử miner khác")
+                last = ("no_price", f"miner {m['miner'][:8]}…: đang vắng giá trong danh mục")
+                continue
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
