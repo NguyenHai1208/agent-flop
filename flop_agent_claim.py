@@ -311,7 +311,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
 
     def done(outcome, alert=None, retry=None):
         if retry is not None:
-            rec["next_ts"] = now_i + int(retry)
+            # Rải đều: một lượt xin dài tới ~4 phút, hẹn phải tính từ LÚC NÀY; tính từ đầu lượt thì xin lại sớm hơn faucet hẹn.
+            rec["next_ts"] = now_i + int(retry) + (int(time.monotonic() - t0) if spread else 0)
         rec["at"] = now_i
         rec["last_outcome"] = outcome
         return _trim(rec), outcome, alert
@@ -518,12 +519,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 keep = "giữ nguyên nonce" if rec.get("nonce") else "nonce mới"
                 log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {pause}s, {keep}")
                 sleep(pause)
-                slept += pause
+                slept += 0 if spread else pause          # rải đều: done() đã cộng thời gian trôi qua
                 continue
             if spread:
                 # Lần kế tiếp đúng một nhịp sau lần vừa gửi (tính cả thời gian chờ faucet trả lời), thường ở lượt sau.
-                gone = max(slept, int(time.monotonic() - t0))
-                return done(f"retry:{st}:{reason}:spread{busy_n}", retry=gone + max(spread, wait or 0))
+                return done(f"retry:{st}:{reason}:spread{busy_n}", retry=max(spread, wait or 0))
             if tries > 1:
                 # Hết đợt mà vẫn bận (hoặc faucet hẹn lâu hơn nhịp đợt): đợt sau tính từ ĐẦU đợt này.
                 return done(f"retry:{st}:{reason}:burst{busy_n}",

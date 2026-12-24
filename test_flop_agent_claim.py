@@ -698,3 +698,14 @@ def test_spread_off_or_invalid_keeps_the_slot_schedule(monkeypatch):
     _spread(monkeypatch, "0")
     rec, out, _ = fac.run_step({}, KEY, ADDR, 1_795_599_600 + 300, _get(), _post([], []), sleep=lambda s: None)
     assert out == "wait-slot"
+
+
+@pytest.mark.parametrize("answer,wait", [
+    ((429, {"reason": "agent_daily_cap"}, {"Retry-After": "3000"}), 3000), ((502, {"reason": "transfer_failed"}, None), 60),
+    ((403, {"reason": "agent_spend_missing"}, None), fac.SPEND_MISSING_RETRY), ((429, None, {}), fac.EDGE_LIMIT_WAIT)])
+def test_spread_counts_the_faucets_wait_from_the_answer_not_from_the_start_of_the_run(monkeypatch, answer, wait):
+    _spread(monkeypatch)
+    c, ans = _Clock(monkeypatch, NOW), iter([BUSY, BUSY, BUSY, answer])
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda *_: None)
+    assert len(c.sent) == 4 and not out.startswith("retry:503")
+    assert c.t + wait - 2 <= rec["next_ts"] <= c.t + wait + fac.EDGE_MARGIN_SEC + 2
