@@ -5974,6 +5974,62 @@ const s = new LongSession(); console.log(JSON.stringify([s.plan(1n, 500n), s.pla
     assert json.loads(p.stdout) == want and ("[tip] bật trong" in p.stderr) == bool(atoms)
 
 
+@pytest.mark.parametrize("v,want", [("", "0"), ("0", "0"), ("-1", "0"), ("abc", "0"), ("nan", "0"), ("0.1", "0.1"), ("50", "1")])
+def test_open_priority_setting(monkeypatch, v, want):
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", v)
+    assert fd.open_priority_flop() == fd.Decimal(want)
+
+
+def test_open_priority_reaches_the_cli_and_is_held_back_from_the_deposit(monkeypatch):
+    for k in ("FEE_RESERVE", "FEE_PER_SESSION"):
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", "1")
+    r, _, s, logs = _tip_run(monkeypatch, "0", balance_fn=lambda a: 2.55)
+    assert s and "FLOP_OPEN_PRIORITY_ATOMS" not in s["env"]
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", "0.1")
+    r, _, s, logs = _tip_run(monkeypatch, "0", balance_fn=lambda a: 2.6)
+    assert s["env"]["FLOP_OPEN_PRIORITY_ATOMS"] == "100000000000000000" and r["escrow"] == "0.5"
+    assert any("bản vá phí ưu tiên không khớp" in x for x in logs)                       # CLI giả không in "[priority] bật"
+    assert not _tip_run(monkeypatch, "0", balance_fn=lambda a: 2.55)[2]                   # thiếu đúng phần phí ưu tiên
+
+
+@pytest.mark.parametrize("atoms,recon,want", [
+    ("100", True, ["100", None, "ok", "bad", "bad", "bad"]),        # mở kênh có phí; nạp thêm không; phí lạ vẫn bị từ chối
+    ("100", False, [None, None]),                                    # đối soát không vá được: ký như SDK
+    (None, True, [None, None, "bad", "bad", "bad", "bad"]),
+])
+def test_sdk_hook_signs_opens_with_priority(tmp_path, atoms, recon, want):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "submitter.js").write_text("""export function sign(tx) {
+    const accountNonce = 5n, checkpoint = null, eraHash = "a", head = "b", era = 1;
+    const options = { nonce: accountNonce.toString(), blockHash: checkpoint ? eraHash : head, era };
+    return options.tip ?? null;
+}
+""")
+    (tmp_path / "recon.js").write_text("""const atoms = BigInt;
+export function check(tx, entry, tip) {
+    if (!tx.era
+        || atoms(tx.tip) !== 0n || !entry.kind) return "bad";
+    if (!entry.kind || atoms(tip) !== 0n || false) return "bad";
+    return "ok";
+}
+""" if recon else "export const check = null;\n")
+    (tmp_path / "main.js").write_text("""import { sign } from "./submitter.js"; import { check } from "./recon.js";
+const call = (method) => ({ method: { method } }), t = (tip) => ({ era: 1, tip });
+const out = [sign(call("openChannelWithProfiledOffer")), sign(call("topUpEscrow"))];
+if (check) out.push(check(t(100), { kind: "open" }, 100), check(t(101), { kind: "open" }, 101), check(t(100), { kind: "topUp" }, 100), check(t(100), { kind: "open" }, 0));
+console.log(JSON.stringify(out));
+""")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_OFFER_WAIT_MS": "1",
+        **({"FLOP_OPEN_PRIORITY_ATOMS": atoms} if atoms else {})})
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == want, p.stderr
+    assert ("chưa vá được" in p.stderr) == (bool(atoms) and not recon)
+
+
 def _any_offer(miner, mh):
     return [offer(miner=miner, model_hash=mh or MH)]
 

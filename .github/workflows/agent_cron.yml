@@ -434,7 +434,9 @@ jobs:
           FLOP_DIRECT_ESCROW_BY_OFFER: ${{ vars.FLOP_DIRECT_ESCROW_BY_OFFER || 'on' }}
           # Tip mỗi phiên cho miner (FLOP), cọc thêm trên mức miner đòi; miner nhận ~85% khi đóng kênh. 0 = tắt, tối đa 1,
           # không vượt FLOP_DIRECT_MAX_FLOP.
-          FLOP_DIRECT_TIP_FLOP: ${{ vars.FLOP_DIRECT_TIP_FLOP || '0.1' }}
+          FLOP_DIRECT_TIP_FLOP: ${{ vars.FLOP_DIRECT_TIP_FLOP || '0' }}
+          # 24/12: phí ưu tiên trả cho chain mỗi giao dịch mở kênh (FLOP). Chain nghẽn: để 0 thì giao dịch không vào block. Tối đa 1.
+          FLOP_DIRECT_OPEN_PRIORITY_FLOP: ${{ vars.FLOP_DIRECT_OPEN_PRIORITY_FLOP || '0.1' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
           # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}

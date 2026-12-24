@@ -633,6 +633,7 @@ def config() -> tuple:
     except (InvalidOperation, ValueError):
         errs.append("FLOP_DIRECT_FEE_PER_SESSION phải là số >= 0 (FLOP)")
         fee_session = DEFAULT_FEE_PER_SESSION
+    fee_session += open_priority_flop()
     try:
         raw_om = _env("FLOP_DIRECT_OVERPAY_MIN_FLOP")
         overpay_min = Decimal(raw_om) if raw_om else DEFAULT_OVERPAY_MIN
@@ -854,6 +855,21 @@ def tip_flop() -> Decimal:
     except (InvalidOperation, ValueError):
         return Decimal(0)
     return min(v, TIP_MAX_FLOP) if v.is_finite() and v > 0 else Decimal(0)
+
+
+PRIORITY_MAX_FLOP = Decimal("1")     # trần cứng phí ưu tiên MỘT giao dịch mở kênh, kể cả khi cấu hình sai
+
+
+def open_priority_flop() -> Decimal:
+    """FLOP_DIRECT_OPEN_PRIORITY_FLOP: phí ưu tiên trả cho CHAIN ở giao dịch mở kênh (FLOP, mặc định 0 = như SDK). Khác
+    FLOP_DIRECT_TIP_FLOP (cọc thêm cho miner). SDK luôn ký với 0; 23/12 17:43Z trở đi chain nghẽn, giao dịch phí ưu tiên 0
+    không vào block nữa (24/12: 652/652 lần mở kênh vào block đều trả, thấp nhất 0.0575). Chỉ mất khi giao dịch vào block.
+    Sai/âm -> 0; kẹp PRIORITY_MAX_FLOP."""
+    try:
+        v = Decimal(_env("FLOP_DIRECT_OPEN_PRIORITY_FLOP") or 0)
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
+    return min(v, PRIORITY_MAX_FLOP) if v.is_finite() and v > 0 else Decimal(0)
 
 
 def fit_tip(tip: Decimal, esc: Decimal, *limits) -> Decimal:
@@ -2014,6 +2030,13 @@ if (FRESH > 0) {
     }
   };
 }
+globalThis[Symbol.for("flop.openTip")] = (tx, atoms) => {
+  const say = (m) => process.stderr.write("[priority] " + m + "\\n");
+  if (!/^openChannel/.test(String(tx?.method?.method))) return {};
+  if (!globalThis[Symbol.for("flop.openTipOk")]) return say("phần đối soát của SDK chưa vá được — ký với phí ưu tiên 0"), {};
+  say("ký mở kênh với phí ưu tiên " + Number(atoms) / 1e18 + " FLOP");
+  return { tip: atoms };
+};
 const TRIES = Math.min(6, Number(String(process.env.FLOP_MINER_RETRIES || "0").replace(/[^0-9]/g, "")) || 0);
 if (TRIES > 0) {
   // Miner hỏng chớp nhoáng (502, đứt kết nối, backend lỗi): gửi lại vài lần thay vì để SDK bỏ phiên / bỏ kênh ngay.
@@ -2103,6 +2126,12 @@ const HB = /(else \\{\\s*)(if \\(!this\\.rt\\.unconsented\\))/;
 // Tip cho miner: mức cọc mở kênh tối thiểu của SDK (cfg.minChannelPlanck, CLI không có tham số đặt).
 const OA = String(process.env.FLOP_OPEN_ATOMS || "").replace(/[^0-9]/g, "");
 const HO = /(const openingMinimum = max\\(worst, )cfg\\.minChannelPlanck \\?\\? 0n(?=\\);)/;
+// Phí ưu tiên cho chain ở giao dịch mở kênh. SDK ký với 0 và khi đối soát coi phí khác 0 là bằng chứng sai: vá CẢ HAI.
+// Chỉ ký kèm phí khi phần đối soát đã vá (cờ flop.openTipOk), nếu không thì ký như SDK.
+const OP = String(process.env.FLOP_OPEN_PRIORITY_ATOMS || "").replace(/[^0-9]/g, "").replace(/^0+/, "");
+const HI = /(const options = \\{ nonce: accountNonce\\.toString\\(\\), blockHash: checkpoint \\? eraHash : head, era)( \\};)/;
+const HE = /atoms\\(tx\\.tip\\) !== 0n/;
+const HF = /atoms\\(tip\\) !== 0n/;
 // Xin lại offer khi offer cũ hết hạn (flop.freshOffer).
 const OW = Number(String(process.env.FLOP_OFFER_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HW = /requested = await this\\.rt\\.requestOffer\\(\\);/;
@@ -2111,7 +2140,7 @@ const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULT
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH && !SU && !OO && !OA && !OW) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU && !OO && !OA && !OW && !OP) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -2174,6 +2203,17 @@ export async function load(url, context, nextLoad) {
   if (OA && HO.test(src)) {
     src = src.replace(HO, "$1" + OA + "n");
     process.stderr.write("[tip] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (OP && HI.test(src)) {
+    src = src.replace(HI, '$1, ...globalThis[Symbol.for("flop.openTip")]?.(tx, "' + OP + '")$2');
+    process.stderr.write("[priority] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (OP && HE.test(src) && HF.test(src)) {
+    src = src.replace(HE, '(atoms(tx.tip) !== 0n && !(entry.kind === "open" && atoms(tx.tip) === ' + OP + 'n))')
+      .replace(HF, "atoms(tip) !== atoms(tx.tip)") + "\\n;globalThis[Symbol.for('flop.openTipOk')] = true;\\n";
+    process.stderr.write("[priority] đối soát bật trong " + where + "\\n");
     hit = true;
   }
   if (R && HT.test(src)) {
@@ -4201,7 +4241,7 @@ def _settle_orphans(settle, chans: list, log) -> dict:
     return got
 
 
-_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]")     # dòng hook SDK in ra stderr
+_HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]", "[priority]")     # dòng hook SDK in ra stderr
 
 
 def _multiturn_runner(runner, work: str, name: str, log, settle=None):
@@ -4241,6 +4281,9 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             log("[direct] ⚠️ bản vá xin lại offer không khớp mã SDK trong image CLI — SDK chỉ xin offer mới một lần")
         if env.get("FLOP_OPEN_ATOMS") and chans and not any(x.startswith("[tip] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá tip không khớp mã SDK trong image CLI — kênh mở ở mức miner đòi, KHÔNG có tip")
+        if env.get("FLOP_OPEN_PRIORITY_ATOMS") and chans and not all(
+                any(x.startswith(k) for x in retry) for k in ("[priority] bật trong ", "[priority] đối soát bật trong ")):
+            log("[direct] ⚠️ bản vá phí ưu tiên không khớp mã SDK trong image CLI — mở kênh với phí ưu tiên 0, dễ không vào block")
         if env.get("FLOP_SETTLE_UNTIL_MS") and any("calibrated allowance cannot cover" in str(c.get("note")) for c in chans or []) \
                 and not any(x.startswith("[settle-wait] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá chờ hạn mức quyết toán không khớp mã SDK trong image CLI — SDK vẫn bỏ kênh sau 600 s")
@@ -6520,6 +6563,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     mt_env["FLOP_OFFER_ONLY"] = "1"
                 if catalog_store is not None and catalog_store.attach(work, {x["model"] for x in cfg["miners"]} | {m["model"]}):
                     mt_env["FLOP_CATALOG_FILE"] = f"{cli_dir.rstrip('/')}/{catalog_store.FILE}"
+                if open_priority_flop() > 0:
+                    mt_env["FLOP_OPEN_PRIORITY_ATOMS"] = str(int(open_priority_flop() * 10 ** 18))
                 if tip > 0:                                # SDK tự mở ở minEscrow: ép mức cọc mở kênh = minEscrow + tip
                     mt_env["FLOP_OPEN_ATOMS"] = str(int(Decimal(max_flop) * 10 ** 18))
                 imp = mt_env.pop("MT_NODE_IMPORT")
