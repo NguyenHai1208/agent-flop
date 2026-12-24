@@ -5819,6 +5819,7 @@ def direct_silk_focus(state: dict, now: int, get=None):
     return sel
 
 
+DIRECT_CATALOG_ALT = "https://broker.testnet.flop.network/v1/models"      # broker FLOP công bố: cùng dạng danh mục, đọc khi gateway hỏng
 DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
                       False: "https://gateway.devnet.flop.network/v1/models"}
 
@@ -5897,14 +5898,20 @@ def fg_same(a, b) -> bool:
 
 def direct_catalog_rows(testnet: bool):
     """Danh sách model của catalog gateway (CLI dùng để nhận miner: price_sources). Lỗi -> ném."""
-    url = os.environ.get("FLOP_DIRECT_CATALOG_URL", "").strip() or DIRECT_CATALOG_URL[bool(testnet)]
-    r = requests.get(url, timeout=20)
-    r.raise_for_status()
-    d = r.json()
-    rows = d.get("data") if isinstance(d, dict) else d
-    if not isinstance(rows, list):
-        raise ValueError("catalog không có danh sách model")
-    return rows
+    own = os.environ.get("FLOP_DIRECT_CATALOG_URL", "").strip()
+    urls = [own] if own else [DIRECT_CATALOG_URL[bool(testnet)], *([DIRECT_CATALOG_ALT] if testnet else [])]
+    for i, url in enumerate(urls):
+        try:
+            r = requests.get(url, timeout=20)
+            r.raise_for_status()
+            d = r.json()
+            rows = d.get("data") if isinstance(d, dict) else d
+            if not isinstance(rows, list) or not rows:
+                raise ValueError("catalog không có danh sách model")
+            return rows
+        except Exception:
+            if i == len(urls) - 1:
+                raise
 
 
 def direct_deny_list(entries) -> list:
@@ -6388,16 +6395,18 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             claim_bg_start(state, private_key)
 
         _cat = {}
+        store = flop_direct.CatalogStore(lambda: direct_catalog_rows(testnet))
 
         def catalog(model):
             # Catalog gateway (/v1/models, x-flop.price_sources): miner CLI chấp nhận cho model. Đọc 1 lần mỗi lượt.
             if "rows" not in _cat:
                 try:
                     _cat["rows"] = direct_catalog_rows(testnet)
+                    store.note(_cat["rows"])
                 except Exception as e:
                     print(f"[direct] không đọc được catalog gateway ({type(e).__name__}) — không lọc miner theo catalog")
                     _cat["rows"] = None
-            return flop_direct.catalog_miners(_cat["rows"], model)
+            return flop_direct.catalog_miners(store.rows() or _cat["rows"], model)
 
         try:
             def _cat_rows():
@@ -6418,8 +6427,9 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             print(f"[direct] chọn nhóm ưu tiên từ SilkNodes lỗi ({type(e).__name__}) — dùng danh sách dự phòng")
             focus = None
 
+        store.start()
         r = flop_direct.run_step(
-            state, agent_key=private_key, now=now, prompts=prompts, network=network,
+            state, agent_key=private_key, now=now, prompts=prompts, network=network, catalog_store=store,
             fetch_channel=fetch_channel, book_fn=book if testnet else None, offers_fn=offers,
             price_fn=price, miner_cap_fn=miner_cap, balance_fn=balance,
             indexer_url=explorer, own_channels_fn=own_channels,
@@ -6435,6 +6445,9 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
             ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult,
             catalog_fn=catalog, focus=focus)
+        store.stop()
+        if store.tries:
+            print(f"[direct] danh mục dự phòng: đọc lại được {store.good}/{store.tries} lần trong lượt")
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST

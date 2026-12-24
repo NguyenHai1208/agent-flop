@@ -5094,3 +5094,28 @@ def test_direct_chain_caps_reads_every_10_min_and_applies(monkeypatch, capsys):
     monkeypatch.setenv("FLOP_DIRECT_CHAIN_CAPS", "off")
     ac.direct_chain_caps(state, now + 3600, run=run)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("own,bad,want", [("", (), "gateway"), ("", ("gateway",), "broker"), ("", ("gateway", "broker"), None),
+                                          ("https://mine.example/v1/models", ("mine",), None)])
+def test_catalog_read_falls_back_to_the_broker(monkeypatch, own, bad, want):
+    monkeypatch.setenv("FLOP_DIRECT_CATALOG_URL", own)
+    urls = []
+
+    class R:
+        def __init__(self, url):
+            self.url = url
+
+        def raise_for_status(self):
+            if any(b in self.url for b in bad):
+                raise RuntimeError("502")
+
+        def json(self):
+            return {"data": [{"id": self.url}]}
+    monkeypatch.setattr(ac.requests, "get", lambda url, timeout: urls.append(url) or R(url))
+    if want is None:
+        with pytest.raises(RuntimeError):
+            ac.direct_catalog_rows(True)
+        assert len(urls) == (1 if own else 2)
+    else:
+        assert f"//{want}.testnet" in ac.direct_catalog_rows(True)[0]["id"]

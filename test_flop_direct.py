@@ -4903,6 +4903,136 @@ http.createServer((q, r) => { hits++; const p = plan.length > 1 ? plan.shift() :
     assert r.stderr.count("vẫn chưa có giá") == 1
 
 
+def _cat_row(*miners, model="qwen/q", **xf):
+    return {"id": model, "x-flop": {"price_sources": [{"miner_address": m, "p": m[:4]} for m in miners], **xf}}
+
+
+def test_catalog_store_keeps_recent_prices_and_writes_whole_files(tmp_path):
+    t = [1000.0]
+    s = fd.CatalogStore(lambda: None, clock=lambda: t[0])
+    assert s.rows() is None and s.attach(str(tmp_path)) is False                  # chưa có gì: không đưa tệp cho CLI
+    s.note([_cat_row(MINER, M2), _cat_row(M3, model="other")])
+    t[0] += 60
+    s.note([_cat_row(M2, v=2)])                                                   # MINER tạm vắng giá, model "other" vắng hẳn
+    row = next(r for r in s.rows() if r["id"] == "qwen/q")
+    assert [x["miner_address"] for x in row["x-flop"]["price_sources"]] == [M2, MINER] and row["x-flop"]["v"] == 2
+    assert s.attach(str(tmp_path), {"qwen/q"}) is True
+    d = json.loads((tmp_path / "catalog.json").read_text())
+    assert [r["id"] for r in d["rows"]] == ["qwen/q"] and d["seen"] == {"qwen/q": {MINER: 1000000, M2: 1060000}}
+    assert os.listdir(tmp_path) == ["catalog.json"] and (tmp_path / "catalog.json").stat().st_mode & 0o777 == 0o644
+    for bad in (None, [], {}, "x"):                                               # bản hỏng không xoá bản tốt
+        s.note(bad)
+    assert len(s.rows()) == 2
+    t[0] += fd.CatalogStore.KEEP_SEC + 1
+    s.note([_cat_row(M2)])
+    assert fd.catalog_miners(s.rows(), "qwen/q") == [M2] and len(s.rows()) == 1   # giá quá cũ thì bỏ
+    s.note([_cat_row(M2, M2)])
+    assert fd.catalog_miners(s.rows(), "qwen/q") == [M2, M2]                      # hai giá: giữ nguyên để SDK từ chối
+    s.detach()
+    (tmp_path / "catalog.json").unlink()
+    s.note([_cat_row(M2)])
+    assert not os.listdir(tmp_path)
+
+
+def test_catalog_store_refreshes_in_the_background_and_survives_errors(monkeypatch):
+    monkeypatch.setattr(fd.CatalogStore, "EVERY_SEC", 0.01)
+    got = [RuntimeError("gateway"), [_cat_row(MINER)]]
+
+    def fetch():
+        x = got.pop(0) if len(got) > 1 else got[0]
+        if isinstance(x, Exception):
+            raise x
+        return x
+    s = fd.CatalogStore(fetch)
+    s.start()
+    end = time.time() + 5
+    while s.rows() is None and time.time() < end:
+        time.sleep(0.01)
+    s.stop()
+    assert fd.catalog_miners(s.rows(), "qwen/q") == [MINER] and s.tries > s.good >= 1
+
+
+@pytest.mark.parametrize("plan,saved,age,want,line", [
+    ([502], [MINER], 60, [200, 1, [MINER]], "gateway hỏng"),                      # gateway hỏng: dùng ngay bản lưu
+    (["cut"], [MINER], 60, [200, 1, [MINER]], "gateway hỏng"),
+    (["none"], [MINER], 60, [200, 1, [M2, MINER]], "miner tạm vắng giá"),         # chỉ bù giá đang vắng, giữ dòng của gateway
+    (["empty"], [MINER], 60, [200, 1, [MINER]], "miner tạm vắng giá"),            # model vắng hẳn
+    (["ok"], [MINER], 60, [200, 1, [MINER]], None),                               # gateway tốt: không đụng bản lưu
+    ([502, "ok"], [MINER], 1900, [200, 2, [MINER]], None),                        # bản lưu quá 30 phút: tải lại như cũ
+    (["none"] * 99, [MINER], 700, [200, "many", [M2]], None),                     # giá quá 10 phút: không bù
+    ([502, "ok"], [M2], 60, [200, 2, [MINER]], None),                             # bản lưu không có miner này
+    ([502, "ok"], [MINER, MINER], 60, [200, 2, [MINER]], None),                   # bản lưu có hai giá
+    (["two"] * 99, [MINER], 60, [200, "many", [MINER, MINER]], None),             # gateway có hai giá: để SDK từ chối
+    ([502, "ok"], None, 0, [200, 2, [MINER]], None),                              # không có tệp
+    ([404], [MINER], 60, [404, 1, []], None)])
+def test_sdk_hook_falls_back_to_the_saved_catalog(tmp_path, plan, saved, age, want, line):
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    snap = tmp_path / "catalog.json"
+    if saved:
+        snap.write_text(json.dumps({"rows": [_cat_row(*saved)], "seen": {"qwen/q": {x: int((time.time() - age) * 1000) for x in saved}}}))
+    js = tmp_path / "t.mjs"
+    js.write_text('''import http from "node:http";
+const [plan, A, B] = JSON.parse(process.env.CASE);
+const row = (...m) => ({ id: "qwen/q", "x-flop": { price_sources: m.map((x) => ({ miner_address: x })) } });
+const bodies = { ok: [row(A)], none: [row(B)], empty: [{ id: "z" }], two: [row(A, A)] };
+let hits = 0;
+const srv = http.createServer((q, r) => {
+  hits++; const p = plan.shift() ?? "ok";
+  if (p === "cut") { r.writeHead(200, { "content-length": 999 }); r.write("{"); return setTimeout(() => r.destroy(), 20); }
+  if (bodies[p]) return r.end(JSON.stringify({ data: bodies[p] }));
+  r.writeHead(p).end("no");
+}).listen(0, "127.0.0.1", async () => {
+  const r = await fetch(`http://127.0.0.1:${srv.address().port}/v1/models`);
+  const d = r.ok ? (await r.json()).data : [];
+  console.log(JSON.stringify([r.status, hits, (d.find((x) => x.id === "qwen/q")?.["x-flop"].price_sources ?? []).map((x) => x.miner_address)]));
+  process.exit(0);
+});
+''')
+    r = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", str(js), "--miner", MINER, "--model", "qwen/q"],
+                       capture_output=True, text=True, timeout=60,
+                       env={"PATH": os.environ["PATH"], "FLOP_MT_GUARD": "1", "FLOP_CATALOG_RETRY_MS": "10",
+                            "FLOP_CATALOG_WAIT_MS": "200", "FLOP_CATALOG_FILE": str(snap), "CASE": json.dumps([plan, MINER, M2])})
+    assert r.returncode == 0, r.stderr
+    status, hits, miners = json.loads(r.stdout)
+    assert status == want[0] and miners == want[2] and (hits > 1 if want[1] == "many" else hits == want[1]), r.stderr
+    assert (f"{line}: dùng danh mục bot lưu" in r.stderr) if line else ("dùng danh mục bot lưu" not in r.stderr)
+
+
+def test_sdk_hook_never_hangs_on_a_stalled_catalog(tmp_path):
+    # Gateway trả header rồi im: AbortSignal.timeout bị bộ dọn bộ nhớ của Node thu mất thì không bao giờ nổ (24/12).
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    js = tmp_path / "t.mjs"
+    js.write_text('''import http from "node:http"; import v8 from "node:v8"; import vm from "node:vm";
+v8.setFlagsFromString("--expose-gc"); setInterval(vm.runInNewContext("gc"), 20);
+let hits = 0;
+const srv = http.createServer((q, r) => { hits++; r.writeHead(200); r.write("{"); }).listen(0, "127.0.0.1", async () => {
+  const e = await fetch(`http://127.0.0.1:${srv.address().port}/v1/models`, { signal: AbortSignal.timeout(20000) }).then((r) => r.json()).catch((e) => e);
+  console.log(JSON.stringify([hits, e instanceof Error])); process.exit(0);
+});
+''')
+    r = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", str(js)], capture_output=True, text=True, timeout=20,
+                       env={"PATH": os.environ["PATH"], "FLOP_MT_GUARD": "1", "FLOP_CATALOG_RETRY_MS": "10", "FLOP_CATALOG_SLOW_MS": "300"})
+    assert json.loads(r.stdout) == [4, True] and r.stderr.count("TimeoutError") == 4, r.stderr
+
+
+def test_sessions_get_the_saved_catalog_file(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    store = fd.CatalogStore(lambda: None)
+    cli = LaunchCLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], catalog_store=store)
+    assert cli.sessions() and all("FLOP_CATALOG_FILE" not in c["env"] for c in cli.sessions())      # chưa đọc được bản nào
+    store.note([_cat_row(MINER, model="qwen/qwen3-14b")])
+    cli = LaunchCLI()
+    step({}, cli, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], catalog_store=store)
+    assert cli.sessions() and all(c["env"]["FLOP_CATALOG_FILE"] == "/work/catalog.json" for c in cli.sessions())
+    assert store._path is None                                                   # xong lượt: thôi ghi
+
+
 def test_catalog_rejection_hold_ends_when_the_price_is_back(monkeypatch, three_miners):
     def run(cat, left, why=fd.CATALOG_REJECT_WHY):
         st = {fd.KEY: {"image": fd.DEFAULT_IMAGE,

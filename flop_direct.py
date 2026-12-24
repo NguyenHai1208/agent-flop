@@ -1644,7 +1644,8 @@ def recover_command(env_names):
 
 FEE_HOOK_FILE = "flop_fee_ceiling.mjs"      # (đổi nội dung -> đổi tên không cần: thư mục tạm mới mỗi lượt)
 FEE_HOOK_LOADER = "flop_fee_ceiling_hook.mjs"
-_FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
+_FEE_HOOK_MAIN = """import { readFileSync } from "node:fs";
+if (process.env.FLOP_MT_GUARD === "1") {
   // Kênh nhiều lượt: WebSocket RPC đứt (1006) làm một promise bị từ chối không ai bắt -> Node thoát cả CLI giữa phiên,
   // kênh không được đóng hợp tác (miner không được trả, chỉ còn hoàn cọc khi hết hạn). Giữ tiến trình sống: polkadot
   // tự nối lại WS; lượt đang chạy (nếu hỏng) vẫn báo lỗi qua proxy như thường.
@@ -1662,6 +1663,7 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
   const rawFetch = globalThis.fetch;
   const PAUSE = Number(process.env.FLOP_CATALOG_RETRY_MS) || 3000;
   const PRICE_WAIT = Number(process.env.FLOP_CATALOG_WAIT_MS) || 60000;
+  const SLOW_MS = Number(process.env.FLOP_CATALOG_SLOW_MS) || 20000;
   const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : undefined; };
   const accountOf = (s) => {                    // khoá 32 byte (hex) của địa chỉ SS58, mọi tiền tố mạng
     let n = 0n;
@@ -1678,6 +1680,27 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     const src = rows.find((r) => r?.id === model)?.["x-flop"]?.price_sources;
     return Array.isArray(src) && src.filter((x) => accountOf(x?.miner_address) === accountOf(miner)).length === 1;
   };
+  // Bản danh mục bot tự đọc và lưu trong lúc chạy (CatalogStore): dùng khi gateway hỏng / quá chậm, hoặc khi miner chỉ tạm
+  // vắng giá. Danh mục không quyết định tiền: SDK vẫn kiểm trên chain model, miner được nhận và giá trước khi cọc.
+  const SNAP = process.env.FLOP_CATALOG_FILE || "", SNAP_DOWN_MS = 1800000, SNAP_PRICE_MS = 600000;
+  const saved = (maxMs) => {
+    const miner = arg("--miner"), model = arg("--model");
+    if (!SNAP || !miner || !model) return null;
+    try {
+      const d = JSON.parse(readFileSync(SNAP, "utf8")), entry = d.rows.find((r) => r?.id === model);
+      const src = entry["x-flop"].price_sources.filter((x) => accountOf(x?.miner_address) === accountOf(miner));
+      const age = Date.now() - Number(d.seen[model][src[0].miner_address]);
+      return src.length === 1 && age <= maxMs ? { rows: d.rows, entry, row: src[0], age } : null;
+    } catch { return null; }
+  };
+  const withPrice = (rows, old) => {              // bù ĐÚNG giá đang vắng; miner có nhiều giá thì để SDK từ chối
+    const at = rows.findIndex((r) => r?.id === old.entry.id);
+    if (at < 0) return [...rows, old.entry];
+    const src = rows[at]["x-flop"]?.price_sources;
+    if (!Array.isArray(src) || src.some((x) => accountOf(x?.miner_address) === accountOf(old.row.miner_address))) return null;
+    src.push(old.row);
+    return rows;
+  };
   globalThis.fetch = async (input, init) => {
     let path = "";
     try { path = new URL(typeof input === "string" ? input : input.url ?? String(input)).pathname; } catch { /* không phải URL */ }
@@ -1688,18 +1711,32 @@ _FEE_HOOK_MAIN = """if (process.env.FLOP_MT_GUARD === "1") {
     for (let i = 0; ; i++) {
       let res, err, rows, text = "", why = "";
       const t0 = Date.now();
+      // Tự giữ hẹn giờ: AbortSignal.timeout có lúc không nổ khi nội dung đứng giữa chừng (24/12), cả phiên treo theo.
+      const stop = new AbortController();
+      let timer;
+      const late = new Promise((_, no) => {
+        timer = setTimeout(() => no(Object.assign(new Error("timeout"), { name: "TimeoutError" })), saved(SNAP_DOWN_MS) ? SLOW_MS / 2 : SLOW_MS);
+      });
       try {
-        res = await rawFetch(input, { ...init, signal: AbortSignal.timeout(20000) });
-        text = await res.text();
+        res = await Promise.race([rawFetch(input, { ...init, signal: stop.signal }), late]);
+        text = await Promise.race([res.text(), late]);
         if (!res.ok) why = "HTTP " + res.status;
         else if (!Array.isArray(rows = JSON.parse(text)?.data)) why = "thiếu danh sách model";
       } catch (e) {
         err = e;
         why = res ? "nội dung hỏng (" + String(e?.name) + ")" : "không tải được (" + String(e?.cause?.code || e?.name) + ")";
-      }
+        stop.abort();
+      } finally { clearTimeout(timer); }
       const gone = res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
       if (why) process.stderr.write("[catalog] danh mục gateway lỗi: " + why + ", " + text.length + " ký tự, " + (Date.now() - t0)
-        + " ms" + (i < 3 && !gone ? " — tải lại " + (i + 1) + "/3" : " — thôi") + "\\n");
+        + " ms" + (gone ? " — thôi" : saved(SNAP_DOWN_MS) ? " — dùng bản đã lưu" : i < 3 ? " — tải lại " + (i + 1) + "/3" : " — thôi") + "\\n");
+      const old = why ? (gone ? null : saved(SNAP_DOWN_MS)) : priced(rows) ? null : saved(SNAP_PRICE_MS);
+      const use = old && (why ? old.rows : withPrice(rows, old));
+      if (use) {
+        process.stderr.write("[catalog] " + (why ? "gateway hỏng" : "miner tạm vắng giá") + ": dùng danh mục bot lưu "
+          + Math.round(old.age / 1000) + " s trước\\n");
+        return new Response(JSON.stringify({ data: use }), { status: 200, headers: { "content-type": "application/json" } });
+      }
       if (!why && !priced(rows)) {
         if (Date.now() - begin < PRICE_WAIT) {
           if (!waited) process.stderr.write("[catalog] danh mục chưa có giá của miner — chờ tối đa " + PRICE_WAIT / 1000 + " s\\n");
@@ -2292,6 +2329,101 @@ def recover_rpc(network: str) -> str:
     if v.startswith("wss://"):
         return v
     return cli_rpc() or RECOVER_RPC.get(network, "")
+
+
+class CatalogStore:
+    """Danh mục gateway bot tự đọc lại đều trong lúc chạy, ghi ra tệp cho CLI dùng khi gateway hỏng lúc mở phiên (24/12:
+    40/90 lần mở hỏng vì danh mục, trong khi bot tự đọc được ở mọi lượt). Giá của miner hết hạn sau ~2 phút nên hay vắng:
+    giữ dòng giá thấy gần nhất tới KEEP_SEC kèm giờ thấy; hook SDK tự xét tuổi. Chỉ dữ liệu công khai, không ký gì."""
+    FILE = "catalog.json"
+    EVERY_SEC, KEEP_SEC = 60, 30 * 60
+
+    def __init__(self, fetch, clock=time.time):
+        self.fetch, self.clock = fetch, clock
+        self._merged, self._old, self._path, self._models = None, {}, None, None
+        self._lock, self._stop, self._thread = threading.Lock(), threading.Event(), None
+        self.tries, self.good = 0, 0
+
+    def note(self, rows) -> None:
+        """Nhận một bản danh mục vừa đọc được."""
+        if not isinstance(rows, list) or not rows:
+            return
+        at = self.clock()
+        with self._lock:
+            for r in rows:
+                for x in self._sources(r):
+                    self._old.setdefault(str(r.get("id")), {})[str(x["miner_address"])] = (at, x, r)
+            self._old = {mid: keep for mid, seen in self._old.items()
+                         if (keep := {a: v for a, v in seen.items() if at - v[0] <= self.KEEP_SEC})}
+            self._merged = self._merge(rows)
+        self._write()
+
+    @staticmethod
+    def _sources(row) -> list:
+        xf = row.get("x-flop") if isinstance(row, dict) and isinstance(row.get("x-flop"), dict) else {}
+        srcs = xf.get("price_sources")
+        return [x for x in srcs if isinstance(x, dict) and x.get("miner_address")] if isinstance(srcs, list) else []
+
+    def rows(self):
+        """Bản mới nhất, bù dòng giá (và model) vừa vắng mặt; None khi chưa đọc được lần nào."""
+        return self._merged
+
+    def _merge(self, rows) -> list:
+        out, left = [], dict(self._old)
+        for r in rows:
+            gone = left.pop(str(r.get("id")), {}) if isinstance(r, dict) else {}
+            have = {str(x["miner_address"]) for x in self._sources(r)}
+            add = [v[1] for a, v in gone.items() if a not in have]
+            if add:
+                xf = r["x-flop"] if isinstance(r.get("x-flop"), dict) else {}
+                r = {**r, "x-flop": {**xf, "price_sources": [*self._sources(r), *add]}}
+            out.append(r)
+        for seen in left.values():                           # cả model vắng: dùng dòng model thấy gần nhất
+            r = max(seen.values(), key=lambda v: v[0])[2]
+            out.append({**r, "x-flop": {**r["x-flop"], "price_sources": [v[1] for v in seen.values()]}})
+        return out
+
+    def _write(self) -> None:
+        path, models = self._path, self._models
+        if not path or not self.rows():
+            return
+        rows = [r for r in self.rows() if isinstance(r, dict) and (not models or r.get("id") in models)]
+        with self._lock:
+            seen = {str(r.get("id")): {a: int(v[0] * 1000) for a, v in self._old.get(str(r.get("id")), {}).items()} for r in rows}
+        tmp = f"{path}.{secrets.token_hex(4)}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"rows": rows, "seen": seen}, f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)                            # CLI trong container không bao giờ đọc phải tệp dở
+        except OSError:
+            pass
+
+    def attach(self, work: str, models=None) -> bool:
+        """Bắt đầu ghi vào thư mục phiên. -> đã có danh mục để dùng chưa."""
+        self._path, self._models = os.path.join(work, self.FILE), set(models or ())
+        self._write()
+        return os.path.exists(self._path)
+
+    def detach(self) -> None:
+        self._path = None
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.EVERY_SEC):
+            self.tries += 1
+            try:
+                self.note(self.fetch())
+                self.good += 1
+            except Exception:
+                pass                                         # giữ bản cũ, lần sau đọc lại
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
 
 
 def catalog_miners(rows, model: str):
@@ -4286,7 +4418,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None, focus=None, miner_history_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -6386,6 +6518,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 if cfg["via"] == "offer":
                     mt_env["FLOP_OFFER_ONLY"] = "1"
+                if catalog_store is not None and catalog_store.attach(work, {x["model"] for x in cfg["miners"]} | {m["model"]}):
+                    mt_env["FLOP_CATALOG_FILE"] = f"{cli_dir.rstrip('/')}/{catalog_store.FILE}"
                 if tip > 0:                                # SDK tự mở ở minEscrow: ép mức cọc mở kênh = minEscrow + tip
                     mt_env["FLOP_OPEN_ATOMS"] = str(int(Decimal(max_flop) * 10 ** 18))
                 imp = mt_env.pop("MT_NODE_IMPORT")
@@ -6476,6 +6610,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             shutil.rmtree(work, ignore_errors=True)
         if relay is not None:
             relay.close()
+        if catalog_store is not None:
+            catalog_store.detach()
         g["miners"] = ms
         g["miner_idx"] = (start + tried) % max(1, len(miners))
         state[KEY] = g                     # ngoại lệ giữa phiên: mốc `attempt` vẫn tới tay caller để lưu
