@@ -623,6 +623,7 @@ jobs:
           # (nghỉ ~20 phút). Nhịp đã đo; dày hơn thì Cloudflare chặn IP 1 giờ. Code kẹp: <= 20 lần, >= 10 s, >= 15 phút.
           # RẢI ĐỀU (mặc định 60 s, không dưới 60): thay lịch khung ở trên — mỗi lần xin cách nhau chừng này giây, cả giờ, kể cả khung máy nhà;
           # ~20 lần / 20 phút. Đặt 0 để quay lại xin theo khung.
+          # Đọc được cờ hàng đợi của faucet thì bỏ nhịp này: chỉ xin khi faucet mở, gửi lại đúng số giây faucet hẹn.
           FLOP_FAUCET_SPREAD_SEC: ${{ vars.FLOP_FAUCET_SPREAD_SEC || '60' }}
           FLOP_FAUCET_BURST_TRIES: ${{ vars.FLOP_FAUCET_BURST_TRIES }}
           FLOP_FAUCET_BURST_PAUSE_SEC: ${{ vars.FLOP_FAUCET_BURST_PAUSE_SEC }}

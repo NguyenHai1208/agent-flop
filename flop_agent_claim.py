@@ -126,17 +126,15 @@ HOME_SLOT_OFFSET_MIN = 0
 SPREAD_RUN_SEC = 240
 # CANH HÀNG ĐỢI (25/12): /limits báo faucet.agent.queue.accepting; false = faucet chưa nhận, gửi chỉ nhận faucet_busy. Đang rải
 # đều mà có cờ này: đọc /limits mỗi QUEUE_POLL_SEC (chỉ GET, Cloudflare trả từ bộ nhớ đệm), chỉ gửi khi cờ bật.
-#   - Đang mở mà vẫn báo bận: gửi lại sau QUEUE_OPEN_PAUSE_SEC; quá QUEUE_QUICK_MAX lần trong 20 phút thì về nhịp rải đều.
-#   - Cờ đóng suốt: vẫn gửi thử một lần mỗi QUEUE_PROBE_SEC, phòng khi cờ sai.
+#   - Đang mở mà báo bận: gửi lại đúng số giây faucet hẹn (Retry-After, 25/12 đo 21-36 s), liên tục tới khi đóng hoặc được nhận.
+#     Không kèm hẹn -> QUEUE_NO_HINT_SEC. Hẹn ngắn hơn QUEUE_MIN_PAUSE_SEC -> dùng mức đó (nhịp ~1 s từng bị Cloudflare chặn).
+#   - Cờ đóng: không gửi gì, chỉ canh.
 #   - Không đọc được cờ: nhịp rải đều như cũ. /limits trả 429: thôi canh QUEUE_OFF_SEC.
 QUEUE_POLL_SEC = 6
-# 25/12 đo 3 lần mở: mỗi lần 90-100 s, cách nhau 9-24 phút, 14 yêu cầu cách 20 s đều faucet_busy -> 10 s (~9 lần mỗi lần mở).
-# 20 lần / 20 phút đủ cho hai lần mở liền nhau. Nhịp ~1 s từng bị Cloudflare chặn ở lần thứ 4; đừng hạ thêm khi chưa đo.
-QUEUE_OPEN_PAUSE_SEC = 10
-QUEUE_QUICK_MAX = 20
+QUEUE_NO_HINT_SEC = 30
+QUEUE_MIN_PAUSE_SEC = 10
 # Canh dài hơn một nhịp cron (5 phút) một chút: lượt sau đã xếp hàng sẵn khi lượt này xong, khoảng trống giữa hai lượt ~60 -> ~25 s.
 QUEUE_RUN_SEC = 290
-QUEUE_PROBE_SEC = 600
 QUEUE_OFF_SEC = 900
 SPREAD_ERROR_RETRY = 120           # lỗi mạng khi rải đều: thử lại sớm (faucet nghẽn đúng lúc mở), vẫn giữ nonce
 
@@ -495,13 +493,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return now_i + time.monotonic() - t0
 
     def gap():
-        """Giây còn phải chờ trước lần gửi kế tiếp, theo các lần gửi đã ghi (kể cả của lượt trước)."""
-        t = clock()
-        rec["posts"] = [x for x in rec.get("posts") or [] if isinstance(x, (int, float)) and t - 1200 < x <= t + 5][-60:]
-        if not rec["posts"]:
+        """Giây còn phải chờ trước lần gửi kế tiếp, tính từ câu trả lời gần nhất (kể cả của lượt trước)."""
+        t, last, hint = clock(), _num(rec.get("last_post")), _num(rec.get("hint"))
+        if last is None or last > t + 5:
             return 0
-        quick = q["open"] is True and len(rec["posts"]) < QUEUE_QUICK_MAX
-        return rec["posts"][-1] + (min(spread, QUEUE_OPEN_PAUSE_SEC) if quick else spread) - t
+        pause = max(QUEUE_MIN_PAUSE_SEC, hint if hint is not None else QUEUE_NO_HINT_SEC)
+        return last + (pause if q["open"] is not None else max(spread, pause)) - t
 
     def ready():
         """Rải đều: chờ tới lúc nên gửi. False = hết thời gian của lượt này."""
@@ -513,8 +510,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 return True
             nap = left if q["open"] is None else QUEUE_POLL_SEC if q["open"] is False else min(left, QUEUE_POLL_SEC)
             if time.monotonic() - t0 + nap > run_left:
-                # Cờ đóng suốt lượt: lâu chưa gửi thì vẫn thử một lần.
-                return q["open"] is False and clock() - max(rec["posts"], default=0) >= QUEUE_PROBE_SEC
+                return False
             sleep(max(0.5, nap))
             if q["open"] is None:
                 continue
@@ -531,7 +527,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                                   None: f"không đọc được ({qs}) — xin theo nhịp {spread}s"}[q["open"]])
 
     def rest():
-        """Hẹn của lượt sau: hàng đợi đóng thì canh tiếp ngay, không thì đủ nhịp kể từ lần gửi cuối."""
+        """Hẹn của lượt sau: hàng đợi đóng thì canh tiếp ngay, không thì đủ giờ faucet hẹn."""
         return 0 if q["open"] is False else max(0, math.ceil(gap()))
 
     if spread and not ready():
@@ -549,7 +545,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 st, body, hdr = http_post(f"{base}{path}", req)
             finally:
                 if spread:
-                    rec["posts"] = [*(rec.get("posts") or []), round(clock(), 1)]
+                    rec["last_post"] = round(clock(), 1)
+                    rec.pop("hint", None)
+                    rec.pop("posts", None)                       # khoá của bản cũ
         except Exception as e:
             return done(f"error-post:{type(e).__name__}", retry=SPREAD_ERROR_RETRY if spread else NETWORK_RETRY)     # giữ nonce
         edge = st == 429 and not isinstance(body, dict)          # trang chặn của Cloudflare, không phải JSON faucet
@@ -606,6 +604,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             # Chưa có kết quả cuối -> GIỮ nonce (faucet hứa gửi lại cùng nonce không trả hai lần).
             busy_n += 1
             if spread:
+                rec["hint"] = wait
                 if wait is None or wait <= BURST_IGNORE_WAIT_SEC:
                     log(f"[claim] [{busy_n}] faucet bận ({st} {reason or '-'}), hàng đợi "
                         + {True: "đang mở", False: "đóng", None: "không rõ"}[q["open"]] + busy_detail(body, wait))

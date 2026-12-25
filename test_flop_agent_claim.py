@@ -722,46 +722,68 @@ def test_a_claim_goes_out_within_seconds_of_the_queue_opening(monkeypatch):
     c = _Clock(monkeypatch, NOW)
     opens = NOW + 100
     ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
-    rec, outs = _runs(c, _queue_get(c, lambda t: t >= opens), c.post(ok), 1, {"wallet": ADDR, "posts": [NOW - 30]})
+    rec, outs = _runs(c, _queue_get(c, lambda t: t >= opens), c.post(ok), 1, {"wallet": ADDR, "last_post": NOW - 60})
     assert outs == ["claimed"] and len(c.sent) == 1 and 0 <= c.sent[0][0] - opens <= fac.QUEUE_POLL_SEC
 
 
-def test_a_closed_queue_gets_only_a_rare_probe_and_is_watched_across_runs(monkeypatch):
+def test_a_closed_queue_gets_no_request_and_is_watched_across_runs(monkeypatch):
     _spread(monkeypatch)
     c, seen = _Clock(monkeypatch, NOW), []
     rec, outs = _runs(c, _queue_get(c, lambda t: False, seen), c.post(BUSY), 12)          # 1 giờ đóng
-    ts = [t for t, _ in c.sent]
-    assert 3 <= len(ts) <= 6 and min(b - a for a, b in zip(ts, ts[1:])) >= fac.QUEUE_PROBE_SEC
-    assert "queue-closed" in outs and len(seen) > 300                                       # canh gần như liên tục
+    assert not c.sent and set(outs) == {"queue-closed"} and len(seen) > 300                 # canh gần như liên tục
     gaps = [b - a for a, b in zip(seen, seen[1:])]
     assert max(gaps) <= 75, max(gaps)
 
 
-def test_two_openings_ten_minutes_apart_both_get_the_quick_pace(monkeypatch):
+def _busy(hint=None):
+    return 503, {"success": False, "reason": "faucet_busy", "queue": "busy"}, {} if hint is None else {"Retry-After": str(hint)}
+
+
+def test_each_opening_is_asked_at_once_then_at_the_hinted_times(monkeypatch):
     _spread(monkeypatch)
-    c = _Clock(monkeypatch, NOW)
-    wins = ((NOW + 60, NOW + 150), (NOW + 630, NOW + 720))
-    _runs(c, _queue_get(c, lambda t: any(a <= t < b for a, b in wins)), c.post(BUSY), 3)
-    assert all(7 <= sum(a <= t <= b + 1 for t, _ in c.sent) <= 9 for a, b in wins), c.sent
+    c, hints = _Clock(monkeypatch, NOW, cost=0.3), iter([22, 35, 28, 30, 24, 33, 21, 36, 25, 27, 31])
+    wins, used = ((NOW + 60, NOW + 150), (NOW + 630, NOW + 720)), []
+
+    def ans():
+        used.append(next(hints))
+        return _busy(used[-1])
+    _runs(c, _queue_get(c, lambda t: any(a <= t < b for a, b in wins)), c.post(ans), 3)
+    ts = [t for t, _ in c.sent]
+    for a, b in wins:
+        w = [i for i, t in enumerate(ts) if a <= t <= b + 6]
+        assert ts[w[0]] - a <= fac.QUEUE_POLL_SEC and len(w) >= 3
+        for i in w[:-1]:
+            assert used[i] <= ts[i + 1] - ts[i] <= used[i] + 2                                 # đúng giờ hẹn, không sớm hơn
+    assert len(ts) == sum(a <= t <= b + 6 for t in ts for a, b in wins)                      # ngoài lúc mở: không gửi
     assert len({n for _, n in c.sent}) == 1                                                  # đầy ở cổng: giữ nguyên nonce
 
 
 def test_a_closed_queue_is_watched_past_the_next_cron_tick(monkeypatch):
     _spread(monkeypatch)
     c = _Clock(monkeypatch, NOW)
-    fac.run_step({"wallet": ADDR, "posts": [NOW - 30]}, KEY, ADDR, NOW, _queue_get(c, lambda t: False), c.post(BUSY), sleep=c.sleep)
+    fac.run_step({"wallet": ADDR, "last_post": NOW - 60}, KEY, ADDR, NOW, _queue_get(c, lambda t: False), c.post(BUSY), sleep=c.sleep)
     assert not c.sent and fac.QUEUE_RUN_SEC - fac.QUEUE_POLL_SEC <= c.t - NOW <= fac.QUEUE_RUN_SEC
 
 
-def test_an_open_but_busy_queue_is_retried_quickly_with_a_cap(monkeypatch):
+@pytest.mark.parametrize("hint,pace", [(30, 30), (None, fac.QUEUE_NO_HINT_SEC), (1, fac.QUEUE_MIN_PAUSE_SEC), (0, fac.QUEUE_MIN_PAUSE_SEC)])
+def test_an_open_queue_is_asked_continuously_without_a_cap(monkeypatch, hint, pace):
     _spread(monkeypatch)
     c = _Clock(monkeypatch, NOW)
-    _runs(c, _queue_get(c, lambda t: True), c.post(BUSY), 8)                              # 40 phút mở mà luôn bận
+    _runs(c, _queue_get(c, lambda t: True), c.post(_busy(hint)), 8)                       # 40 phút mở mà luôn bận
     ts = [t for t, _ in c.sent]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    assert min(gaps) >= fac.QUEUE_OPEN_PAUSE_SEC - 1 and max(gaps[:18]) <= 30
-    assert max(sum(1 for x in ts if a <= x < a + 1200) for a in ts) <= 40                   # không bao giờ gõ dồn dập
-    assert min(gaps[fac.QUEUE_QUICK_MAX:fac.QUEUE_QUICK_MAX + 10]) >= 59                     # hết phần nhanh: nhịp rải đều
+    assert min(gaps) >= pace and max(gaps) <= pace + 12, (min(gaps), max(gaps))              # kể cả qua ranh giới hai lượt
+    assert ts[-1] - ts[0] > 2200
+
+
+def test_a_long_hint_ends_the_run_and_is_kept_by_the_next(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(_busy(3000)), sleep=c.sleep, log=lambda *_: None)
+    assert len(c.sent) == 1 and rec["next_ts"] >= NOW + 3000
+    c = _Clock(monkeypatch, NOW)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(_busy(400)), sleep=c.sleep, log=lambda *_: None)
+    assert len(c.sent) == 1 and rec["next_ts"] >= NOW + 400
 
 
 def test_a_busy_answer_logs_who_refused_and_the_hint(monkeypatch):
