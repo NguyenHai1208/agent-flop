@@ -731,3 +731,12 @@ def test_burst_outside_its_window_waits_for_the_next_one_without_asking(monkeypa
     c, st = tf._Clock(monkeypatch, DAY0 + 12 * 3600 + 17 * 60), {}
     assert _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="") == "wait-slot" and not c.sent
     assert st["next_ts"] == DAY0 + 12 * 3600 + 25 * 60
+
+
+def test_home_replaces_a_stuck_claim_with_the_next_signature(monkeypatch):
+    first = str((DAY0 + 12 * 3600 + 5 * 60) * 1000)
+    c = tf._Clock(monkeypatch, DAY0 + 12 * 3600 + 46 * 60)
+    st = {"watch": {"wallet": ADDR, "nonce": first, "last_nonce": first, "receipt": "r", "receipt_at": NOON}}
+    pending = (202, {"status": "pending"}, {"Retry-After": "5"})
+    out = _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="", status=lambda u, r: pending)
+    assert out.endswith("burst15") and {n for _, n in c.sent} == {str((DAY0 + 12 * 3600 + 45 * 60) * 1000)}

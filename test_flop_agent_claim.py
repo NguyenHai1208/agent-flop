@@ -1050,3 +1050,54 @@ def test_burst_counts_the_time_spent_waiting_for_answers(monkeypatch):
         return post(u, b)
     _, out, _ = fac.run_step({}, KEY, ADDR, start, _get(), slow, sleep=c.sleep, log=lambda m: None)
     assert 5 < len(c.sent) < 15 and c.t <= start - 280 + fac.SLOT_LEN_MIN * 60
+
+
+def _stuck(age):
+    born = int(NOW) - age
+    return {"wallet": ADDR, "nonce": str(born * 1000), "last_nonce": str(born * 1000), "receipt": "r", "receipt_at": born}
+
+
+def _pending(u, r):
+    return 202, {"status": "pending"}, {"Retry-After": "600"}
+
+
+def test_accepted_claim_stuck_for_30_minutes_is_replaced_by_a_new_one():
+    """Faucet gián đoạn: yêu cầu đã nhận bị loại mà vẫn báo pending. Trước 25/12 bot chờ tới 6 giờ mới xin lại."""
+    sent, logs = [], []
+    rec, out, _ = fac.run_step(_stuck(1700), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
+                               log=logs.append, http_status=_pending)
+    assert out == "async-pending" and rec["receipt"] == "r" and not sent                # chưa đủ 30 phút: vẫn chờ
+    old = _stuck(1860)
+    new = (202, {"status": "pending", "receipt": "r2"}, {"Retry-After": "600"})
+    rec, out, _ = fac.run_step(old, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([new], sent), sleep=lambda s: None,
+                               log=logs.append, http_status=_pending)
+    assert out == "async-pending" and rec["receipt"] == "r2" and int(sent[0][1]["nonce"]) > int(old["nonce"])
+    assert any("treo 31 phút" in x for x in logs)
+    # Vừa có kết quả đúng lúc hết hạn: nhận, không xin thêm.
+    paid = (200, {"status": "finalized", "amount": 10, "txHash": "0x1"}, {})
+    rec, out, _ = fac.run_step(_stuck(1860), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
+                               log=logs.append, http_status=lambda u, r: paid)
+    assert out == "claimed-async" and len(sent) == 1
+
+
+def test_dropping_a_stuck_claim_outside_the_slot_is_saved(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", str((int(NOW) // 60 - 8) % 20))
+    rec, out, _ = fac.run_step(_stuck(1860), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], []), sleep=lambda s: None,
+                               log=lambda m: None, http_status=_pending)
+    assert out == "async-dropped" and "receipt" not in rec and rec["next_ts"] == int(NOW)
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW + 60, _get(), _post([], []), sleep=lambda s: None, log=lambda m: None,
+                               http_status=None)
+    assert out == "wait-slot"
+
+
+def test_late_payment_of_a_dropped_claim_is_still_recorded():
+    rec, _, _ = fac.run_step(_stuck(1860), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([BUSY] * 15, []), sleep=lambda s: None,
+                             log=lambda m: None, http_status=_pending)
+    rec["nonce"] = None
+    grant = {"success": True, "sender": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw", "section": "balances",
+             "method": "transferKeepAlive", "params": [ADDR, "10000000000000000000"], "timestamp": (int(NOW) - 900) * 1000,
+             "hash": "0xlate"}
+    sent = []
+    rec, out, alert = fac.run_step(rec, KEY, ADDR, rec["next_ts"], _get(), _post([], sent), sleep=lambda s: None,
+                                   log=lambda m: None, grants_fn=lambda a: [grant])
+    assert out == "claimed-onchain" and not sent and "stuck_from" not in rec and rec["last_ok_ts"] == int(NOW) - 900
