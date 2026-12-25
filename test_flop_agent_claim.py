@@ -764,6 +764,17 @@ def test_an_open_but_busy_queue_is_retried_quickly_with_a_cap(monkeypatch):
     assert min(gaps[fac.QUEUE_QUICK_MAX:fac.QUEUE_QUICK_MAX + 10]) >= 59                     # hết phần nhanh: nhịp rải đều
 
 
+def test_a_busy_answer_logs_who_refused_and_the_hint(monkeypatch):
+    _spread(monkeypatch)
+    c, lines = _Clock(monkeypatch, NOW), []
+    own = (503, {"reason": "faucet_busy", "error": "Queue\nfull"}, {"Retry-After": "5"})
+    ans = iter([BUSY, own, (503, None, {}), (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)])
+    _runs(c, _queue_get(c, lambda t: True), c.post(lambda: next(ans)), 1, log=lines.append)
+    busy = [x for x in lines if "faucet bận" in x]
+    assert busy[0].endswith("[ở cổng, hẹn 1s]") and busy[1].endswith("[do faucet, hẹn 5s, “Queue full”]")
+    assert busy[2].endswith("[không rõ nơi]")
+
+
 def test_an_unreadable_queue_falls_back_to_the_even_pace(monkeypatch):
     _spread(monkeypatch)
     c, seen = _Clock(monkeypatch, NOW), []

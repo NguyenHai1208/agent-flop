@@ -24,6 +24,7 @@ Env (Repo Variables):
 
 import math
 import os
+import re
 import time
 
 KEY = "testnet_claim"
@@ -158,6 +159,14 @@ def queue_open(status, limits):
     if not isinstance(v, bool):
         return None
     return v and fau.get("status") == "open"
+
+
+def busy_detail(body, wait) -> str:
+    """Ai trả lời bận: queue="busy" = bị chặn ở cổng (chưa tới faucet, giữ nonce); không có = chính faucet từ chối."""
+    b = body if isinstance(body, dict) else {}
+    where = "ở cổng" if b.get("queue") == "busy" else "do faucet" if b.get("reason") else "không rõ nơi"
+    msg = " ".join(re.sub(r"[^\x20-\x7e]", " ", str(b.get("error") or b.get("message") or "")).split())[:90]
+    return f" [{where}" + (f", hẹn {wait:g}s" if wait is not None else "") + (f", “{msg}”" if msg else "") + "]"
 
 
 def slot_offset(env: str, default: int):
@@ -599,7 +608,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             if spread:
                 if wait is None or wait <= BURST_IGNORE_WAIT_SEC:
                     log(f"[claim] [{busy_n}] faucet bận ({st} {reason or '-'}), hàng đợi "
-                        + {True: "đang mở", False: "đóng", None: "không rõ"}[q["open"]])
+                        + {True: "đang mở", False: "đóng", None: "không rõ"}[q["open"]] + busy_detail(body, wait))
                     if ready():
                         continue
                     return done(f"retry:{st}:{reason}:spread{busy_n}", retry=rest())
