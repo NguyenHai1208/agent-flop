@@ -2011,9 +2011,51 @@ if (FRESH > 0) {
     } catch (e) {
       return say("không đọc được chỗ trống của miner (" + (e?.message ?? e) + ") — ký như cũ");
     } finally { clearTimeout(timer); }
-    if (!cap || cap.fits) return;
+    if (!cap || cap.fits) return cap;
     say("miner vừa kín chỗ trên chain (" + cap.reason + ", block " + cap.block + ") — không ký, không mất phí");
     throw new Error("miner capacity is " + cap.reason + " at the best block; not signing");
+  };
+  // Giao dịch mở kênh ĐANG CHỜ trong pool (chưa vào block nên hai phép kiểm trên không thấy). 25/12 08:05Z: ví khác dùng cùng
+  // offer trước mình đúng 1 block, mất 1,27 FLOP phí. Đo 146 lần mở của mọi ví cùng ngày: có người chờ trước với cùng offer thì
+  // 10/19 hỏng; số offer đang chờ >= số chỗ trống thì 17/26 hỏng; còn lại 10/98. -> [cùng offer?, số offer khác đang chờ].
+  const pendingOpens = async (api, tx) => {
+    const offer = (tx?.method?.args ?? []).find((a) => a?.miner && a?.nonce && a?.expiry);
+    if (!offer) return null;
+    let raw, timer;
+    try {
+      raw = await Promise.race([
+        (async () => api.rpc.author.pendingExtrinsics.raw())(),
+        new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); }),
+      ]);
+      // Offer là tham số đầu và miner là trường đầu của offer: mã lệnh + khoá miner đủ để lọc, chỉ giải mã vài giao dịch.
+      const hex = (u) => Buffer.from(u).toString("hex");
+      const miner = hex(offer.miner.toU8a());
+      const heads = ["openChannelWithOffer", "openChannelWithProfiledOffer"].map((k) => api.tx.computeChannel[k])
+        .filter(Boolean).map((c) => hex(c.callIndex) + miner);
+      const nonces = new Set();
+      for (const x of raw) {
+        if (!heads.some((h) => x.includes(h))) continue;
+        const o = api.registry.createType("Extrinsic", x).method.args[0];
+        if (hex(o.miner.toU8a()) === miner) nonces.add(String(o.nonce));
+      }
+      const same = nonces.delete(String(offer.nonce));
+      say("hàng chờ: " + raw.length + " giao dịch, " + (nonces.size + (same ? 1 : 0)) + " offer của miner này đang chờ");
+      return { same, others: nonces.size };
+    } catch (e) {
+      say("không xem được hàng chờ (" + (e?.message ?? e) + ") — ký như cũ");
+      return null;
+    } finally { clearTimeout(timer); }
+  };
+  const assertPool = (pool, cap) => {
+    if (pool?.same) {
+      say("ví khác đang chờ mở bằng cùng offer — không ký, không mất phí");
+      throw new Error("the miner offer was already taken; not signing");
+    }
+    if (!pool?.others || cap?.free == null || !(cap.rate > 0n)) return;
+    const slots = cap.free / cap.rate;
+    if (BigInt(pool.others) < slots) return;
+    say("miner còn " + slots + " chỗ mà " + pool.others + " ví đang chờ trước — không ký, không mất phí");
+    throw new Error("miner capacity is taken by pending opens at the best block; not signing");
   };
   globalThis[Symbol.for("flop.freshHead")] = async (api, check, tx) => {
     const t0 = Date.now();
@@ -2044,7 +2086,8 @@ if (FRESH > 0) {
         turned = false;
       }
       if (fresh) {
-        await Promise.all([assertUnused(api, tx), assertRoom(api, tx)]);
+        const [, cap, pool] = await Promise.all([assertUnused(api, tx), assertRoom(api, tx), pendingOpens(api, tx)]);
+        assertPool(pool, cap);
         return head;
       }
       await new Promise((r) => setTimeout(r, 3000));
@@ -4118,7 +4161,7 @@ PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận 
                  # SDK đã đối chiếu block chốt ("never opened"): giao dịch hết hiệu lực mà không vào block. Lỗi của chain nghẽn,
                  # không phải của miner — trước 24/12 bị tính là miner hỏng (nghỉ 1 giờ, gấp đôi mỗi lần) và cộng vào cầu dao.
                  ("transaction outcome unconfirmed", 180, "giao dịch mở kênh không kịp vào block, chain đã bỏ, không mất phí"),
-                 ("offer was already taken; not signing", 60, "offer vừa bị ví khác dùng, chưa ký, không mất phí"),
+                 ("offer was already taken; not signing", 60, "offer đã / đang bị ví khác dùng, chưa ký, không mất phí"),
                  ("offer is about to expire; not signing", 60, "offer sắp hết hạn, chưa ký, không mất phí"))
 # Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
 CHAIN_FULL_ERRORS = ("at the best block; not signing", "fully_reserved", "too_many_reservations", "minercapacityfullyreserved")

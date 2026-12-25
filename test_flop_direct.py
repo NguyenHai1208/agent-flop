@@ -7301,6 +7301,65 @@ console.log(JSON.stringify(out));
     assert all(any(x in why for x in soft) for why in (used, dying))
 
 
+def test_sdk_hook_reads_the_pending_pool_before_signing(tmp_path):
+    """25/12 08:05Z: ví khác dùng cùng offer trước 1 block; giao dịch của họ nằm trong hàng chờ mà bot không nhìn."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text("""export async function assertFinalizedHeadFresh() {}
+export async function signMortal(api, tx, checkpoint, eraPeriod = 64n) {
+    const head = await api.rpc.chain.getFinalizedHead();
+    await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
+    const finalized = 100n;
+    const eraBirth = checkpoint?.height ?? finalized;
+    return Number(eraPeriod);
+}
+""", encoding="utf-8")
+    (tmp_path / "capacity-reservation.js").write_text("""export async function readMinerCapacity(api) { return api.room; }
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+await import("./capacity-reservation.js");
+const out = {}, A = "aa".repeat(32), B = "bb".repeat(32), HEAD = { W: "2a0c", P: "2a0d", X: "2a01" };
+const id = (h) => ({ toU8a: () => Buffer.from(h, "hex") });
+const px = (call, miner, nonce) => "0x99" + HEAD[call] + miner + nonce;          // giao dịch giả: đầu + mã lệnh + miner + nonce
+const registry = { createType: (_t, x) => { if (x.endsWith("zz")) throw new Error("mã hoá lạ"); return { method: { args: [{ miner: id(x.slice(8, 72)), nonce: x.slice(72) }] } }; } };
+const go = async (k, pool, room, method = "openChannelWithProfiledOffer") => {
+  const o = { miner: "5Miner", nonce: "07", expiry: 500 }; let asked = 0;
+  const arg = method.startsWith("open") ? { ...o, miner: id(A), toJSON: () => o } : { toJSON: () => "0x00" };
+  const api = { room, registry, tx: { computeChannel: { openChannelWithOffer: { callIndex: [0x2a, 0x0c] }, openChannelWithProfiledOffer: { callIndex: [0x2a, 0x0d] } } },
+    rpc: { author: { pendingExtrinsics: { raw: async () => { asked++; return typeof pool === "function" ? pool() : pool; } } },
+      chain: { getFinalizedHead: async () => "fin", getHeader: async () => ({ number: 100 }), getBlockHash: async () => "best" } },
+    at: async () => ({ query: { computeChannel: { usedOfferNonces: async () => ({ isSome: false }) } } }) };
+  try { out[k] = [await signMortal(api, { method: { method, args: [arg] } }, undefined), asked]; } catch (e) { out[k] = [e.message, asked]; }
+};
+const room = (slots) => ({ fits: true, free: 10n * BigInt(slots) + 9n, rate: 10n, block: 9n });
+const noise = [px("P", B, "07"), px("X", A, "07"), "0x1234"];                     // miner khác, lệnh khác, giao dịch lạ
+await go("clear", noise, room(1));
+await go("same_offer", [...noise, px("P", A, "07")], room(9));
+await go("same_offer_old_call", [px("W", A, "07")], room(9));
+await go("room_left", [px("P", A, "01"), px("P", A, "02")], room(3));
+await go("one_offer_twice", [px("P", A, "01"), px("P", A, "01")], room(2));
+await go("queue_fills_it", [px("P", A, "01"), px("W", A, "02")], room(2));
+await go("no_capacity_data", [px("P", A, "01"), px("P", A, "02")], undefined);
+await go("rpc_error", () => { throw new Error("Method not found"); }, room(1));
+await go("hangs", () => new Promise(() => {}), room(1));
+await go("bad_entry", [px("P", A, "zz")], room(1));
+await go("top_up", [px("P", A, "07")], room(1), "topUpEscrow");
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+        "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "10", "FLOP_ROOM_CHECK_MS": "200"})
+    assert p.returncode == 0, p.stderr
+    used, full = "the miner offer was already taken; not signing", "miner capacity is taken by pending opens at the best block; not signing"
+    assert json.loads(p.stdout) == {"clear": [32, 1], "same_offer": [used, 1], "same_offer_old_call": [used, 1], "room_left": [32, 1],
+                                    "one_offer_twice": [32, 1], "queue_fills_it": [full, 1], "no_capacity_data": [32, 1],
+                                    "rpc_error": [32, 1], "hangs": [32, 1], "bad_entry": [32, 1], "top_up": [64, 0]}, p.stderr
+    assert "không xem được hàng chờ (Method not found) — ký như cũ" in p.stderr and "miner còn 2 chỗ mà 2 ví đang chờ" in p.stderr
+    assert any(x in full for x in fd.CHAIN_FULL_ERRORS)
+
+
 @pytest.mark.parametrize("why", ["the miner offer was already taken; not signing", "the miner offer is about to expire; not signing"])
 def test_an_open_refused_before_signing_costs_nothing_and_does_not_blame_the_miner(monkeypatch, why):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
@@ -7319,6 +7378,7 @@ _TURN1 = 'turn 1: HTTP 422 {"error":{"type":"api_error","message":"FLOP turn fai
 
 @pytest.mark.parametrize("why,chain_full,common_wait", [
     ("miner capacity is fully_reserved at the best block; not signing", True, False),
+    ("miner capacity is taken by pending opens at the best block; not signing", True, False),
     ("computeChannel.MinerCapacityFullyReserved: the miner's live capacity reservations leave no room", True, False),
     ("computeChannel.OfferNonceUsed: This miner-scoped offer nonce was already accepted.", False, False),
     ("the RPC node's finalized head is 32.076 s old (limit 16 s, a quarter of the 64-block spend era)", False, False)])
