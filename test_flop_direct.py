@@ -8030,6 +8030,111 @@ def test_deposit_follows_the_chain_price_and_never_passes_the_cap_or_balance(mon
     assert r["outcome"] == "low_balance" and not asked                           # dừng ngay đầu lượt, không dò miner
 
 
+def _long_offer(turns=64, dur=2400, ask=46 * 10 ** 16):
+    row = offer(min_escrow=ask)
+    row["offer"].update(maxDuration=str(dur), maxTurns=turns)
+    return row
+
+
+def _long_st(share=53412, **kw):
+    return {"ccap": [NOW, 1, 1, 0.5, 3, share], "offer_dur": [2400, NOW], **kw}
+
+
+def test_long_plan_only_for_miners_that_can_settle_it(monkeypatch):
+    _live_turn_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_MT_MIN_TURNS", "10")
+    D, ask = fd.Decimal, fd.Decimal("0.46")
+
+    def plan(st=None, offers=None, ask=ask, room="1.25", sec=3400):
+        return fd.long_plan(st or _long_st(), NOW, offers or [_long_offer()], ask, D(room), sec, {}, MH)
+    assert plan() is None                                                        # chưa bật
+    monkeypatch.setenv("FLOP_DIRECT_MT_TURNS_MAX", "36")
+    speed = lambda s: {"turn_s": s, "turn_at": NOW - 60}
+    assert plan(_long_st(**speed(40))) == (36, D("1.15"))                        # 36 x 0,0319
+    n, dep = plan()                                                              # chưa đo tốc độ: vẫn đủ 36 lượt
+    assert n == 36 and dep == fd.turns_deposit({}, MH, 36)
+    n, dep = plan(_long_st(**speed(80)))
+    assert n == 26 and dep == fd.turns_deposit({}, MH, 26)                       # chỉ cọc cho số lượt kịp chạy
+    assert plan(_long_st(**speed(80)), ask=D("1.25")) == (36, D("1.25"))         # cọc miner đòi đã trả đủ 36 lượt
+    assert plan(_long_st(**speed(115))) is None                                  # chậm: phiên thường 10 lượt
+    assert plan(_long_st(slow_fails=[NOW - 60, NOW - 30])) is None
+    assert plan(_long_st(14500)) is None and plan({"offer_dur": [2400, NOW]}) is None    # phần chia nhỏ / chưa biết
+    assert plan(_long_st(24000)) is None and plan(_long_st(32000))               # chain phải kịp quyết toán đủ 36 lượt
+    n, dep = plan(_long_st(32000, **speed(20)), sec=3000)
+    assert 20 <= n == fd.turns_fit(_long_st(32000), NOW, 3000) < 36              # lượt chạy còn ít giờ: bớt lượt
+    assert plan(offers=[_long_offer(turns=16)]) is None                          # quá maxTurns là SDK đòi mở kênh mới
+    assert plan(offers=[_long_offer(), _long_offer(turns=25)])[0] == 25
+    assert plan(offers=[_long_offer(dur=1200)]) is None                          # hết hạn trước khi chạy đủ 20 lượt
+    assert plan(offers=[{"offer": {}}]) is None and plan(offers=[{}]) is None
+    n, dep = plan(room="0.7")
+    assert n == 21 and dep <= D("0.7") < fd.turns_deposit({}, MH, n + 1)         # số dư ít: bớt lượt
+    assert plan(room="0.5") is None
+    assert plan(sec=3000)[0] == 31
+    monkeypatch.setenv("FLOP_DIRECT_MT_TURNS_MAX", "10")
+    assert plan() is None
+
+
+def test_long_session_leaves_time_for_the_last_turn_and_the_close():
+    for sec in (3000, 3400):
+        worst = fd.FEW_TURNS_START_SEC + fd.long_stop_sec(sec) + (fd.MINER_RETRY_WINDOW_MS + 300_000 + 30_000) / 1000
+        assert worst + fd.MT_CLOSE_MARGIN_SEC <= sec
+    import agent_cron
+    assert fd.LONG_SESSION_SEC + fd.IMPORT_RESERVE_SEC + 30 < 3700 and "3700" in __import__("inspect").getsource(agent_cron.direct_deadline)
+
+
+def _long_run(monkeypatch, share=53412, ask=46 * 10 ** 16, on="36", turn_s=40, **kw):
+    _live_turn_env(monkeypatch)
+    for k, v in {"MT_MIN_TURNS": "10", "ESCROW_BY_OFFER": "on", "MAX_FLOP": "1.25", "MT_TURNS_MAX": on}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    seen, times, logs, real = [], [], [], fd.mt_prepare
+    monkeypatch.setattr(fd, "mt_prepare", lambda *a: seen.append((a[5], a[6], len(a[3]))) or real(*a))
+    cli = LaunchCLI(channels=(CH,), turns=10)
+
+    def runner(cmd, env, t):
+        if "launch" in cmd:
+            times.append(t)
+        return cli(cmd, env, t)
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): _long_st(share, turn_s=turn_s, turn_at=NOW - 60)}}}
+    r = step(st, runner, offers=[_long_offer(ask=ask)], prompts=kw.pop("prompts", ["Q?"]), log=logs.append, **kw)
+    s = cli.sessions()
+    return r, (s[0] if s else None), seen, times, logs
+
+
+def test_fast_miner_gets_a_long_session_and_others_keep_ten_turns(monkeypatch):
+    import long_prompts as lp
+    monkeypatch.setenv("FLOP_DIRECT_PROMPT_MAX_CHARS", "130000")
+    monkeypatch.setenv("FLOP_DIRECT_LONG_PROMPT_BYTES", "120000")
+    big = lp.build_all(NOW, extras=["x?"])
+    r, s, seen, times, logs = _long_run(monkeypatch, prompts=big)
+    assert r["outcome"] == "opened" and r["escrow"] == "1.15"
+    assert seen == [(fd.long_stop_sec(3400), 36, 36)] and 3395 <= times[0] <= 3400        # đủ 36 câu hỏi khác nhau
+    assert s["env"]["FLOP_MT_TURNS"] == "36" and s["env"]["FLOP_OPEN_ATOMS"] == "1150000000000000000"
+    assert any("phiên dài tối đa 36 lượt, cọc 1.15 FLOP" in x for x in logs), logs
+    for kw in ({"share": 14500}, {"on": "0"}, {"turn_s": 115}):
+        r, s, seen, times, logs = _long_run(monkeypatch, **kw)
+        assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == "10", kw
+        assert seen[0][:2] == (1200, 0) and 2995 <= times[0] <= 3000 and not any("phiên dài" in x for x in logs)
+
+
+def test_long_session_shrinks_to_the_time_left_in_the_run(monkeypatch):
+    r, s, seen, times, _ = _long_run(monkeypatch, turn_s=60, deadline=NOW + 3700, clock=lambda: NOW)
+    assert 3395 <= times[0] <= 3400 and r["outcome"] == "opened"
+    r, s, seen, times, _ = _long_run(monkeypatch, turn_s=60, deadline=NOW + 3450, clock=lambda: NOW)
+    assert 3000 < times[0] < 3400 and NOW + times[0] + 90 <= NOW + 3450
+    assert 0 <= seen[0][0] - fd.long_stop_sec(times[0]) <= 5 and 20 <= seen[0][1] < 36
+    r, s, seen, times, _ = _long_run(monkeypatch, turn_s=60, deadline=NOW + 3000, clock=lambda: NOW)
+    assert r["outcome"] == "run_budget" and s is None                            # không đủ cả cho phiên thường: như cũ
+
+
+def test_long_session_respects_the_balance(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    r, s, *_ = _long_run(monkeypatch, balance_fn=lambda a: 2.8)
+    assert r["escrow"] == "0.8" and 20 <= int(s["env"]["FLOP_MT_TURNS"]) < 36
+    r, s, *_ = _long_run(monkeypatch, balance_fn=lambda a: 2.5)
+    assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == "10"
+
+
 def test_weak_share_miner_is_skipped_before_and_after_the_offer(monkeypatch, three_miners):
     _live_turn_env(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", MINER[:8])

@@ -3476,13 +3476,14 @@ def mt_min_turns() -> int:
     return min(_int_env("FLOP_DIRECT_MT_MIN_TURNS", 0, 0, 100), mt_turns()) if multiturn_on() else 0
 
 
-def turns_fit(st: dict, now: int):
-    """Số lượt miner quyết toán kịp trong một phiên, cùng cách tính với flop.tooLong của SDK vá; None = chưa biết phần chia.
+def turns_fit(st: dict, now: int, session_sec: int = 0):
+    """Số lượt miner quyết toán kịp trong một phiên (dài `session_sec` giây; 0 = phiên thường), cùng cách tính với flop.tooLong
+    của SDK vá; None = chưa biết phần chia.
     Hạn kênh lấy theo offer gần nhất của miner (offer_dur); chưa biết thì chỉ tính theo thời hạn phiên."""
     share = channel_share(st, now)
     if not share:
         return None
-    blocks = (mt_session_timeout(rpc_timeout_ms() // 1000) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / FEW_TURNS_BLOCK_SEC
+    blocks = ((session_sec or mt_session_timeout(rpc_timeout_ms() // 1000)) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / FEW_TURNS_BLOCK_SEC
     od = st.get("offer_dur")
     if isinstance(od, list) and len(od) == 2 and int(od[0] or 0) > 0 and now - int(od[1] or 0) <= CHAIN_CAPS_KEEP_SEC:
         blocks = min(blocks, int(od[0]) - min(CLOSE_SPARE_BLOCKS, int(od[0]) * 3 // 10))
@@ -3490,8 +3491,8 @@ def turns_fit(st: dict, now: int):
     return max(0, int(share * blocks / (size * GN_PER_PROMPT_BYTE) - 0.05))
 
 
-def turns_deposit(g: dict, model_hash=None) -> Decimal:
-    """Cọc tối thiểu (FLOP) để trả đủ mt_turns() lượt; 0 = không áp (FLOP_DIRECT_MT_MIN_TURNS tắt). SDK ngừng nhận lượt khi cọc còn
+def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
+    """Cọc tối thiểu (FLOP) để trả đủ `turns` lượt (0 = mt_turns()); 0 = không áp (FLOP_DIRECT_MT_MIN_TURNS tắt). SDK ngừng nhận lượt khi cọc còn
     lại không đủ một lượt nữa: 24/12 5EUSknVn đòi cọc 0,1 nên chỉ chạy 3/10 lượt mà vẫn tốn phí mở như phiên đủ lượt."""
     if not mt_min_turns():
         return Decimal(0)
@@ -3504,8 +3505,60 @@ def turns_deposit(g: dict, model_hash=None) -> Decimal:
     if not (price.is_finite() and price > 0):
         price = TURN_GN_PRICE
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
-    need = mt_turns() * size * Decimal(str(GN_PER_PROMPT_BYTE)) * price * FUND_MARGIN
+    need = (turns or mt_turns()) * size * Decimal(str(GN_PER_PROMPT_BYTE)) * price * FUND_MARGIN
     return need.quantize(Decimal("0.01"), rounding=ROUND_UP)
+
+
+# PHIÊN DÀI (25/12): miner chia nhiều công suất cho mỗi kênh quyết toán kịp tới 36 lượt trong 25-40 phút (explorer 25/12: 36 kênh
+# trên 45 triệu Gn với cọc <= 1,25). Phí mở kênh trả một lần nên phiên dài rẻ hơn nhiều trên mỗi Gn. Miner khác giữ mt_turns() lượt.
+LONG_MIN_TURNS = 20                 # ước không tới chừng này lượt thì chạy phiên thường
+LONG_SESSION_SEC = 3400             # phiên dài chờ lâu hơn phiên thường (3000) khi lượt chạy của bot còn đủ giờ
+LONG_TURN_SEC = 55                  # giây/lượt giả định khi ví chưa từng chạy với miner này (25/12: 10 lượt đo 33-121 s)
+LONG_LAST_TURN_SEC = 600            # chừa cho lượt cuối: chờ miner 300 s + gửi lại trong 240 s đầu + 30 s + chút dư
+
+
+def mt_turns_max() -> int:
+    """FLOP_DIRECT_MT_TURNS_MAX (0 = tắt): số lượt tối đa của phiên dài trên miner đủ nhanh."""
+    return _int_env("FLOP_DIRECT_MT_TURNS_MAX", 0, 0, 100)
+
+
+def long_stop_sec(session_sec: int) -> int:
+    """Phiên dài không bắt đầu lượt mới sau chừng này giây: lượt cuối phải xong trước mốc đóng kênh (MT_CLOSE_MARGIN_SEC)."""
+    return session_sec - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC - LONG_LAST_TURN_SEC
+
+
+def offers_max_turns(offers) -> int:
+    """maxTurns nhỏ nhất trong các offer SDK có thể chọn (đủ số đó là SDK đòi mở kênh MỚI); 0 = không đọc được."""
+    try:
+        return max(0, min(int(row["offer"]["maxTurns"]) for row in offers))
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_sec: int, g: dict, model_hash=None):
+    """(số lượt, mức cọc) của phiên dài, hoặc None = chạy phiên thường. `ask` = cọc miner đòi, `room` = mức cọc cao nhất được
+    đặt (trần phiên, số dư, trần ngày). Chưa biết phần chia hay maxTurns thì chạy phiên thường."""
+    top = min(mt_turns_max(), offers_max_turns(offers))
+    if not mt_min_turns() or top < max(LONG_MIN_TURNS, mt_turns() + 1):
+        return None
+    # "Đủ nhanh" = chain kịp quyết toán ĐỦ số lượt tối đa trong một phiên dài. Miner vừa sức hơn cũng chạy được 20-24 lượt nhưng phải
+    # giữ kênh mở ~45 phút để chờ hạn mức: để chúng chạy phiên thường.
+    if (turns_fit(st, now, LONG_SESSION_SEC) or 0) < mt_turns_max() or slow_why(st, now):
+        return None
+    top = min(top, turns_fit(st, now, session_sec))
+    # Chỉ tin tốc độ ví mình đo: số ước từ explorer (thời gian mở -> chốt) chấm oan đúng những miner hay chạy phiên dài.
+    sec, src = turn_sec_est(st, None, now)
+    sec = sec if src == "đo" else LONG_TURN_SEC
+    # Chỉ cọc thêm cho số lượt kịp chạy theo tốc độ đã biết; cọc miner đòi vốn đã trả được nhiều hơn thì cho chạy tới mức đó.
+    n = min(top, int(mt_stop_sec(offers, long_stop_sec(session_sec)) / sec))
+    while n >= LONG_MIN_TURNS and turns_deposit(g, model_hash, n) > room:
+        n -= 1
+    if n < LONG_MIN_TURNS:
+        return None
+    dep = max(ask, turns_deposit(g, model_hash, n))
+    while n < top and turns_deposit(g, model_hash, n + 1) <= dep:
+        n += 1
+    return n, dep
 
 
 def few_turns_block(st: dict, now: int) -> str:
@@ -4094,9 +4147,10 @@ MT_SDK_TURN_WINDOW_SEC = 600       # TURN_TIMEOUT_SECONDS của CLI: kênh còn 
 MT_MIN_BLOCK_SEC = 1.4             # giây/block thấp nhất dùng để đổi hạn kênh (block) ra giây
 
 
-def mt_stop_sec(offers) -> int:
+def mt_stop_sec(offers, limit: int = 0) -> int:
     """Không bắt đầu lượt mới sau chừng này giây: mt_max_sec, nhưng ngắn hơn khi offer ngắn (22/12, 8 lượt): quá mốc
-    maxDuration - 600 s thì SDK đóng kênh và đòi mở kênh MỚI cho lượt kế. `offers` = các offer SDK có thể chọn."""
+    maxDuration - 600 s thì SDK đóng kênh và đòi mở kênh MỚI cho lượt kế. `offers` = các offer SDK có thể chọn.
+    `limit` thay cho mt_max_sec (phiên dài)."""
     # maxDuration tính bằng BLOCK, thực tế 1,45-2,0 giây/block (22/12): tính 1 giây thì offer 1200 block chỉ được nhận lượt 570 s.
     # Lấy mức nhanh nhất từng đo, bớt chút; nếu chain chạy nhanh hơn thì SDK tự thôi nhận lượt và đóng kênh như thường.
     durs = []
@@ -4106,8 +4160,8 @@ def mt_stop_sec(offers) -> int:
         except (AttributeError, TypeError, ValueError):
             continue
     if not durs or min(durs) <= 0:
-        return mt_max_sec()
-    return max(60, min(mt_max_sec(), int((min(durs) - MT_SDK_TURN_WINDOW_SEC) * MT_MIN_BLOCK_SEC) - 30))
+        return limit or mt_max_sec()
+    return max(60, min(limit or mt_max_sec(), int((min(durs) - MT_SDK_TURN_WINDOW_SEC) * MT_MIN_BLOCK_SEC) - 30))
 
 
 def mt_min_sec(stop_sec: int = 0) -> int:
@@ -4169,16 +4223,16 @@ AGENT_REQ_BACKOFF_SEC = 30 * 60
 MT_CFG_RESET_TAG = "mt-cfg-2026-12-18"     # gỡ một lần lỗi "session failed" do agent con thiếu cấu hình (18/12)
 
 
-def mt_prompts(plist: list, start: int) -> list:
+def mt_prompts(plist: list, start: int, turns: int = 0) -> list:
     """[đề chính, câu phụ lượt 2, 3, ...] của một kênh nhiều lượt. Câu phụ hỏi về hồ sơ trong chính đề đó nên các phiên song
     song không trùng nhau; đề ngắn không có hồ sơ -> dùng các đề kế tiếp làm câu phụ như cũ."""
     import long_prompts
     rows = [plist[(start + j) % len(plist)][:prompt_max_chars()] for j in range(len(plist))]
-    more = long_prompts.followups(rows[0], mt_turns() - 1)
+    more = long_prompts.followups(rows[0], (turns or mt_turns()) - 1)
     return [rows[0], *more] if more else rows
 
 
-def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0) -> dict:
+def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0, turns: int = 0) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
     # HOME RIÊNG mỗi phiên: SDK giữ khoá "một tiến trình chi tiêu cho mỗi ví" trong $HOME/.flop/payers — các phiên chạy
@@ -4194,7 +4248,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     # `flop launch` chỉ chuyển cho tiến trình con các biến trong danh sách cho phép (PATH, HOME, LANG...): FLOP_MT_* bị
     # bỏ, agent con chạy với mặc định (15 lượt, 2048 token, ngữ cảnh 40 000) -> 18/12 mọi kênh qwen3-14b hỏng ngay lượt 1
     # "allows at most 1024 output tokens". Ghi cấu hình vào $HOME/mt.json (HOME được chuyển, riêng mỗi phiên).
-    mt_cfg = {"turns": mt_turns(), "max_tokens": int(tokens), "max_sec": stop_sec or mt_max_sec(),
+    mt_cfg = {"turns": turns or mt_turns(), "max_tokens": int(tokens), "max_sec": stop_sec or mt_max_sec(),
               "min_sec": mt_min_sec(stop_sec),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
               "keep_turns": mt_keep_turns(),
@@ -4227,8 +4281,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
             "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "FLOP_MINER_BUSY_FIRST_MS": str(MINER_BUSY_FIRST_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "FLOP_MT_TURNS": str(mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
-            "FLOP_MT_MAX_SEC": str(mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
+            "FLOP_MT_TURNS": str(turns or mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
+            "FLOP_MT_MAX_SEC": str(stop_sec if turns and stop_sec else mt_max_sec()), "FLOP_MT_PROMPTS": f"{cli_dir}/{pf}",
             "FLOP_MT_CTX_CHARS": _env("FLOP_DIRECT_MT_CTX_CHARS") or "16000",
             "FLOP_MT_KEEP_TURNS": str(mt_keep_turns())}  # ~3 500 token vào: miner hết hạn ở ~8 000
 
@@ -5548,6 +5602,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     asked = {}                       # miner -> offer miner vừa tự ký (POST /session/offer), phục vụ lại qua OfferRelay
     relay = None
     rpc_checked = rpc_ready_fn is None
+
+    def _mt_offers(m):
+        """Các offer sẽ đưa cho SDK của phiên nhiều lượt: offer miner vừa ký, không có thì offer mailbox."""
+        mail = offer_cache.get(_mkey(m["miner"])) or ("", [])
+        return asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else [])
+
+    def _long_session_sec():
+        """Thời hạn của phiên dài: LONG_SESSION_SEC, thu lại theo giờ còn lại của lượt chạy; không ngắn hơn phiên thường."""
+        base_s = mt_session_timeout(rpc_timeout_ms() // 1000)
+        if deadline is None or deadline == float("inf"):
+            return max(base_s, LONG_SESSION_SEC)
+        # chừa đúng phần các chốt phía sau còn cần (nạp keystore, chờ RPC, 30 s) và 60 s cho các bước ở giữa
+        left_s = int(deadline - clock()) - IMPORT_RESERVE_SEC - 30 - rpc_lag_wait_sec() - 60
+        return max(base_s, min(LONG_SESSION_SEC, left_s))
     stale_opens = 0                                      # số lần trong lượt SDK không ký mở kênh vì RPC trễ
     work, password, ks = None, None, None
     last = ("idle", "")                                               # (kết quả, lý do) của lần thử cuối
@@ -6435,6 +6503,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
             tip = Decimal(0)                               # phần cọc thêm cho miner (FLOP_DIRECT_TIP_FLOP)
+            long_turns = 0                                 # số lượt của phiên dài; 0 = phiên thường (mt_turns() lượt)
             lifted = False                                 # cọc nâng trên mức miner đòi cho đủ số lượt (turns_deposit)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
@@ -6610,13 +6679,23 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # 22/12: SDK vốn mở kênh ở minEscrow (22/22 kênh đã chốt), MAX_FLOP chỉ để nạp thêm giữa kênh, nhưng sổ
                     # và kiểm số dư lại tính theo MAX_FLOP. Đặt đúng mức miner đòi cho cả ba (offer đòi 0: giữ trần).
                     need = turns_deposit(g, info["model_hash"])
+                    if mt_turns_max():
+                        rooms = [Decimal(str(cfg["max_flop"])), avail(), combined_left(),
+                                 Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None]
+                        lp = long_plan(st, now, _mt_offers(m), Decimal(esc),
+                                       min(x for x in rooms if x is not None), _long_session_sec(), g, info["model_hash"])
+                        if lp is not None:
+                            long_turns, need = lp
+                            log(f"[direct] miner {m['miner'][:8]}… đủ nhanh ({channel_share(st, now)} Gn/block mỗi kênh): phiên dài tối "
+                                f"đa {long_turns} lượt, cọc {_flop_str(max(need, Decimal(esc)))} FLOP")
+                    n_turns = long_turns or mt_turns()
                     if Decimal(esc) < need:
                         if need > Decimal(str(cfg["max_flop"])):
                             st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="cap below full session")
-                            last = ("no_offer", f"{mt_turns()} lượt cần cọc khoảng {_flop_str(need)} FLOP, trên trần {cfg['max_flop']}")
+                            last = ("no_offer", f"{n_turns} lượt cần cọc khoảng {_flop_str(need)} FLOP, trên trần {cfg['max_flop']}")
                             log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]}; thử miner kế tiếp")
                             continue
-                        log(f"[direct] miner {m['miner'][:8]}… chỉ đòi cọc {esc} FLOP, không đủ trả {mt_turns()} lượt — đặt "
+                        log(f"[direct] miner {m['miner'][:8]}… chỉ đòi cọc {esc} FLOP, không đủ trả {n_turns} lượt — đặt "
                             f"{_flop_str(need)} FLOP")
                         esc, lifted = _flop_str(need), True     # từ đây coi như mức cọc của phiên: kiểm số dư, trần, sổ đều theo nó
                     max_flop, by_offer = esc, True
@@ -6726,6 +6805,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break
             if multiturn_on():
                 sess_timeout = mt_session_timeout(rpc_s)  # N lượt (tới FLOP_DIRECT_MT_MAX_SEC) + lượt cuối + đóng kênh
+                if long_turns:
+                    sess_timeout = _long_session_sec()
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.
             if deadline is not None and clock() + sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30 > deadline:
@@ -6803,14 +6884,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, không có thì offer mailbox, rỗng thì SDK tự xin.
                 if relay is None:
                     relay = OfferRelay()
-                mail = offer_cache.get(_mkey(m["miner"])) or ("", [])
-                mt_offers = asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else [])
+                mt_offers = _mt_offers(m)
                 relay.put(m["miner"], mt_offers)
                 env_run.pop("FLOP_INDEXER_URL", None)
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
-                mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0), tokens, mt_stop_sec(mt_offers))
+                mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0, long_turns), tokens,
+                                    mt_stop_sec(mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns)
                 # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 if cfg["via"] == "offer":
