@@ -32,6 +32,10 @@ const maxSec = Math.max(60, Math.min(7200, parseInt(pick("max_sec", "FLOP_MT_MAX
 // Phiên kéo dài ít nhất chừng này giây: lượt i không bắt đầu trước started + i/turns của khoảng đó, xong sớm thì chờ nốt
 // rồi mới thoát (thoát = CLI đóng kênh). Miner chậm hơn nhịp này thì không chờ gì.
 const minSec = Math.min(maxSec, Math.max(0, parseInt(pick("min_sec", "FLOP_MT_MIN_SEC", "0"), 10) || 0));
+// Miner chậm dần thì dễ cắt lượt kế tiếp, mà một lượt bị cắt là cả kênh không được trả: thôi nhận lượt để CLI đóng kênh, lấy
+// phần đã chạy. Thôi khi một lượt quá slowMax giây, hoặc lượt thứ HAI quá slowSec. Lượt 1 gồm cả lúc mở kênh nên không xét.
+const slowSec = Math.max(0, parseInt(pick("slow_sec", "FLOP_MT_SLOW_SEC", "0"), 10) || 0);
+const slowMax = Math.max(slowSec, parseInt(pick("slow_max_sec", "FLOP_MT_SLOW_MAX_SEC", "0"), 10) || 0);
 const started = Date.now();
 const until = (sec) => new Promise((r) => setTimeout(r, Math.max(0, started + sec * 1000 - Date.now())));
 
@@ -120,6 +124,8 @@ async function main() {
   const history = [{ role: "user", content: prompts[0] }];
   let ok = 0;
   let error = null;
+  let slow = 0;
+  let early = false;
   for (let i = 0; i < turns; i++) {
     if (i > 0) await until((minSec * i) / turns);
     if (i > 0 && (Date.now() - started) / 1000 > maxSec) {
@@ -165,8 +171,14 @@ async function main() {
     ok += 1;
     out({ ev: "turn", i: i + 1, in_chars: inChars, out_chars: text.length, secs,
           prompt_tokens: usage?.prompt_tokens ?? null, completion_tokens: usage?.completion_tokens ?? null });
+    if (slowSec > 0 && i > 0 && secs > slowSec) slow += 1;
+    if (slowSec > 0 && i > 0 && i + 1 < turns && (secs > slowMax || slow >= 2)) {
+      out({ ev: "stop", reason: `slow miner: turn ${i + 1} took ${secs}s, closing to get the finished work paid` });
+      early = true;
+      break;
+    }
   }
-  if (!error) await until(minSec);                  // lượt hỏng thì đóng kênh ngay
+  if (!error && !early) await until(minSec);        // lượt hỏng / miner chậm thì đóng kênh ngay
   out({ ev: "done", turns: ok, error, open_sec: Math.round((Date.now() - started) / 1000) });
 }
 

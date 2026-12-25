@@ -8110,10 +8110,115 @@ def test_fast_miner_gets_a_long_session_and_others_keep_ten_turns(monkeypatch):
     assert seen == [(fd.long_stop_sec(3400), 36, 36)] and 3395 <= times[0] <= 3400        # đủ 36 câu hỏi khác nhau
     assert s["env"]["FLOP_MT_TURNS"] == "36" and s["env"]["FLOP_OPEN_ATOMS"] == "1150000000000000000"
     assert any("phiên dài tối đa 36 lượt, cọc 1.15 FLOP" in x for x in logs), logs
-    for kw in ({"share": 14500}, {"on": "0"}, {"turn_s": 115}):
+    # Miner khác giữ mức cọc họ đòi (0,46 trả đủ 14 lượt) và thời gian phiên thường.
+    for kw, n in (({"share": 14500}, 14), ({"on": "0"}, 10), ({"turn_s": 115}, 14)):
         r, s, seen, times, logs = _long_run(monkeypatch, **kw)
-        assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == "10", kw
-        assert seen[0][:2] == (1200, 0) and 2995 <= times[0] <= 3000 and not any("phiên dài" in x for x in logs)
+        assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == str(n), kw
+        assert seen[0][:2] == ((1200, 0) if n == 10 else (fd.long_stop_sec(3000), n)) and 2995 <= times[0] <= 3000 and not any("phiên dài" in x for x in logs)
+
+
+def _agent_run(tmp_path, delays, **cfg):
+    """Chạy thật tools/mt_agent.mjs với proxy giả trả lời lượt i sau delays[i] giây -> (các dòng, giây chạy)."""
+    import http.server
+    import subprocess
+    import threading
+    node, seen = _node(), []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            seen.append(1)
+            time.sleep(delays[len(seen) - 1])
+            b = json.dumps({"choices": [{"message": {"content": f"a{len(seen)}"}}], "usage": {}}).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    (tmp_path / "mt.json").write_text(json.dumps({"turns": len(delays), "max_sec": 60, **cfg}))
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "ANTHROPIC_AUTH_TOKEN": "t",
+           "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{srv.server_port}"}
+    t0 = time.time()
+    try:
+        r = subprocess.run([node, fd.MT_AGENT_JS], env=env, capture_output=True, text=True, timeout=40)
+    finally:
+        srv.shutdown()
+    return fd._mt_lines(r.stdout), time.time() - t0
+
+
+def test_agent_closes_the_channel_when_the_miner_turns_slow(tmp_path):
+    slow = {"slow_sec": 1, "slow_max_sec": 2}
+    L, sec = _agent_run(tmp_path, [0, 1.2, 0, 1.2, 0, 0], min_sec=30, **slow)
+    assert [d["ev"] for d in L] == ["turn"] * 4 + ["stop", "done"] and L[-1]["turns"] == 4       # lượt chậm thứ hai
+    assert L[-1]["error"] is None and "slow miner: turn 4" in L[-2]["reason"]                    # không phải lỗi: đóng hợp tác
+
+
+def test_agent_slow_rule_ignores_the_first_turn_and_can_be_off(tmp_path):
+    slow = {"slow_sec": 1, "slow_max_sec": 2}
+    L, _ = _agent_run(tmp_path, [2.3, 1.2, 0], **slow)                           # lượt 1 gồm cả mở kênh; mới một lượt chậm
+    assert L[-1]["turns"] == 3 and not any(d["ev"] == "stop" for d in L)
+    L, _ = _agent_run(tmp_path, [0, 2.3, 0, 0], **slow)                          # một lượt quá lâu
+    assert L[-1]["turns"] == 2 and L[-1]["error"] is None
+    L, _ = _agent_run(tmp_path, [0, 1.2, 1.2, 0])
+    assert L[-1]["turns"] == 4
+
+
+def test_slow_rule_settings_reach_the_agent(monkeypatch, tmp_path):
+    cfg = lambda n: json.loads((tmp_path / "home" / n / "mt.json").read_text())
+    fd.mt_prepare(str(tmp_path), "/work", "a", ["q"], 256)
+    assert (cfg("a")["slow_sec"], cfg("a")["slow_max_sec"]) == (150, 200)
+    monkeypatch.setenv("FLOP_DIRECT_MT_SLOW_SEC", "0")
+    fd.mt_prepare(str(tmp_path), "/work", "b", ["q"], 256)
+    assert (cfg("b")["slow_sec"], cfg("b")["slow_max_sec"]) == (0, 0)
+
+
+def test_deposit_already_paid_buys_more_turns_at_no_extra_cost(monkeypatch):
+    r, s, seen, times, logs = _long_run(monkeypatch, share=17925, ask=125 * 10 ** 16)
+    n = fd.turns_fit(_long_st(17925), NOW)
+    assert 10 < n < 20 and s["env"]["FLOP_MT_TURNS"] == str(n)                    # tới mức chain kịp quyết toán
+    assert r["escrow"] == "1.25" and "FLOP_OPEN_ATOMS" not in s["env"]            # không cọc thêm
+    assert seen[0][:2] == (fd.long_stop_sec(3000), n) and 2995 <= times[0] <= 3000                # phiên không dài hơn thường
+    assert any(f"chạy tối đa {n} lượt, không cọc thêm" in x for x in logs), logs
+    r, s, *_ = _long_run(monkeypatch, share=17925, ask=40 * 10 ** 16)
+    assert r["escrow"] == "0.4" and s["env"]["FLOP_MT_TURNS"] == "12"             # 0,4 FLOP trả đủ 12 lượt
+    for kw in ({"ask": 10 ** 17}, {"ask": 125 * 10 ** 16, "on": "0"}, {"ask": 125 * 10 ** 16, "share": 10500}):
+        r, s, seen, *_ = _long_run(monkeypatch, **{"share": 17925, **kw})
+        assert s["env"]["FLOP_MT_TURNS"] == "10" and seen[0][:2] == (1200, 0), kw
+
+
+def _dir_row(**kw):
+    return {"miner": "x", "endpoint": "https://m1.example.com", "ready": True, "model": "qwen/qwen3-14b", "minEscrowFlop": 1.25,
+            "successRate6h": 95, "settled6h": 50, **kw}
+
+
+def test_directory_only_yields_safe_useful_endpoints():
+    f = lambda rows, cap=1.25: fd.directory_endpoints(rows, "qwen/qwen3-14b", cap)
+    assert f([_dir_row(), _dir_row(endpoint="https://P12.88-216-68-121.sslip.io/", successRate6h="98.3", minEscrowFlop="1")]) == \
+        ["https://p12.88-216-68-121.sslip.io", "https://m1.example.com"]          # tốt trước
+    for kw in ({"ready": "true"}, {"ready": False}, {"model": "qwen/qwen3-4b"}, {"minEscrowFlop": 10.5}, {"minEscrowFlop": None},
+               {"minEscrowFlop": "nan"}, {"successRate6h": 79}, {"settled6h": 9}, {"settled6h": "inf"}, {"successRate6h": None}):
+        assert f([_dir_row(**kw)]) == [], kw
+    for u in ("http://m1.example.com", "https://m1.example.com/x", "https://m1.example.com?x", "https://a.com; 5X https://b.com",
+              "https://127.0.0.1", "https://localhost", "https://x.internal", "https://u@m1.example.com", "https://a.com\nx", None, 5, ["x"]):
+        assert f([_dir_row(endpoint=u)]) == [], u
+    assert f([_dir_row(minEscrowFlop=10.5)], None) and f(None) == f([None, 1, "x"]) == []
+    assert len(f([_dir_row(endpoint=f"https://m{i}.example.com") for i in range(400)])) == fd.DIRECTORY_MAX_NEW
+
+
+def test_directory_endpoints_are_proved_like_any_other():
+    a1, a2 = bytes([41]) * 32, bytes([42]) * 32
+    ans = lambda pk, model="qwen/qwen3-14b": {"ready": True, "account_id": pk.hex(), "model_identity": {"registry_model": model}}
+    web = {"https://new.sslip.io": ans(a1), "https://liar.sslip.io": ans(a2, "qwen/qwen3-4b")}
+    asked = []
+    known = [{"miner": MINER, "endpoint": "https://plain.example.com"}]
+    found, st = fd.discover_miners(known, None, model="qwen/qwen3-14b", probe=lambda u: asked.append(u) or web.get(u),
+                                   extra_urls=["https://plain.example.com", *web, "https://dead.sslip.io"])
+    assert found == [{"miner": fd.fg.ss58_encode(a1), "endpoint": "https://new.sslip.io", "model": "qwen/qwen3-14b"}]
+    assert sorted(asked) == sorted([*web, "https://dead.sslip.io"]) and st["probed"] == 3          # đã biết thì không dò lại
 
 
 def test_long_session_shrinks_to_the_time_left_in_the_run(monkeypatch):
@@ -8132,7 +8237,7 @@ def test_long_session_respects_the_balance(monkeypatch):
     r, s, *_ = _long_run(monkeypatch, balance_fn=lambda a: 2.8)
     assert r["escrow"] == "0.8" and 20 <= int(s["env"]["FLOP_MT_TURNS"]) < 36
     r, s, *_ = _long_run(monkeypatch, balance_fn=lambda a: 2.5)
-    assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == "10"
+    assert r["escrow"] == "0.46" and s["env"]["FLOP_MT_TURNS"] == "14"            # không đủ phiên dài: chạy hết mức cọc này trả được
 
 
 def test_weak_share_miner_is_skipped_before_and_after_the_offer(monkeypatch, three_miners):

@@ -5838,7 +5838,7 @@ DIRECT_CATALOG_URL = {True: "https://gateway.testnet.flop.network/v1/models",
                       False: "https://gateway.devnet.flop.network/v1/models"}
 
 
-DISCOVER_VERSION = 2          # đổi cách lọc -> dò lại ngay ở lượt sau (2: không bỏ miner vắng một lần đọc catalog)
+DISCOVER_VERSION = 3          # đổi cách lọc -> dò lại ngay ở lượt sau (2: không bỏ miner vắng một lần đọc catalog; 3: đọc danh bạ)
 
 
 def direct_chain_caps(state: dict, now: int, run=None) -> None:
@@ -5870,6 +5870,25 @@ def direct_chain_caps(state: dict, now: int, run=None) -> None:
           f"{st['full']} kín chỗ (block {meta.get('block')}, {time.monotonic() - t0:.0f}s)")
 
 
+def direct_directory_rows() -> list:
+    """Các dòng của danh bạ miner công khai (FLOP_DIRECT_DIRECTORY_URL); [] khi tắt. Lỗi mạng / sai dạng -> ném."""
+    import flop_direct
+    base, rows = flop_direct.directory_url(), []
+    if not base:
+        return rows
+    for offset in range(0, flop_direct.DIRECTORY_MAX_ROWS, flop_direct.DIRECTORY_PAGE):
+        r = requests.get(f"{base}/api/miner-endpoints", timeout=20, allow_redirects=False,
+                         params={"includeAlliance": 1, "limit": flop_direct.DIRECTORY_PAGE, "offset": offset})
+        r.raise_for_status()
+        page = r.json().get("data")
+        if not isinstance(page, list):
+            raise ValueError("danh bạ sai dạng")
+        rows += page
+        if len(page) < flop_direct.DIRECTORY_PAGE:
+            break
+    return rows
+
+
 def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> None:
     """Tự tìm miner mới (flop_direct.discover_miners) mỗi DISCOVER_EVERY_SEC; kết quả lưu trong state và đưa vào
     FLOP_DIRECT_MINERS_EXTRA cho run_step. Chỉ đọc (info-proof công khai), không ký."""
@@ -5884,8 +5903,18 @@ def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> 
         known = flop_direct.miners_config([])
         rows = catalog_rows() if catalog_rows else None
         cat = flop_direct.catalog_miners(rows, model)
+        listed = []
+        if testnet and flop_direct.directory_url():
+            try:
+                drows = direct_directory_rows()
+                cap = os.environ.get("FLOP_DIRECT_MAX_FLOP", "").strip()
+                listed = flop_direct.directory_endpoints(drows, model, flop_direct._num("FLOP_DIRECT_MAX_FLOP", 0) if cap else None)
+                print(f"[direct] danh bạ miner: {len(drows)} dòng, {len(listed)} endpoint {model} hợp mức cọc và tỉ lệ thành công")
+            except Exception as e:                       # chỉ là nguồn phụ: vẫn dò lân cận như cũ
+                print(f"[direct] không đọc được danh bạ miner ({type(e).__name__}) — chỉ dò lân cận")
         found, st = flop_direct.discover_miners(
-            known, cat, model=model, genesis=flop_agent_claim.DEFAULT_GENESIS if testnet else "")
+            known, cat, model=model, genesis=flop_agent_claim.DEFAULT_GENESIS if testnet else "",
+            **({"extra_urls": listed} if listed else {}))
         # Giữ miner đã tìm trước đây tới 3 chu kỳ dò mà không thấy lại (máy tạm tắt); trùng cấu hình thì bỏ.
         keep = [x for x in (disc.get("miners") or []) if isinstance(x, list) and len(x) >= 3
                 and now - int(x[3] if len(x) > 3 else 0) <= 3 * flop_direct.DISCOVER_EVERY_SEC
@@ -5894,7 +5923,7 @@ def direct_discover(state: dict, now: int, testnet: bool, catalog_rows=None) -> 
             keep = [x for x in keep if not fg_same(x[0], m["miner"])] + [[m["miner"], m["endpoint"], m["model"], int(now)]]
         disc = {"at": int(now), "miners": keep[-300:], "stats": st, "v": DISCOVER_VERSION}
         g["discover"] = disc
-        print(f"[direct] tự tìm miner: dò {st['probed']} endpoint lân cận, {st['answered']} trả lời, {st['ready']} sẵn sàng, "
+        print(f"[direct] tự tìm miner: dò {st['probed']} endpoint, {st['answered']} trả lời, {st['ready']} sẵn sàng, "
               f"{st['model']} chạy {model}, {st['catalog']} có giá trong catalog"
               + ("" if cat is not None else " (không đọc được catalog)")
               + f" -> {st['new']} miner mới; đang dùng {len(keep)} miner tự tìm")

@@ -5065,6 +5065,44 @@ def test_direct_discover_runs_every_6h_and_exports_extra_miners(monkeypatch):
     __import__('os').environ.pop("FLOP_DIRECT_MINERS_EXTRA", None)
 
 
+def test_direct_discover_reads_the_public_directory_as_a_side_source(monkeypatch, capsys):
+    import flop_direct
+    row = {"ready": True, "model": "qwen/qwen3-14b", "minEscrowFlop": 1.25, "successRate6h": 95, "settled6h": 50}
+    rows = [{**row, "endpoint": f"https://m{i}.example.com"} for i in range(501)]
+    got, urls = [], []
+
+    class R:
+        def __init__(self, d):
+            self.d = d
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.d
+
+    def get(url, params=None, **kw):
+        assert kw["allow_redirects"] is False and kw["timeout"]
+        urls.append((url, params["offset"]))
+        return R({"data": rows[params["offset"]:params["offset"] + params["limit"]]})
+    monkeypatch.setattr(ac.requests, "get", get)
+    monkeypatch.setattr(flop_direct, "discover_miners", lambda known, cat, **kw: got.append(kw.get("extra_urls")) or (
+        [], {"probed": 0, "answered": 0, "ready": 0, "model": 0, "catalog": 0, "new": 0}))
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1.25")
+    go = lambda: ac.direct_discover({}, 1_800_000_000, True, catalog_rows=lambda: None)
+    monkeypatch.delenv("FLOP_DIRECT_DIRECTORY_URL", raising=False)
+    go()
+    assert got == [None] and not urls                                                    # chưa cấu hình: không đọc
+    monkeypatch.setenv("FLOP_DIRECT_DIRECTORY_URL", "https://dir.example.com")
+    go()
+    assert urls == [("https://dir.example.com/api/miner-endpoints", 0), ("https://dir.example.com/api/miner-endpoints", 500)]
+    assert len(got[-1]) == flop_direct.DIRECTORY_MAX_NEW and "501 dòng" in capsys.readouterr().out
+    for bad in (lambda *a, **k: R({"data": "x"}), lambda *a, **k: R({}), lambda *a, **k: 1 / 0):
+        monkeypatch.setattr(ac.requests, "get", bad)
+        go()
+        assert got[-1] is None and "không đọc được danh bạ" in capsys.readouterr().out   # vẫn dò lân cận
+
+
 def test_direct_chain_caps_reads_every_10_min_and_applies(monkeypatch, capsys):
     import flop_direct
     m1 = flop_direct.fg.ss58_encode(bytes([7]) * 32)

@@ -473,6 +473,49 @@ def sibling_endpoints(endpoints) -> list:
     return out[:DISCOVER_MAX_PROBES]
 
 
+# DANH BẠ CÔNG KHAI (25/12): cộng đồng gom endpoint miner tự đăng (~1 050 miner), gồm cả tên miền sslip.io mà phần dò lân cận bỏ qua.
+# Chỉ lấy ENDPOINT từ đó: địa chỉ ví, model, trạng thái vẫn đọc từ info-proof của chính máy đó, rồi qua mọi bộ lọc như miner tự dò.
+DIRECTORY_PAGE = 500
+DIRECTORY_MAX_ROWS = 3000
+DIRECTORY_MAX_NEW = 150
+DIRECTORY_MIN_SUCCESS = 80.0        # % kênh thành công 6 giờ qua theo danh bạ
+DIRECTORY_MIN_SETTLED = 10          # ... trên ít nhất chừng này kênh
+_PUBLIC_ENDPOINT_RE = re.compile(r"^https://(?=[^/:]*[a-z])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{2,5})?$")
+
+
+def directory_url() -> str:
+    """FLOP_DIRECT_DIRECTORY_URL: gốc https của danh bạ miner ('' / off = không đọc)."""
+    v = _env("FLOP_DIRECT_DIRECTORY_URL").rstrip("/").lower()
+    return v if _PUBLIC_ENDPOINT_RE.match(v) else ""
+
+
+def public_endpoint(url) -> str:
+    """Endpoint https có tên miền công khai, không đường dẫn / tham số; '' nếu khác (dữ liệu của người ngoài, còn đi vào danh sách
+    ngăn bằng ';' và dấu cách)."""
+    u = url.strip().rstrip("/").lower() if isinstance(url, str) else ""
+    host = u[8:].split(":")[0]
+    bad = host.endswith((".local", ".localhost", ".internal", ".lan", ".home.arpa"))
+    return "" if bad or len(u) > 200 or not _PUBLIC_ENDPOINT_RE.match(u) else u
+
+
+def directory_endpoints(rows, model: str, max_flop=None) -> list:
+    """Endpoint đáng dò trong danh bạ: đang sẵn sàng, đúng model, cọc đòi trong trần, tỉ lệ thành công 6 giờ đủ cao. Tốt trước."""
+    out = {}
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict) or r.get("ready") is not True or str(r.get("model") or "").strip().lower() != model:
+            continue
+        url = public_endpoint(r.get("endpoint"))
+        try:
+            ask, ok, n = float(r.get("minEscrowFlop")), float(r.get("successRate6h")), int(float(r.get("settled6h")))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not url or not math.isfinite(ask) or (max_flop is not None and ask > float(max_flop)):
+            continue
+        if ok >= DIRECTORY_MIN_SUCCESS and n >= DIRECTORY_MIN_SETTLED:
+            out[url] = max(ok, out.get(url, 0))
+    return sorted(out, key=lambda u: (-out[u], u))[:DIRECTORY_MAX_NEW]
+
+
 def info_proof(endpoint: str, timeout: float = DISCOVER_TIMEOUT_SEC):
     """dict info-proof của endpoint (POST /session/info-proof, không theo redirect) hoặc None."""
     import urllib.request
@@ -494,12 +537,15 @@ def info_proof(endpoint: str, timeout: float = DISCOVER_TIMEOUT_SEC):
 
 
 def discover_miners(known: list, catalog_addrs, *, model: str, genesis: str = "", probe=None,
-                    budget_sec: float = 120.0, clock=time.monotonic, require_catalog: bool = False) -> tuple:
+                    budget_sec: float = 120.0, clock=time.monotonic, require_catalog: bool = False,
+                    extra_urls=()) -> tuple:
     """(miner mới [{miner, endpoint, model}], thống kê). `known` = danh sách miner đã cấu hình; `catalog_addrs` = ví có
-    giá cho `model` trong catalog gateway (None = không lọc theo catalog)."""
+    giá cho `model` trong catalog gateway (None = không lọc theo catalog). `extra_urls` = endpoint từ danh bạ, dò trước."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     probe = probe or info_proof
-    urls = sibling_endpoints([m.get("endpoint") for m in known if m.get("endpoint")])
+    have = {str(m.get("endpoint") or "").rstrip("/").lower() for m in known}
+    urls = [u for u in extra_urls if u not in have]
+    urls = list(dict.fromkeys(urls + sibling_endpoints([m.get("endpoint") for m in known if m.get("endpoint")])))
     stats = {"probed": 0, "answered": 0, "ready": 0, "model": 0, "catalog": 0, "new": 0}
     found, t0 = [], clock()
     with ThreadPoolExecutor(max_workers=DISCOVER_PARALLEL) as ex:
@@ -3561,6 +3607,18 @@ def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_s
     return n, dep
 
 
+def fill_plan(st: dict, now: int, offers, deposit: Decimal, session_sec: int, g: dict, model_hash=None) -> int:
+    """Số lượt của phiên THƯỜNG khi mức cọc sẵn có trả được nhiều hơn mt_turns() lượt (0 = giữ mt_turns()). Đóng hợp tác là miner nhận cả
+    cọc, nên cọc 1,25 mà chạy 10 lượt thì phần lớn bỏ không: chạy thêm tới mức chain kịp quyết toán trong phiên, KHÔNG cọc thêm."""
+    top = min(mt_turns_max(), offers_max_turns(offers), turns_fit(st, now, session_sec) or 0)
+    n = mt_turns()
+    if not mt_min_turns() or top <= n or slow_why(st, now):
+        return 0
+    while n < top and turns_deposit(g, model_hash, n + 1) <= deposit:
+        n += 1
+    return n if n > mt_turns() else 0
+
+
 def few_turns_block(st: dict, now: int) -> str:
     """Lý do bỏ qua miner vì không chạy đủ số lượt tối thiểu, hoặc ''. Chưa biết phần chia -> không chặn."""
     need = mt_min_turns()
@@ -4171,6 +4229,16 @@ def mt_min_sec(stop_sec: int = 0) -> int:
     return min(_int_env("FLOP_DIRECT_MT_MIN_SEC", 0, 0, 1800), stop_sec or mt_max_sec())
 
 
+MT_SLOW_MAX_SEC = 200              # một lượt lâu hơn chừng này: đóng kênh ngay (miner tự cắt lượt ở ~240 s)
+
+
+def mt_slow_sec() -> int:
+    """FLOP_DIRECT_MT_SLOW_SEC (mặc định 150; 0 = tắt): lượt thứ hai lâu hơn chừng này giây, hoặc một lượt quá MT_SLOW_MAX_SEC, thì
+    thôi nhận lượt và đóng kênh để được trả phần đã chạy. Log của ví tới 25/12: phiên duy nhất hỏng giữa chừng (7 lượt, miner
+    báo gpu_busy) có hai lượt 184 và 218 giây trước đó."""
+    return _int_env("FLOP_DIRECT_MT_SLOW_SEC", 150, 0, 900)
+
+
 def mt_turn_ms() -> int:
     """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký
     + xin lại offer hết hạn (tổng <= 900 s, trần của agent giả). Bỏ lượt đầu sớm hơn SDK là bỏ kênh vừa cọc."""
@@ -4251,7 +4319,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     mt_cfg = {"turns": turns or mt_turns(), "max_tokens": int(tokens), "max_sec": stop_sec or mt_max_sec(),
               "min_sec": mt_min_sec(stop_sec),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
-              "keep_turns": mt_keep_turns(),
+              "keep_turns": mt_keep_turns(), "slow_sec": mt_slow_sec(),
+              "slow_max_sec": max(MT_SLOW_MAX_SEC, mt_slow_sec()) if mt_slow_sec() else 0,
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
               # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
               # Mở kênh / nạp thêm nằm TRONG lượt hỏi nên cộng cả thời gian chờ block chốt.
@@ -6503,7 +6572,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
             tip = Decimal(0)                               # phần cọc thêm cho miner (FLOP_DIRECT_TIP_FLOP)
-            long_turns = 0                                 # số lượt của phiên dài; 0 = phiên thường (mt_turns() lượt)
+            long_turns = 0                                 # số lượt khác mt_turns() của phiên này; 0 = mt_turns() lượt
+            long_sess = False                              # phiên dài (miner đủ nhanh): chờ tới LONG_SESSION_SEC
             lifted = False                                 # cọc nâng trên mức miner đòi cho đủ số lượt (turns_deposit)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
@@ -6685,9 +6755,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         lp = long_plan(st, now, _mt_offers(m), Decimal(esc),
                                        min(x for x in rooms if x is not None), _long_session_sec(), g, info["model_hash"])
                         if lp is not None:
-                            long_turns, need = lp
+                            (long_turns, need), long_sess = lp, True
                             log(f"[direct] miner {m['miner'][:8]}… đủ nhanh ({channel_share(st, now)} Gn/block mỗi kênh): phiên dài tối "
                                 f"đa {long_turns} lượt, cọc {_flop_str(max(need, Decimal(esc)))} FLOP")
+                        else:
+                            long_turns = fill_plan(st, now, _mt_offers(m), max(Decimal(esc), need),
+                                                   mt_session_timeout(rpc_s), g, info["model_hash"])
+                            if long_turns:
+                                log(f"[direct] miner {m['miner'][:8]}… cọc {_flop_str(max(need, Decimal(esc)))} FLOP trả được nhiều hơn "
+                                    f"{mt_turns()} lượt: chạy tối đa {long_turns} lượt, không cọc thêm")
                     n_turns = long_turns or mt_turns()
                     if Decimal(esc) < need:
                         if need > Decimal(str(cfg["max_flop"])):
@@ -6805,7 +6881,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break
             if multiturn_on():
                 sess_timeout = mt_session_timeout(rpc_s)  # N lượt (tới FLOP_DIRECT_MT_MAX_SEC) + lượt cuối + đóng kênh
-                if long_turns:
+                if long_sess:
                     sess_timeout = _long_session_sec()
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.

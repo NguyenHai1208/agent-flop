@@ -517,8 +517,12 @@ jobs:
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
           FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '10' }}
           # 25/12: miner mà chain kịp quyết toán đủ 36 lượt thì chạy phiên dài tới 36 lượt (20-36 tuỳ tốc độ, giờ còn lại, cọc
-          # vẫn không quá FLOP_DIRECT_MAX_FLOP); miner khác giữ MT_TURNS lượt. '0' = tắt.
+          # vẫn không quá FLOP_DIRECT_MAX_FLOP); miner khác chạy MT_TURNS lượt, hoặc nhiều hơn khi cọc họ đòi đã trả đủ. '0' = tắt.
           FLOP_DIRECT_MT_TURNS_MAX: ${{ vars.FLOP_DIRECT_MT_TURNS_MAX || '36' }}
+          # Miner chậm: một lượt quá 200 giây, hoặc lượt thứ hai quá chừng này giây, thì đóng kênh sớm để được trả. '0' = tắt.
+          FLOP_DIRECT_MT_SLOW_SEC: ${{ vars.FLOP_DIRECT_MT_SLOW_SEC || '150' }}
+          # Danh bạ miner công khai của cộng đồng, đọc mỗi 6 giờ cùng lúc dò miner (chỉ lấy endpoint, vẫn tự kiểm). 'off' = tắt.
+          FLOP_DIRECT_DIRECTORY_URL: ${{ vars.FLOP_DIRECT_DIRECTORY_URL || 'https://hayesfloptribe.com' }}
           # 23/12: chỉ mở kênh với miner chia đủ công suất để quyết toán ít nhất chừng này lượt (0 = tắt). 24/12: 8 -> 10 theo chủ ví.
           FLOP_DIRECT_MT_MIN_TURNS: ${{ vars.FLOP_DIRECT_MT_MIN_TURNS || '10' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1200' }}
