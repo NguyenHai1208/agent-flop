@@ -737,15 +737,31 @@ def test_a_closed_queue_gets_only_a_rare_probe_and_is_watched_across_runs(monkey
     assert max(gaps) <= 75, max(gaps)
 
 
+def test_two_openings_ten_minutes_apart_both_get_the_quick_pace(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    wins = ((NOW + 60, NOW + 150), (NOW + 630, NOW + 720))
+    _runs(c, _queue_get(c, lambda t: any(a <= t < b for a, b in wins)), c.post(BUSY), 3)
+    assert all(7 <= sum(a <= t <= b + 1 for t, _ in c.sent) <= 9 for a, b in wins), c.sent
+    assert len({n for _, n in c.sent}) == 1                                                  # đầy ở cổng: giữ nguyên nonce
+
+
+def test_a_closed_queue_is_watched_past_the_next_cron_tick(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    fac.run_step({"wallet": ADDR, "posts": [NOW - 30]}, KEY, ADDR, NOW, _queue_get(c, lambda t: False), c.post(BUSY), sleep=c.sleep)
+    assert not c.sent and fac.QUEUE_RUN_SEC - fac.QUEUE_POLL_SEC <= c.t - NOW <= fac.QUEUE_RUN_SEC
+
+
 def test_an_open_but_busy_queue_is_retried_quickly_with_a_cap(monkeypatch):
     _spread(monkeypatch)
     c = _Clock(monkeypatch, NOW)
     _runs(c, _queue_get(c, lambda t: True), c.post(BUSY), 8)                              # 40 phút mở mà luôn bận
     ts = [t for t, _ in c.sent]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    assert min(gaps) >= fac.QUEUE_OPEN_PAUSE_SEC - 1 and max(gaps[:8]) <= 30
-    assert max(sum(1 for x in ts if a <= x < a + 1200) for a in ts) <= 30                   # không bao giờ gõ dồn dập
-    assert min(gaps[fac.QUEUE_QUICK_MAX:]) >= 59
+    assert min(gaps) >= fac.QUEUE_OPEN_PAUSE_SEC - 1 and max(gaps[:18]) <= 30
+    assert max(sum(1 for x in ts if a <= x < a + 1200) for a in ts) <= 40                   # không bao giờ gõ dồn dập
+    assert min(gaps[fac.QUEUE_QUICK_MAX:fac.QUEUE_QUICK_MAX + 10]) >= 59                     # hết phần nhanh: nhịp rải đều
 
 
 def test_an_unreadable_queue_falls_back_to_the_even_pace(monkeypatch):

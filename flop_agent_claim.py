@@ -129,8 +129,12 @@ SPREAD_RUN_SEC = 240
 #   - Cờ đóng suốt: vẫn gửi thử một lần mỗi QUEUE_PROBE_SEC, phòng khi cờ sai.
 #   - Không đọc được cờ: nhịp rải đều như cũ. /limits trả 429: thôi canh QUEUE_OFF_SEC.
 QUEUE_POLL_SEC = 6
-QUEUE_OPEN_PAUSE_SEC = 20
-QUEUE_QUICK_MAX = 10
+# 25/12 đo 3 lần mở: mỗi lần 90-100 s, cách nhau 9-24 phút, 14 yêu cầu cách 20 s đều faucet_busy -> 10 s (~9 lần mỗi lần mở).
+# 20 lần / 20 phút đủ cho hai lần mở liền nhau. Nhịp ~1 s từng bị Cloudflare chặn ở lần thứ 4; đừng hạ thêm khi chưa đo.
+QUEUE_OPEN_PAUSE_SEC = 10
+QUEUE_QUICK_MAX = 20
+# Canh dài hơn một nhịp cron (5 phút) một chút: lượt sau đã xếp hàng sẵn khi lượt này xong, khoảng trống giữa hai lượt ~60 -> ~25 s.
+QUEUE_RUN_SEC = 290
 QUEUE_PROBE_SEC = 600
 QUEUE_OFF_SEC = 900
 SPREAD_ERROR_RETRY = 120           # lỗi mạng khi rải đều: thử lại sớm (faucet nghẽn đúng lúc mở), vẫn giữ nonce
@@ -475,6 +479,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     busy_n = slept = 0
     sig_tries = 0
     q = {"open": queue_open(ls, lim) if spread and now_i >= int(rec.get("queue_off_ts") or 0) else None}
+    if q["open"] is not None:
+        run_left += QUEUE_RUN_SEC - SPREAD_RUN_SEC
 
     def clock():
         return now_i + time.monotonic() - t0
