@@ -617,7 +617,8 @@ jobs:
           FLOP_FAUCET_WAIT_MAX_SEC: ${{ vars.FLOP_FAUCET_WAIT_MAX_SEC }}
           FLOP_FAUCET_JITTER_MIN: ${{ vars.FLOP_FAUCET_JITTER_MIN }}
           # Faucet TESTNET làn agent (POST /v1/testnet/agent-claims, ký bằng khoá ví): on -> 10 FLOP/ngày.
-          FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM || 'on' }}
+          # 25/12: GitHub KHÔNG xin nữa, chỉ máy nhà xin (tools/send_presigned_claim.py). Bật lại: đặt biến repo FLOP_FAUCET_GITHUB_LANE=on.
+          FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_GITHUB_LANE || 'home' }}
           # Faucet bận: xin THEO ĐỢT — tối đa 15 lần cách 20 s, cùng nonce, chỉ bắt đầu ở :10-:15/:30-:35/:50-:55 UTC
           # (khung :00/:20/:40 là của máy nhà; FLOP_FAUCET_SLOT_OFFSET_MIN đổi phút lệch, "off" tắt). Vẫn bận: khung sau
           # (nghỉ ~20 phút). Nhịp đã đo; dày hơn thì Cloudflare chặn IP 1 giờ. Code kẹp: <= 20 lần, >= 10 s, >= 15 phút.

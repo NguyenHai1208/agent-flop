@@ -17,7 +17,7 @@ KHÔNG ghi sổ cái: sổ testnet chỉ bật cùng TESTNET_ENABLED (cùng lúc
 module chỉ lưu lịch sử claim (tx) trong state để báo cáo.
 
 Env (Repo Variables):
-  FLOP_FAUCET_AGENT_CLAIM      on -> bật (mặc định tắt).
+  FLOP_FAUCET_AGENT_CLAIM      on -> bật (mặc định tắt); home -> agent này không xin, để máy nhà xin.
   FLOP_FAUCET_TESTNET_URL      gốc faucet testnet (mặc định https://faucet.flop.network).
   FLOP_FAUCET_TESTNET_GENESIS  genesis testnet phải khớp (mặc định hash công bố 2026-11-24).
 """
@@ -89,6 +89,11 @@ _PLANCK = 10 ** 18
 
 def enabled() -> bool:
     return os.environ.get("FLOP_FAUCET_AGENT_CLAIM", "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def home_lane() -> bool:
+    """FLOP_FAUCET_AGENT_CLAIM=home: chỉ máy nhà xin faucet; agent trên GitHub không xin bằng đường nào (kể cả /fund cũ)."""
+    return os.environ.get("FLOP_FAUCET_AGENT_CLAIM", "").strip().lower() == "home"
 
 
 def base_url() -> str:

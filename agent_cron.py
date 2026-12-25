@@ -4007,6 +4007,9 @@ def faucet_step(state: dict, private_key, did) -> str:
     if os.environ.get("FLOP_FAUCET_ENABLED", "").strip().lower() not in ("1", "true", "on", "yes"):
         return "off"
     import flop_agent_claim
+    if flop_agent_claim.home_lane():
+        print("[faucet] agent không xin faucet — FLOP_FAUCET_AGENT_CLAIM=home (máy nhà xin)")
+        return "home-lane"
     if flop_agent_claim.enabled():
         # Faucet testnet chỉ còn làn agent ký (POST /fund đã đóng): để testnet_claim_step lo, không gửi đường cũ.
         print("[faucet] bỏ qua đường /fund — FLOP_FAUCET_AGENT_CLAIM bật (làn agent testnet)")

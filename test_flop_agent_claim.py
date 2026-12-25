@@ -503,6 +503,23 @@ def test_background_claim_error_is_reported_and_does_not_block_the_next_one(monk
     assert ac.claim_bg_start(st, KEY) == "off" and not ac._CLAIM_BG
 
 
+def test_home_lane_means_github_asks_no_faucet_at_all(monkeypatch, tmp_path):
+    """25/12: chỉ máy nhà xin. Tắt làn agent mà không chặn đường /fund thì faucet_step quay lại gửi yêu cầu kiểu cũ."""
+    import re
+    def boom(*a, **k):
+        raise AssertionError("không được gọi faucet")
+    ac = _bg_setup(monkeypatch, tmp_path, boom)
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "home")
+    monkeypatch.setenv("FLOP_FAUCET_ENABLED", "on")
+    monkeypatch.setattr(ac.requests, "get", boom)
+    monkeypatch.setattr(ac.requests, "post", boom)
+    st = {}
+    assert ac.testnet_claim_step(st, KEY, now=NOW) == "off" and ac.claim_bg_start(st, KEY) == "off"
+    assert ac.faucet_step(st, KEY, "did:key:x") == "home-lane" and st == {}
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    assert re.findall(r"FLOP_FAUCET_AGENT_CLAIM: (.*)", yml) == ["${{ vars.FLOP_FAUCET_GITHUB_LANE || 'home' }}"]
+
+
 def test_old_24h_schedule_is_skipped_once_the_grant_was_spent():
     rec = {"wallet": ADDR, "last_outcome": "claimed", "last_ok_ts": int(NOW) - 3600, "next_ts": int(NOW) + 80000}
     ok = (200, {"success": True, "amount": 17, "txHash": "0x9"}, None)
