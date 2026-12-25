@@ -24,9 +24,16 @@ try {
   const block = big((await api.rpc.chain.getHeader(head)).number);
   const calib = at.query.hwCalibration;
   const cc = at.query.computeChannel;
+  const prices = {};                      // giá mỗi Gn (planck) của từng model trong CAPS_MODELS, như readModelPricePerGn của SDK
+  for (const h of new Set((env.CAPS_MODELS || "").split(/[\s,;]+/).filter((x) => /^0x[0-9a-fA-F]{64}$/.test(x)))) {
+    try {
+      const ms = await at.query.modelRegistry.marketStates(h);
+      if (ms?.isSome) prices[h.toLowerCase()] = big(ms.unwrap().epochPricePerGflop).toString();
+    } catch (e) { /* không đọc được giá: agent dùng giá đã lưu */ }
+  }
   const lease = big(api.consts.hwCalibration?.calibrationLeaseBlocks);
   console.log("[cap-meta] " + JSON.stringify({ block: block.toString(), lease: lease.toString(), n: miners.length, rpc: used,
-    has_caps: typeof calib?.benchmarkBurstCaps === "function", has_res: typeof cc?.minerCapacityReservations === "function" }));
+    has_caps: typeof calib?.benchmarkBurstCaps === "function", has_res: typeof cc?.minerCapacityReservations === "function", prices }));
   const one = async (m) => {
     try {
       const raw = await calib.benchmarkBurstCaps(m);

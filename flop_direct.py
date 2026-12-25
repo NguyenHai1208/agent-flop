@@ -35,7 +35,7 @@ import subprocess
 import threading
 import tempfile
 import time
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 
 import flop_gateway as fg
 
@@ -1904,9 +1904,10 @@ if (UNTIL > 0) {
     const left = BigInt(Math.floor(Math.max(0, UNTIL - 30000 - Date.now()) / 1000 / pace));
     let open = block - c.authoredOpenedAt + left;
     // Lệnh chốt phải lên chain TRONG hạn kênh, mà miner cần thêm thời gian sau khi đủ điều kiện (8 kênh của ví 22/12: 6 kênh trễ 12-145 block): offer
-    // 1200 block mà nhận việc tới tận block 1200 thì hết hạn trước khi chốt, mất cọc. Chừa 150 block (tối đa 3/10 hạn).
-    // Không chừa nhiều hơn: 5EP2V3Tt / 5ENstjhG cần 999 / 1038 block cho 10 lượt và chốt trễ 68 / 71 block, kịp hạn 1200.
-    const spare = c.maxDuration * 3n / 10n < 150n ? c.maxDuration * 3n / 10n : 150n;
+    // 1200 block mà nhận việc tới tận block 1200 thì hết hạn trước khi chốt, mất cọc. Chừa vài trăm block (tối đa 3/10 hạn).
+    // 24/12: chừa 300 (CLOSE_SPARE_BLOCKS): 5CcavRqX đủ điều kiện ở block 1003/1200 mà không chốt kịp, mất cọc 1,25. Đo 68 kênh của
+    // ví: chốt trễ sau khi đủ điều kiện p50 63, p80 190, p90 330 block; riêng 5CcavRqX p50 305.
+    const spare = c.maxDuration * 3n / 10n < 300n ? c.maxDuration * 3n / 10n : 300n;
     if (open > c.maxDuration - spare) open = c.maxDuration - spare;
     return gn + (gn * 21n) / (turns * 20n) > cap * open;
   };
@@ -3277,6 +3278,24 @@ def chain_caps_rpcs() -> list:
     return out
 
 
+def caps_models() -> set:
+    """model hash của các miner trong danh sách, để đọc giá trên chain."""
+    return {str(m["model_hash"]).lower() for m in miners_config([]) if re.fullmatch(r"0x[0-9a-fA-F]{64}", str(m.get("model_hash") or ""))}
+
+
+def note_gn_prices(g: dict, meta: dict) -> None:
+    """Lưu giá FLOP/Gn của từng model đọc từ chain (tools/miner_caps.mjs: `prices` = {hash: planck mỗi Gn})."""
+    got = {}
+    for k, v in ((meta or {}).get("prices") or {}).items():
+        try:
+            if int(v) > 0:
+                got[str(k).lower()] = format(Decimal(int(v)) / Decimal(10) ** 18, "f")
+        except (TypeError, ValueError):
+            continue
+    if got:
+        g["gn_price"] = got
+
+
 def read_chain_caps(miners, *, run=None, timeout: int = 150) -> str:
     """Chạy tools/miner_caps.mjs trong image CLI (chỉ đọc chain) cho các địa chỉ `miners`; -> stdout ('' nếu lỗi)."""
     import subprocess
@@ -3286,9 +3305,10 @@ def read_chain_caps(miners, *, run=None, timeout: int = 150) -> str:
     with open(CHAIN_CAPS_JS, encoding="utf-8") as f:
         script = f.read()
     env = {k: v for k, v in os.environ.items() if k in _CHILD_ENV_KEEP or k.startswith(_CHILD_ENV_PREFIXES)}
-    env.update(CAPS_RPCS=",".join(chain_caps_rpcs()), CAPS_MINERS=" ".join(sorted(set(miners))))
+    env.update(CAPS_RPCS=",".join(chain_caps_rpcs()), CAPS_MINERS=" ".join(sorted(set(miners))),
+               CAPS_MODELS=" ".join(sorted(caps_models())))
     cmd = ["docker", "run", "--rm", "--network", "bridge", "-w", "/app", "--entrypoint", "node",
-           "-e", "CAPS_RPCS", "-e", "CAPS_MINERS", image, "--input-type=module", "-e", script]
+           "-e", "CAPS_RPCS", "-e", "CAPS_MINERS", "-e", "CAPS_MODELS", image, "--input-type=module", "-e", script]
     if run is not None:
         return run(cmd, env, timeout)
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -3401,6 +3421,9 @@ def close_sec_est(st: dict, net, now: int) -> float:
 
 
 FEW_TURNS_BLOCK_SEC = 1.6           # giây/block để ước số lượt: hơi nhanh hơn mức đo 1,7-1,75 để không loại nhầm miner sát mức
+CLOSE_SPARE_BLOCKS = 300            # block chừa cuối hạn kênh để miner chốt lên chain (cùng mức `spare` của flop.tooLong)
+TURN_GN_PRICE = Decimal("0.00000002")   # FLOP mỗi Gn (giá qwen3-14b trên chain từ 21/12): dùng khi chưa đọc được giá trên chain
+FUND_MARGIN = Decimal("1.1")        # dư cho lượt cuối (SDK đòi đủ tiền cho lượt LỚN NHẤT có thể) và đề dài ngắn khác nhau
 FEW_TURNS_START_SEC = 90            # khởi động CLI + mở kênh, và 30 s SDK vá chừa trước mốc chờ
 
 
@@ -3419,9 +3442,27 @@ def turns_fit(st: dict, now: int):
     blocks = (mt_session_timeout(rpc_timeout_ms() // 1000) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / FEW_TURNS_BLOCK_SEC
     od = st.get("offer_dur")
     if isinstance(od, list) and len(od) == 2 and int(od[0] or 0) > 0 and now - int(od[1] or 0) <= CHAIN_CAPS_KEEP_SEC:
-        blocks = min(blocks, int(od[0]) - min(150, int(od[0]) * 3 // 10))
+        blocks = min(blocks, int(od[0]) - min(CLOSE_SPARE_BLOCKS, int(od[0]) * 3 // 10))
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
     return max(0, int(share * blocks / (size * GN_PER_PROMPT_BYTE) - 0.05))
+
+
+def turns_deposit(g: dict, model_hash=None) -> Decimal:
+    """Cọc tối thiểu (FLOP) để trả đủ mt_turns() lượt; 0 = không áp (FLOP_DIRECT_MT_MIN_TURNS tắt). SDK ngừng nhận lượt khi cọc còn
+    lại không đủ một lượt nữa: 24/12 5EUSknVn đòi cọc 0,1 nên chỉ chạy 3/10 lượt mà vẫn tốn phí mở như phiên đủ lượt."""
+    if not mt_min_turns():
+        return Decimal(0)
+    saved = g.get("gn_price") if isinstance(g.get("gn_price"), dict) else {}
+    vals = [saved.get(str(model_hash).lower())] if model_hash and str(model_hash).lower() in saved else list(saved.values())
+    try:
+        price = max((Decimal(str(v)) for v in vals), default=Decimal(0))
+    except ArithmeticError:
+        price = Decimal(0)
+    if not (price.is_finite() and price > 0):
+        price = TURN_GN_PRICE
+    size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
+    need = mt_turns() * size * Decimal(str(GN_PER_PROMPT_BYTE)) * price * FUND_MARGIN
+    return need.quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
 def few_turns_block(st: dict, now: int) -> str:
@@ -4357,7 +4398,7 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
                 x.startswith("[fresh-offer] bật trong ") for x in retry):
             log("[direct] ⚠️ bản vá xin lại offer không khớp mã SDK trong image CLI — SDK chỉ xin offer mới một lần")
         if env.get("FLOP_OPEN_ATOMS") and chans and not any(x.startswith("[tip] bật trong ") for x in retry):
-            log("[direct] ⚠️ bản vá tip không khớp mã SDK trong image CLI — kênh mở ở mức miner đòi, KHÔNG có tip")
+            log("[direct] ⚠️ bản vá tip không khớp mã SDK trong image CLI — kênh mở ở mức miner đòi, KHÔNG có phần cọc thêm")
         if env.get("FLOP_OPEN_PRIORITY_ATOMS") and chans and not all(
                 any(x.startswith(k) for x in retry) for k in ("[priority] bật trong ", "[priority] đối soát bật trong ")):
             log("[direct] ⚠️ bản vá phí ưu tiên không khớp mã SDK trong image CLI — mở kênh với phí ưu tiên 0, dễ không vào block")
@@ -5484,7 +5525,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if escrow_by_offer():
         mins = [mstate(m)["offer_min"] for m in miners if offer_min_known(mstate(m), now)]     # chỉ giá trong 24 giờ
         if any(now - int(om[1] or 0) <= OVER_CAP_SEC for om in mins):
-            low = min(Decimal(str(om[0])) for om in mins)
+            low = max(min(Decimal(str(om[0])) for om in mins), turns_deposit(g))
             if avail() is not None and avail() < low:
                 return done("low_balance", reason=low_reason(low))
     own_on = own_select_on()
@@ -6351,6 +6392,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
             tip = Decimal(0)                               # phần cọc thêm cho miner (FLOP_DIRECT_TIP_FLOP)
+            lifted = False                                 # cọc nâng trên mức miner đòi cho đủ số lượt (turns_deposit)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
@@ -6524,6 +6566,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 elif escrow_by_offer() and not cfg.get("escrow_all") and Decimal(esc) > 0:
                     # 22/12: SDK vốn mở kênh ở minEscrow (22/22 kênh đã chốt), MAX_FLOP chỉ để nạp thêm giữa kênh, nhưng sổ
                     # và kiểm số dư lại tính theo MAX_FLOP. Đặt đúng mức miner đòi cho cả ba (offer đòi 0: giữ trần).
+                    need = turns_deposit(g, info["model_hash"])
+                    if Decimal(esc) < need:
+                        if need > Decimal(str(cfg["max_flop"])):
+                            st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="cap below full session")
+                            last = ("no_offer", f"{mt_turns()} lượt cần cọc khoảng {_flop_str(need)} FLOP, trên trần {cfg['max_flop']}")
+                            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]}; thử miner kế tiếp")
+                            continue
+                        log(f"[direct] miner {m['miner'][:8]}… chỉ đòi cọc {esc} FLOP, không đủ trả {mt_turns()} lượt — đặt "
+                            f"{_flop_str(need)} FLOP")
+                        esc, lifted = _flop_str(need), True     # từ đây coi như mức cọc của phiên: kiểm số dư, trần, sổ đều theo nó
                     max_flop, by_offer = esc, True
                     if multiturn_on() and tip_flop() > 0:
                         tip = fit_tip(tip_flop(), Decimal(esc), cfg["max_flop"], avail(), combined_left(),
@@ -6620,7 +6672,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if av is not None and Decimal(max_flop) > av:
                 last = ("low_balance", low_reason(max_flop))
                 # Cọc theo offer: đi tiếp khi biết (24 giờ qua) còn miner nhận mức vừa ví; không ai rẻ hơn thì dừng, khỏi giữ chỗ.
-                fits = by_offer and any(0 < offer_min_known(mstate(x), now) <= av for x in miners)
+                fits = by_offer and any(0 < offer_min_known(mstate(x), now)
+                                         and max(Decimal(str(offer_min_known(mstate(x), now))), turns_deposit(g)) <= av for x in miners)
                 if esc is not None and Decimal(esc) > av and (fits or av >= min_session_flop()):
                     # Chỉ MINER NÀY đòi cọc tối thiểu vượt số khả dụng: miner khác có thể nhận cọc nhỏ hơn.
                     st.update(wait_until=now + 300, wait_why="đòi cọc tối thiểu vượt số khả dụng")
@@ -6723,7 +6776,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     mt_env["FLOP_CATALOG_FILE"] = f"{cli_dir.rstrip('/')}/{catalog_store.FILE}"
                 if open_priority_flop() > 0:
                     mt_env["FLOP_OPEN_PRIORITY_ATOMS"] = str(int(open_priority_flop() * 10 ** 18))
-                if tip > 0:                                # SDK tự mở ở minEscrow: ép mức cọc mở kênh = minEscrow + tip
+                if tip > 0 or lifted:                      # SDK tự mở ở minEscrow: ép mức cọc mở kênh lên max_flop
                     mt_env["FLOP_OPEN_ATOMS"] = str(int(Decimal(max_flop) * 10 ** 18))
                 imp = mt_env.pop("MT_NODE_IMPORT")
                 if imp not in env_run.get("NODE_OPTIONS", ""):

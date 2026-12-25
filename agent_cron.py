@@ -5846,6 +5846,7 @@ def direct_chain_caps(state: dict, now: int, run=None) -> None:
         print(f"[direct] đọc công suất on-chain lỗi ({type(e).__name__}) — không lọc theo công suất lượt này")
         return
     meta, rows = flop_direct.parse_chain_caps(out)
+    flop_direct.note_gn_prices(g, meta)
     if not rows:
         why = meta.get("error") or "không có kết quả"
         print(f"[direct] đọc công suất on-chain: {why} — không lọc theo công suất lượt này")

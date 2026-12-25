@@ -7858,7 +7858,7 @@ def test_multiturn_stops_before_the_sdk_would_need_a_second_channel(monkeypatch,
 
 
 def test_turn_limit_leaves_room_to_settle_inside_the_channel_window(tmp_path):
-    """Miner cần thêm thời gian để chốt: lượt mới chỉ được nhận nếu đủ điều kiện sớm hơn hạn kênh 150 block."""
+    """Miner cần thêm thời gian để chốt: lượt mới chỉ được nhận nếu đủ điều kiện sớm hơn hạn kênh 300 block."""
     import subprocess
     node = _node()
     assert fd._write_sdk_hook(str(tmp_path))
@@ -7866,13 +7866,13 @@ def test_turn_limit_leaves_room_to_settle_inside_the_channel_window(tmp_path):
 const ask = (turns, dur, cap) => globalThis[Symbol.for("flop.tooLong")](
   { channelId: "0x", session: { turnsVerified: () => turns, aggregateGn: () => BigInt(turns) * 1000n } },
   { channel: async () => ({ block: 200n, channel: { snapshotCap: cap, currentCap: cap, maxDuration: dur, authoredOpenedAt: 100n } }) });
-console.log(JSON.stringify([await ask(9, 1200n, 10n), await ask(10, 1200n, 10n), await ask(10, 1200n, 12n),
+console.log(JSON.stringify([await ask(7, 1200n, 10n), await ask(8, 1200n, 10n), await ask(10, 1200n, 13n),
   await ask(10, 3600n, 10n), await ask(2, 300n, 10n), await ask(1, 300n, 10n), await ask(0, 1200n, 1n)]));
 """, encoding="utf-8")
     env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
            "FLOP_SETTLE_UNTIL_MS": str(int((time.time() + 9000) * 1000))}
     r = subprocess.run([node, str(tmp_path / "main.mjs")], env=env, capture_output=True, text=True, timeout=30)
-    # 1050 block dùng được trong 1200: lượt 10 cần 1005 (nhận), lượt 11 cần 1105 (thôi); hạn 300 -> chừa 90 (3/10)
+    # 900 block dùng được trong 1200: lượt 8 cần 805 (nhận), lượt 9 cần 905 (thôi); hạn 300 -> chừa 90 (3/10)
     assert json.loads(r.stdout) == [False, True, False, False, True, False, False], r.stderr
 
 
@@ -7910,6 +7910,64 @@ def test_turns_fit_matches_real_channels(monkeypatch):
     assert fd.mt_min_turns() == 3                                               # không đòi nhiều hơn số lượt tối đa
     monkeypatch.setenv("FLOP_DIRECT_MT_MIN_TURNS", "0")
     assert fd.few_turns_block(st(100), NOW) == ""
+
+
+def test_short_offer_without_time_to_settle_ten_turns_is_skipped(monkeypatch):
+    """24/12: 5CcavRqX (14.509 Gn/block, offer 1200 block) đủ điều kiện ở block 1003 rồi không kịp chốt."""
+    _live_turn_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_MT_MIN_TURNS", "10")
+    st = lambda share, dur: {"ccap": [NOW, 1, 1, 0.5, 3, share], "offer_dur": [dur, NOW]}
+    assert "khoảng 8 lượt, cần ít nhất 10" in fd.few_turns_block(st(14509, 1200), NOW)
+    assert fd.few_turns_block(st(14509, 1800), NOW) == fd.few_turns_block(st(14509, 2400), NOW) == ""
+    assert fd.few_turns_block(st(18810, 1200), NOW) == ""
+    with open(fd.__file__, encoding="utf-8") as f:
+        assert f"3n / 10n : {fd.CLOSE_SPARE_BLOCKS}n;" in f.read()              # SDK vá chừa cùng mức
+
+
+def _fund_run(monkeypatch, ask, g=None, **kw):
+    _live_turn_env(monkeypatch)
+    for k, v in {"MT_MIN_TURNS": "10", "ESCROW_BY_OFFER": "on", "MAX_FLOP": "1.25"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    st, cli, logs = {fd.KEY: dict(g or {})}, LaunchCLI(channels=(CH,), turns=10), []
+    r = step(st, cli, offers=[offer(min_escrow=ask)], prompts=["Q?"], log=logs.append, **kw)
+    s = cli.sessions()
+    return r, st, (s[0] if s else None), logs
+
+
+def test_deposit_is_raised_to_pay_for_all_turns(monkeypatch):
+    """24/12: 5EUSknVn đòi cọc 0,1 FLOP, chỉ trả đủ 3/10 lượt (4,32 triệu Gn x 2e-8 = 0,086)."""
+    r, st, s, logs = _fund_run(monkeypatch, 10 ** 17)
+    assert [s["cmd"][s["cmd"].index(o) + 1] for o in ("--budget-flop", "--max-channel-flop")] == ["0.32", "0.32"]
+    assert s["env"]["FLOP_OPEN_ATOMS"] == "320000000000000000"
+    assert r["escrow"] == "0.32" and float(st[fd.KEY]["day"]["escrow"]) == 0.32
+    assert any("chỉ đòi cọc 0.1 FLOP, không đủ trả 10 lượt — đặt 0.32 FLOP" in x for x in logs), logs
+    r, _, s, logs = _fund_run(monkeypatch, 5 * 10 ** 17)                         # đã đủ: giữ đúng mức miner đòi
+    assert r["escrow"] == "0.5" and "FLOP_OPEN_ATOMS" not in s["env"] and not any("không đủ trả" in x for x in logs)
+    monkeypatch.setenv("FLOP_DIRECT_MT_MIN_TURNS", "0")
+    assert fd.turns_deposit({}) == 0
+
+
+def test_deposit_follows_the_chain_price_and_never_passes_the_cap_or_balance(monkeypatch):
+    g = {}
+    fd.note_gn_prices(g, {"prices": {MH.upper().replace("0X", "0x"): "40000000000", "0xbad": "0", "x": "abc"}})
+    assert list(g["gn_price"]) == [MH.lower()]
+    fd.note_gn_prices(g, {"prices": {}})                                         # lần đọc hỏng: giữ giá đã lưu
+    r, _, s, _ = _fund_run(monkeypatch, 10 ** 17, g)
+    assert r["escrow"] == "0.64" and s
+    r, _, s, logs = _fund_run(monkeypatch, 10 ** 17, {"gn_price": {MH.lower(): "0.0000001"}})
+    assert s is None and any("trên trần 1.25" in x for x in logs), logs           # 1,6 FLOP mới đủ 10 lượt
+    for bad in ("abc", "0", "-1", "nan", None):
+        assert fd.turns_deposit({"gn_price": {MH.lower(): bad}}, MH) == fd.Decimal("0.32"), bad
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    r, _, s, _ = _fund_run(monkeypatch, 10 ** 17, balance_fn=lambda a: 2.2)       # khả dụng 0.2: đủ mức đòi, không đủ 10 lượt
+    assert r["outcome"] == "low_balance" and s is None
+    r, _, s, _ = _fund_run(monkeypatch, 10 ** 17, balance_fn=lambda a: 2.32)
+    assert r["escrow"] == "0.32" and s
+    asked = []
+    g = {"miners": {fd._mkey(MINER): {"offer_min": [0.1, NOW - 60]}}}
+    r, _, s, _ = _fund_run(monkeypatch, 10 ** 17, g, balance_fn=lambda a: 2.2, request_offer_fn=lambda *a: asked.append(a))
+    assert r["outcome"] == "low_balance" and not asked                           # dừng ngay đầu lượt, không dò miner
 
 
 def test_weak_share_miner_is_skipped_before_and_after_the_offer(monkeypatch, three_miners):
