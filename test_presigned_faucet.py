@@ -548,18 +548,18 @@ def test_old_24h_schedule_is_dropped_once_for_refill_rules():
 def test_home_burst_only_in_its_slot_and_retries_at_the_next_slot(monkeypatch):
     monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN")
     calls, st = [], {}
-    # 20:10Z là khung của GitHub: máy nhà không gọi faucet, hẹn đúng đầu khung sau (20:20Z).
-    out = sp.run(_doc(), st, DAY0 + 20 * 3600 + 600, get=lambda u: calls.append(u) or _get(u), post=None,
+    # 20:15Z là khung của GitHub: máy nhà không gọi faucet, hẹn đúng đầu khung sau (20:25Z).
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600 + 900, get=lambda u: calls.append(u) or _get(u), post=None,
                  txs_fn=lambda a: [])
-    assert out == "wait-slot" and not calls and st["next_ts"] == DAY0 + 20 * 3600 + 1200
-    # 20:22Z: đợt chạy, xong trước 20:30Z (khung GitHub), lần sau đúng 20:40Z.
+    assert out == "wait-slot" and not calls and st["next_ts"] == DAY0 + 20 * 3600 + 1500
+    # 20:27Z: đợt chạy, xong trước 20:35Z (khung GitHub), lần sau đúng 20:45Z.
     sent, naps, st = [], [], {}
-    now = DAY0 + 20 * 3600 + 1320
+    now = DAY0 + 20 * 3600 + 1620
     out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy", "queue": "busy"})] * sp.TRIES, sent),
                  txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None)
     assert out == "busy-retry-later" and 120 + sum(naps) <= 600 - fac.SLOT_END_MARGIN_SEC
     assert len(sent) == len(naps) + 1 <= sp.TRIES
-    assert st["next_ts"] == DAY0 + 20 * 3600 + 2400
+    assert st["next_ts"] == DAY0 + 20 * 3600 + 2700
 
 
 def test_ip_lookup_failure_is_retried_before_skipping_the_slot():
@@ -580,7 +580,8 @@ ACCEPT = (202, {"receipt": "secret-rcpt", "retryAfterSeconds": 5}, {})
 NOON = DAY0 + 12 * 3600 + 6 * 60          # 12:06Z: khung 12:05 vừa tới giờ, khung sau 12:25
 
 
-def _w(monkeypatch, c, st, post, is_open=lambda t: True, txs=(), paid=5.0, status=None, logs=None, run_sec=270):
+def _w(monkeypatch, c, st, post, is_open=lambda t: True, txs=(), paid=5.0, status=None, logs=None, run_sec=270, mode="on"):
+    monkeypatch.setenv("FAUCET_WATCH", mode)
     limits = tf._queue_get(c, is_open)
 
     def get(url):
@@ -680,3 +681,53 @@ def test_main_checks_the_pinned_ip_even_when_the_old_schedule_says_wait(tmp_path
     monkeypatch.setenv("FAUCET_WATCH", "off")
     sp.main(["--file", str(f)])
     assert ran == ["watch", "old"]
+
+
+def test_default_mode_and_github_take_turns_15_tries_20s_apart_every_20_minutes(monkeypatch):
+    """Lịch theo yêu cầu 25/12: mỗi bên 20 phút một đợt, mỗi đợt 15 lượt cách nhau 20 giây, hai bên không chồng nhau."""
+    monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_SPREAD_SEC", raising=False)
+    start, runs = DAY0 + 12 * 3600, {}
+    for lane in ("home", "github"):
+        c, st, rec, free = tf._Clock(monkeypatch, start), {}, {}, 0
+        for i in range(24):                                                  # 2 giờ, mỗi 5 phút một lần chạy
+            c.t = start + 300 * i + 40
+            if c.t < free:
+                continue                                                     # lần trước chưa xong: lịch bỏ qua lần này
+            if lane == "home":
+                out = _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="")
+                st = json.loads(json.dumps(st))
+            else:
+                rec, out, _ = tf.fac.run_step(rec, tf.KEY, tf.ADDR, c.t, tf._get(), c.post(BUSY_EDGE), sleep=c.sleep, log=lambda m: None)
+            assert out in ("wait", "wait-slot") or out.endswith("burst15"), out
+            free = c.t
+        t = [x for x, _ in c.sent]
+        bursts = [t[i:i + 15] for i in range(0, len(t), 15)]
+        assert len(bursts) == 6 and all(len(b) == 15 for b in bursts), len(t)
+        assert all(20 <= y - x <= 22 for b in bursts for x, y in zip(b, b[1:]))
+        assert all(1195 <= y[0] - x[0] <= 1205 for x, y in zip(bursts, bursts[1:]))
+        runs[lane] = bursts
+    both = sorted((b[0], b[-1]) for v in runs.values() for b in v)
+    assert all(x[1] + 60 < y[0] for x, y in zip(both, both[1:]))
+
+
+def test_burst_continues_the_nonce_and_receipt_the_queue_watch_left(monkeypatch):
+    c, st = tf._Clock(monkeypatch, NOON), {}
+    _w(monkeypatch, c, st, c.post(BUSY_EDGE))
+    held = st["watch"]["nonce"]
+    c2 = tf._Clock(monkeypatch, NOON + 60)
+    st["watch"]["next_ts"] = 0
+    out = _w(monkeypatch, c2, st, c2.post(BUSY_EDGE), mode="")
+    assert out.endswith("burst15") and {n for _, n in c2.sent} == {held}
+    st["watch"].update(receipt="r", receipt_at=NOON, next_ts=0)
+    c3 = tf._Clock(monkeypatch, NOON + 600)
+    paid = (200, {"status": "finalized", "amount": 10, "txHash": "0x1"}, {})
+    assert _w(monkeypatch, c3, st, c3.post(BUSY_EDGE), mode="", status=lambda u, r: paid) == "claimed-async" and not c3.sent
+
+
+def test_burst_outside_its_window_waits_for_the_next_one_without_asking(monkeypatch):
+    monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
+    c, st = tf._Clock(monkeypatch, DAY0 + 12 * 3600 + 17 * 60), {}
+    assert _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="") == "wait-slot" and not c.sent
+    assert st["next_ts"] == DAY0 + 12 * 3600 + 25 * 60

@@ -38,5 +38,5 @@ $Settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -Multipl
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings `
     -Description "Gửi yêu cầu xin faucet FLOP testnet đã ký sẵn khi tới giờ (không lưu seed)." -Force | Out-Null
 
-Write-Host "Đã đặt lịch '$TaskName': mỗi 5 phút (script canh hàng đợi faucet gần như liên tục), đánh thức máy nếu đang ngủ, chạy bù nếu lỡ giờ."
+Write-Host "Đã đặt lịch '$TaskName': mỗi 5 phút (script tự xin theo đợt 20 phút, so le với GitHub), đánh thức máy nếu đang ngủ, chạy bù nếu lỡ giờ."
 Write-Host "Nhật ký: $Log"

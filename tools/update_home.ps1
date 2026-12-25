@@ -35,7 +35,7 @@ Invoke-WebRequest "https://github.com/NguyenHai1208/agent-flop/archive/refs/head
 Expand-Archive $Zip -DestinationPath $Tmp -Force
 $New = (Get-ChildItem $Tmp -Directory | Select-Object -First 1).FullName
 if (-not (Select-String -Path (Join-Path $New "tools\send_presigned_claim.py") -Encoding UTF8 -Pattern "def run_watch" -Quiet)) {
-    throw "Bản tải về chưa có chức năng canh hàng đợi. Chưa đổi gì."
+    throw "Bản tải về không đúng. Chưa đổi gì."
 }
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 Copy-Item (Join-Path $New "*") $Dir -Recurse -Force

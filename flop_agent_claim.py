@@ -118,14 +118,15 @@ def burst_config() -> tuple:
 
 
 # Lịch xin theo KHUNG GIỜ (13/12): GitHub và máy nhà không xin cùng lúc. Chu kỳ 20 phút tính theo giờ UTC; mỗi bên chỉ
-# BẮT ĐẦU một đợt trong SLOT_START_MIN phút đầu khung của mình và phải XONG trong SLOT_LEN_MIN phút. Mặc định máy nhà
-# khung :00/:20/:40, GitHub khung :10/:30/:50 -> hai đợt nối tiếp, không chồng nhau.
+# BẮT ĐẦU một đợt trong SLOT_START_MIN phút đầu khung của mình và phải XONG trong SLOT_LEN_MIN phút. Mặc định (25/12) máy
+# nhà khung :05/:25/:45 — đúng lúc có chữ ký ký sẵn mới — và GitHub khung :15/:35/:55: không chồng nhau, và nonce của bên xin
+# sau luôn cao hơn bên xin trước (faucet từ chối nonce thấp hơn nonce đã có kết quả cuối).
 SLOT_PERIOD_SEC = 1200
 SLOT_START_MIN = 5
 SLOT_LEN_MIN = 10
 SLOT_END_MARGIN_SEC = 20
-GITHUB_SLOT_OFFSET_MIN = 10
-HOME_SLOT_OFFSET_MIN = 0
+GITHUB_SLOT_OFFSET_MIN = 15
+HOME_SLOT_OFFSET_MIN = 5
 # RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
 # 5 phút xin của mỗi khung. Mỗi lần gửi cách lần trước chừng này giây, nối tiếp qua các lượt 5 phút, xin trong mọi khung giờ.
 # 25/12: mặc định 80 -> 60 s (20 lần / 20 phút) theo yêu cầu, faucet phát lại theo đợt dồn. Dày hơn nữa dễ bị Cloudflare chặn IP
@@ -354,7 +355,7 @@ def _trim(rec: dict) -> dict:
 
 
 def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print,
-             http_status=None, spent_since=None, signer=None, spread=None, run_sec=None):
+             http_status=None, spent_since=None, signer=None, spread=None, run_sec=None, slot_env=None):
     """Một lượt. `http_get(url) -> (status, json|None)`, `http_post(url, body) -> (status, json|None, headers)`.
     `http_status(url, receipt) -> (status, json|None, headers)`: GET trạng thái claim bất đồng bộ với biên nhận ở header
     Authorization (None = không xin bất đồng bộ). `spent_since`: FLOP đã chi (finalized) kể từ lần cấp gần nhất
@@ -363,6 +364,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
     `signer(rec) -> (nonce, chữ ký) | None`: chữ ký KÝ SẴN của máy nhà thay cho khoá ví (rec["nonce"] có thì trả đúng chữ ký đó,
     không thì chữ ký mới hơn rec["last_nonce"]; None = chưa có). `spread` / `run_sec`: thay nhịp env / số giây tối đa của lượt.
+    `slot_env`: (biến môi trường, phút lệch mặc định) của khung giờ khi xin theo đợt; None = khung của GitHub.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
     rec = dict(rec) if isinstance(rec, dict) else {}
     if rec.get("wallet") != address:
@@ -496,7 +498,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if st in (401, 403, 404, 410):
             rec.pop("receipt", None)
             return ("lost", None)
-        if spread and st == 502:
+        if st == 502:
             r = paid_onchain() if rec.get("bad_gateway") and rec.get("nonce") else None
             if r is not None:
                 rec.pop("bad_gateway", None)
@@ -539,11 +541,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             elif r[0] != "lost":
                 return r
 
-    slot = slot_offset("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN) if sleep is not None and not spread else None
+    slot_env = slot_env or ("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN)
+    slot = slot_offset(*slot_env) if sleep is not None and not spread else None
     slot_ok, slot_left, slot_next = slot_info(now_i, slot)
     was_closed = str(rec.get("last_outcome") or "").startswith("faucet-closed")
     if not slot_ok and not was_closed:
-        return rec, "wait-slot", None                  # ngoài khung của GitHub (khung kia là của máy nhà): không gửi
+        return rec, "wait-slot", None                  # ngoài khung của bên này (khung kia là của bên còn lại): không gửi
     try:
         cs, chain = http_get(f"{base}/chain")
         ls, lim = http_get(f"{base}/limits")
@@ -731,11 +734,22 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                         continue
                     return done(f"retry:{st}:{reason}:spread{busy_n}", retry=rest())
                 return done(f"retry:{st}:{reason}:spread{busy_n}", retry=max(spread, wait))
-            if busy_n < tries and (wait is None or wait <= max(pause, BURST_IGNORE_WAIT_SEC)):
+            nap = pause
+            if tries > 1 and st == 502:
+                r = paid_onchain() if rec.get("bad_gateway") and rec.get("nonce") else None
+                if r is not None:
+                    rec.pop("bad_gateway", None)
+                    return r
+                if not second_502("gửi yêu cầu", body or None, hdr):
+                    nap = max(pause, BAD_GATEWAY_SEC)
+            # Đợt phải xong trong khung: tính cả thời gian chờ trả lời, không chỉ các lần nghỉ.
+            fits = max(slept, time.monotonic() - t0) + nap <= slot_left
+            if busy_n < tries and fits and (wait is None or wait <= max(pause, BURST_IGNORE_WAIT_SEC)):
                 keep = "giữ nguyên nonce" if rec.get("nonce") else "nonce mới"
-                log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {pause}s, {keep}")
-                sleep(pause)
-                slept += pause
+                log(f"[claim] [{busy_n}/{tries}] faucet bận ({st} {reason or '-'}) — chờ {nap}s, {keep}"
+                    + busy_detail(body, wait))
+                sleep(nap)
+                slept += nap
                 continue
             if tries > 1:
                 # Hết đợt mà vẫn bận (hoặc faucet hẹn lâu hơn nhịp đợt): đợt sau tính từ ĐẦU đợt này.

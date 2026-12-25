@@ -1,11 +1,14 @@
 """Gửi yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) — chạy theo lịch trên máy nhà. Không cần seed.
 
-CANH HÀNG ĐỢI (mặc định từ 25/12, hàm run_watch): Task Scheduler gọi mỗi 5 phút, mỗi lần chạy ~4,5 phút nên gần như liên tục.
+THEO ĐỢT (mặc định, hàm run_watch với spread=0): mỗi 20 phút một đợt, mỗi đợt 15 lượt cách nhau 20 giây, bắt đầu trong
+:05-:10, :25-:30, :45-:50 UTC — so le với agent GitHub (:15/:35/:55). Lượt 502: hỏi lại sau 60 giây, vẫn 502 thì đổi chữ ký.
+
+CANH HÀNG ĐỢI (FAUCET_WATCH=on): Task Scheduler gọi mỗi 5 phút, mỗi lần chạy ~4,5 phút nên gần như liên tục.
 Ví đã chi đủ kể từ lần nhận trước thì đọc cờ hàng đợi của faucet mỗi 6 giây, mở là gửi ngay, bận thì gửi lại đúng số giây
 faucet hẹn với cùng chữ ký; được nhận thì hỏi biên nhận tới kết quả cuối (cùng mã với agent: flop_agent_claim.run_step).
-Chữ ký mới chỉ có mỗi 20 phút (theo khung đã ký sẵn). Quay lại cách cũ dưới đây: đặt biến môi trường FAUCET_WATCH=off.
+Chữ ký mới chỉ có mỗi 20 phút (theo khung đã ký sẵn).
 
-CÁCH CŨ (hàm run): Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự bỏ qua khi chưa tới giờ):
+CÁCH CŨ TRƯỚC 25/12 (hàm run, FAUCET_WATCH=off): Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự bỏ qua khi chưa tới giờ):
 1. Chưa tới `next_ts` (20 phút sau lần nhận gần nhất, hoặc giờ faucet hẹn) -> thoát ngay, KHÔNG gọi faucet.
 2. Luật cấp lại (11/12): ví vừa nhận faucet (explorer, kể cả agent GitHub nhận) -> chờ 20 phút; sau đó chỉ xin khi ví
    đã tự gửi giao dịch (mở kênh compute) sau khoản đó, tức đã chi; chưa chi thì hẹn 20 phút, thoát.
@@ -65,8 +68,8 @@ TRANSIENT_WAIT = 900
 # Cloudflare 429 và bắt nghỉ 1 giờ. Nhịp này có thể chạm ngưỡng đó; khi bị 429, script GIỮ nonce và nghỉ đúng thời gian
 # chặn (EDGE_LIMIT_WAIT + biên) rồi mới gửi lại — không bao giờ gửi tiếp khi đang bị chặn.
 BUSY_WAIT = 1200
-# Khung giờ của máy nhà (13/12): chỉ BẮT ĐẦU đợt ở phút :00-:05, :20-:25, :40-:45 UTC và xong trước :10/:30/:50 — khung
-# :10/:30/:50 là của agent GitHub, hai bên không xin cùng lúc. Đổi: biến môi trường FAUCET_SLOT_OFFSET_MIN (0-19, "off" tắt).
+# Khung giờ của máy nhà: chỉ BẮT ĐẦU đợt ở phút :05-:10, :25-:30, :45-:50 UTC và xong trước :15/:35/:55 — khung
+# :15/:35/:55 là của agent GitHub, hai bên không xin cùng lúc. Đổi: biến môi trường FAUCET_SLOT_OFFSET_MIN (0-19, "off" tắt).
 SLOT_OFFSET_MIN = fac.HOME_SLOT_OFFSET_MIN
 # Luật faucet 11/12: cấp lại = 2 x số đã chi qua kênh compute (tối thiểu 10, trần 1000/ví/24 giờ), KHÔNG còn chờ 24 giờ:
 # đã chi >= 0.425 FLOP kể từ lần cấp trước là xin lại được. Sau một lần cấp chỉ chờ REFILL_WAIT (đúng nhịp khung ký sẵn
@@ -383,8 +386,10 @@ WATCH_SPREAD_SEC = 60              # nhịp khi không đọc được cờ hàn
 WATCH_SPEND_SEC = 120              # ví chưa chi phần vừa cấp: xem lại sau chừng này
 
 
-def watch_enabled() -> bool:
-    return os.environ.get("FAUCET_WATCH", "").strip().lower() not in ("0", "off", "false", "no")
+def mode() -> str:
+    """FAUCET_WATCH: rỗng = "burst" (theo đợt), on = "watch" (canh hàng đợi liên tục), off = "old" (hàm run trước 25/12)."""
+    v = os.environ.get("FAUCET_WATCH", "").strip().lower()
+    return "old" if v in ("0", "off", "false", "no") else "watch" if v in ("1", "on", "true", "yes") else "burst"
 
 
 def paid_since(address: str, since: int):
@@ -402,17 +407,18 @@ def paid_since(address: str, since: int):
 
 
 def due(state: dict, now: float) -> bool:
-    """Lần chạy này có thể gửi yêu cầu không (quyết định kiểm IP ghim và giữ máy thức). Kiểu canh bỏ qua hẹn của cách cũ."""
-    if not watch_enabled():
+    """Lần chạy này có thể gửi yêu cầu không (quyết định kiểm IP ghim và giữ máy thức). Hai kiểu mới bỏ qua hẹn của cách cũ."""
+    if mode() == "old":
         return now >= int(state.get("next_ts") or 0)
     rec = state.get("watch")
-    return not isinstance(rec, dict) or now >= int(rec.get("next_ts") or 0) - WATCH_SPREAD_SEC
+    return not isinstance(rec, dict) or now >= int(rec.get("next_ts") or 0) - (WATCH_SPREAD_SEC if mode() == "watch" else 0)
 
 
 def run_watch(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs_fn=wallet_txs, sleep=time.sleep,
               log=None, status=http_status, paid_fn=paid_since, run_sec: float = WATCH_RUN_SEC) -> str:
-    """Một lần chạy kiểu canh hàng đợi; bản ghi của run_step nằm trong state["watch"]. Trả kết quả ngắn."""
+    """Một lần chạy kiểu theo đợt hoặc canh hàng đợi (mode()); bản ghi của run_step nằm trong state["watch"]. Trả kết quả ngắn."""
     addr, gen = doc.get("address") or "", str(doc.get("genesis") or "").lower()
+    spread = WATCH_SPREAD_SEC if mode() == "watch" else 0
     if log is None:
         def log(m):
             print(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} {m}")
@@ -466,8 +472,12 @@ def run_watch(doc: dict, state: dict, now: float, *, get=http_get, post=http_pos
     while True:
         spent = time.monotonic() - t0
         rec, out, _ = fac.run_step(rec, None, addr, now + spent, get, post, grants_fn=lambda a: txs_fn(a) or [], sleep=sleep,
-                                   log=log, http_status=status, signer=signer, spread=WATCH_SPREAD_SEC, run_sec=run_sec - spent)
+                                   log=log, http_status=status, signer=signer, spread=spread, run_sec=run_sec - spent,
+                                   slot_env=("FAUCET_SLOT_OFFSET_MIN", SLOT_OFFSET_MIN))
         state["watch"] = rec
+        if out == "wait-slot" and int(rec.get("next_ts") or 0) <= now + spent:
+            slot = fac.slot_offset("FAUCET_SLOT_OFFSET_MIN", SLOT_OFFSET_MIN)
+            rec["next_ts"] = int(now + spent) + fac.slot_info(int(now + spent), slot)[2]      # đầu khung kế tiếp của máy nhà
         if out != "no-signature":
             break
         at = now + time.monotonic() - t0
@@ -736,7 +746,7 @@ def main(argv=None):
             return 0
     awake = _keep_awake(True) if due(state, time.time()) else False
     try:
-        if watch_enabled():
+        if mode() != "old":
             out = run_watch(doc, state, time.time(), run_sec=max(30, WATCH_RUN_SEC - (time.monotonic() - started)))
         else:
             out = run(doc, state, time.time())

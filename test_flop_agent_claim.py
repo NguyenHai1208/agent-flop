@@ -504,7 +504,7 @@ def test_background_claim_error_is_reported_and_does_not_block_the_next_one(monk
 
 
 def test_home_lane_means_github_asks_no_faucet_at_all(monkeypatch, tmp_path):
-    """25/12: chỉ máy nhà xin. Tắt làn agent mà không chặn đường /fund thì faucet_step quay lại gửi yêu cầu kiểu cũ."""
+    """FLOP_FAUCET_GITHUB_LANE=home: chỉ máy nhà xin. Tắt làn agent mà không chặn đường /fund thì faucet_step quay lại gửi yêu cầu kiểu cũ."""
     import re
     def boom(*a, **k):
         raise AssertionError("không được gọi faucet")
@@ -517,7 +517,8 @@ def test_home_lane_means_github_asks_no_faucet_at_all(monkeypatch, tmp_path):
     assert ac.testnet_claim_step(st, KEY, now=NOW) == "off" and ac.claim_bg_start(st, KEY) == "off"
     assert ac.faucet_step(st, KEY, "did:key:x") == "home-lane" and st == {}
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    assert re.findall(r"FLOP_FAUCET_AGENT_CLAIM: (.*)", yml) == ["${{ vars.FLOP_FAUCET_GITHUB_LANE || 'home' }}"]
+    assert re.findall(r"FLOP_FAUCET_AGENT_CLAIM: (.*)", yml) == ["${{ vars.FLOP_FAUCET_GITHUB_LANE || 'on' }}"]
+    assert re.findall(r"FLOP_FAUCET_SPREAD_SEC: (.*)", yml) == ["${{ vars.FLOP_FAUCET_SPREAD_SEC || '0' }}"]   # xin theo đợt
 
 
 def test_old_24h_schedule_is_skipped_once_the_grant_was_spent():
@@ -559,8 +560,9 @@ def test_burst_keeps_going_through_a_short_retry_after():
 
 
 def test_slot_info_github_and_home_windows_never_overlap():
-    base = 1_795_599_600                                   # bội số của 1200 s (đầu khung :00/:20/:40 UTC)
-    assert base % fac.SLOT_PERIOD_SEC == 0
+    assert 1_795_599_600 % fac.SLOT_PERIOD_SEC == 0
+    base = 1_795_599_600 + 300                             # đầu khung máy nhà (:05/:25/:45 UTC)
+    assert (fac.HOME_SLOT_OFFSET_MIN, fac.GITHUB_SLOT_OFFSET_MIN) == (5, 15)
     for sec in range(0, fac.SLOT_PERIOD_SEC, 10):
         home_ok, home_left, _ = fac.slot_info(base + sec, fac.HOME_SLOT_OFFSET_MIN)
         gh_ok, gh_left, _ = fac.slot_info(base + sec, fac.GITHUB_SLOT_OFFSET_MIN)
@@ -569,8 +571,8 @@ def test_slot_info_github_and_home_windows_never_overlap():
             assert sec + home_left <= 600
         if gh_ok:
             assert (sec - 600) + gh_left <= 600
-    assert fac.slot_info(base + 600, 10)[0] and not fac.slot_info(base + 900, 10)[0]
-    assert fac.slot_info(base + 900, 10)[2] == 900         # tới đầu khung kế tiếp (:30)
+    assert fac.slot_info(base + 600, 15)[0] and not fac.slot_info(base + 900, 15)[0]
+    assert fac.slot_info(base + 900, 15)[2] == 900         # tới đầu khung kế tiếp (:35)
     assert fac.slot_info(base + 5, None) == (True, 10 ** 9, 0)
 
 
@@ -591,13 +593,13 @@ def test_slot_offset_env(monkeypatch):
 
 def test_github_burst_only_starts_in_its_slot_and_next_burst_is_the_next_slot(monkeypatch):
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN")
-    base = 1_795_599_600
+    base = 1_795_599_600 + 300
     priv = Ed25519PrivateKey.generate()
     calls, sent = [], []
-    # Phút :05 (khung máy nhà vừa xong): KHÔNG gọi faucet, không đổi hẹn.
+    # Phút :10 (khung máy nhà vừa xong): KHÔNG gọi faucet, không đổi hẹn.
     rec, out, _ = fac.run_step({}, priv, "5Addr", base + 300, _get(calls=calls), _post([], sent), sleep=lambda s: None)
     assert out == "wait-slot" and not calls and not sent and "next_ts" not in rec
-    # Phút :14 (cuối cửa bắt đầu của GitHub): đợt vẫn xong trước :20, đợt sau đúng :30.
+    # Phút :19 (cuối cửa bắt đầu của GitHub): đợt vẫn xong trước :25, đợt sau đúng :35.
     busy = (503, {"error": "busy", "reason": "faucet_busy", "queue": "busy"}, {})
     naps = []
     rec, out, _ = fac.run_step({}, priv, "5Addr", base + 840, _get(), _post([busy] * 30, sent), sleep=naps.append)
@@ -609,20 +611,20 @@ def test_github_burst_only_starts_in_its_slot_and_next_burst_is_the_next_slot(mo
 
 def test_closed_faucet_is_rechecked_every_10_minutes_even_outside_the_slot(monkeypatch):
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
-    base = 1_795_599_600
+    base = 1_795_599_600 + 300
     priv = Ed25519PrivateKey.generate()
     closed = json.loads(json.dumps(LIMITS))
     closed["faucet"]["status"] = "low_balance"
     sent = []
     rec, out, _ = fac.run_step({}, priv, "5Addr", base + 660, _get(limits=closed), _post([], sent), sleep=lambda s: None)
     assert out == "faucet-closed:low_balance" and rec["next_ts"] == base + 660 + 600 and not sent
-    # Phút :21 (khung máy nhà): vẫn đọc /limits vì faucet đang đóng; còn đóng -> hẹn 10 phút nữa.
+    # Phút :26 (khung máy nhà): vẫn đọc /limits vì faucet đang đóng; còn đóng -> hẹn 10 phút nữa.
     calls = []
     rec, out, _ = fac.run_step(rec, priv, "5Addr", base + 1260, _get(limits=closed, calls=calls), _post([], sent),
                                sleep=lambda s: None)
     assert out == "faucet-closed:low_balance" and calls and rec["next_ts"] == base + 1860 and not sent
-    # Phút :31 faucet mở lại, đang trong khung GitHub -> gửi ngay.
-    # Còn nếu mở lại lúc ngoài khung (phút :21) -> không gửi, hẹn đúng đầu khung kế tiếp (:30).
+    # Phút :36 faucet mở lại, đang trong khung GitHub -> gửi ngay.
+    # Còn nếu mở lại lúc ngoài khung (phút :26) -> không gửi, hẹn đúng đầu khung kế tiếp (:35).
     rec = dict(rec, next_ts=base + 2400)
     rec2, out2, _ = fac.run_step(rec, priv, "5Addr", base + 2460, _get(), _post([], sent), sleep=lambda s: None)
     assert out2 == "wait-slot" and not sent and rec2["next_ts"] == base + 3000
@@ -1012,3 +1014,39 @@ def test_an_accepted_claim_whose_transfer_could_not_be_prepared_is_dropped(statu
     rec, out, _ = fac.run_step({"wallet": ADDR, "nonce": str(int(NOW * 1000)), "receipt": "r"}, KEY, ADDR, NOW, _get(),
                                _post([], sent), http_status=lambda u, r: (200, status, {}))
     assert out == "async-transfer-failed" and not sent and rec["nonce"] is None and "receipt" not in rec
+
+
+def test_burst_asks_again_after_60s_on_502_then_changes_the_nonce():
+    """Xin theo đợt vẫn giữ luật 502: lần đầu hỏi lại sau 60 giây cùng nonce, lần thứ hai liền nhau thì nonce mới."""
+    bad, busy = (502, None, {}), (503, {"reason": "faucet_busy", "queue": "busy"}, {})
+    sent, naps, logs = [], [], []
+    ok = (200, {"success": True, "amount": 10, "txHash": "0x9"}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy, bad, bad, ok], sent), sleep=naps.append, log=logs.append)
+    n = [b["nonce"] for _, b in sent]
+    assert out == "claimed" and naps == [20, 60, 20]
+    assert n[0] == n[1] == n[2] and int(n[3]) > int(n[2])
+    assert sum("502 lúc gửi yêu cầu" in x for x in logs) == 2
+
+
+def test_burst_does_not_hold_a_receipt_that_keeps_answering_502():
+    """Biên nhận chỉ trả 502: hai lần liền là bỏ, không giữ chỗ chặn cả làn tới 6 giờ."""
+    busy = (503, {"reason": "faucet_busy", "queue": "busy"}, {})
+    sent, naps = [], []
+    rec = {"wallet": ADDR, "nonce": str(int(NOW * 1000) - 5000), "receipt": "r", "receipt_at": int(NOW) - 5}
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([busy] * 15, sent), sleep=naps.append, log=lambda m: None,
+                               http_status=lambda u, r: (502, None, {}))
+    assert len(sent) == 15 and naps[0] == 60 and "receipt" not in rec and out.endswith("burst15")
+
+
+def test_burst_counts_the_time_spent_waiting_for_answers(monkeypatch):
+    """Faucet trả lời chậm: đợt vẫn phải dừng trong khung của mình, không lấn sang khung của bên kia."""
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    start = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60 + 280
+    c = _Clock(monkeypatch, start)
+    post = c.post((503, {"reason": "faucet_busy", "queue": "busy"}, {}))
+
+    def slow(u, b):
+        c.sleep(15)
+        return post(u, b)
+    _, out, _ = fac.run_step({}, KEY, ADDR, start, _get(), slow, sleep=c.sleep, log=lambda m: None)
+    assert 5 < len(c.sent) < 15 and c.t <= start - 280 + fac.SLOT_LEN_MIN * 60
