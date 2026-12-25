@@ -691,6 +691,86 @@ def test_spread_stops_at_a_grant_and_respects_longer_waits(monkeypatch):
     assert out == "edge-rate-limited:429" and rec["nonce"] and rec["next_ts"] >= int(NOW) + fac.EDGE_LIMIT_WAIT
 
 
+# --- canh hàng đợi (25/12) --------------------------------------------------------------------------------------------
+def _queue_get(c, is_open, seen=None, status=200):
+    """/limits có cờ accepting theo đồng hồ giả; `is_open(t)` -> True / False / None (không có cờ)."""
+    def g(url):
+        if url.endswith("/chain"):
+            return 200, CHAIN
+        if seen is not None:
+            seen.append(c.t)
+        v = is_open(c.t)
+        lim = json.loads(json.dumps(LIMITS))
+        if v is not None:
+            lim["faucet"]["agent"]["queue"] = {"waiting": 0, "capacity": 2800, "accepting": v}
+        return (status if len(seen or []) > 1 else 200), lim
+    return g
+
+
+def _runs(c, get, post, n, rec=None, log=lambda *_: None):
+    base, free, outs, rec = c.t, c.t, [], rec or {}
+    for i in range(n):
+        c.t = max(base + 300 * i, free)
+        rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, get, post, sleep=c.sleep, log=log)
+        rec, free = json.loads(json.dumps(rec)), c.t + 5
+        outs.append(out)
+    return rec, outs
+
+
+def test_a_claim_goes_out_within_seconds_of_the_queue_opening(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    opens = NOW + 100
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    rec, outs = _runs(c, _queue_get(c, lambda t: t >= opens), c.post(ok), 1, {"wallet": ADDR, "posts": [NOW - 30]})
+    assert outs == ["claimed"] and len(c.sent) == 1 and 0 <= c.sent[0][0] - opens <= fac.QUEUE_POLL_SEC
+
+
+def test_a_closed_queue_gets_only_a_rare_probe_and_is_watched_across_runs(monkeypatch):
+    _spread(monkeypatch)
+    c, seen = _Clock(monkeypatch, NOW), []
+    rec, outs = _runs(c, _queue_get(c, lambda t: False, seen), c.post(BUSY), 12)          # 1 giờ đóng
+    ts = [t for t, _ in c.sent]
+    assert 3 <= len(ts) <= 6 and min(b - a for a, b in zip(ts, ts[1:])) >= fac.QUEUE_PROBE_SEC
+    assert "queue-closed" in outs and len(seen) > 300                                       # canh gần như liên tục
+    gaps = [b - a for a, b in zip(seen, seen[1:])]
+    assert max(gaps) <= 75, max(gaps)
+
+
+def test_an_open_but_busy_queue_is_retried_quickly_with_a_cap(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    _runs(c, _queue_get(c, lambda t: True), c.post(BUSY), 8)                              # 40 phút mở mà luôn bận
+    ts = [t for t, _ in c.sent]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    assert min(gaps) >= fac.QUEUE_OPEN_PAUSE_SEC - 1 and max(gaps[:8]) <= 30
+    assert max(sum(1 for x in ts if a <= x < a + 1200) for a in ts) <= 30                   # không bao giờ gõ dồn dập
+    assert min(gaps[fac.QUEUE_QUICK_MAX:]) >= 59
+
+
+def test_an_unreadable_queue_falls_back_to_the_even_pace(monkeypatch):
+    _spread(monkeypatch)
+    c, seen = _Clock(monkeypatch, NOW), []
+    rec, _ = _runs(c, _queue_get(c, lambda t: False, seen, status=429), c.post(BUSY), 1)
+    ts = [t for t, _ in c.sent]
+    assert len(seen) == 2 and rec["queue_off_ts"] >= NOW + fac.QUEUE_OFF_SEC                # bị chặn: thôi đọc cờ
+    assert len(ts) >= 3 and min(b - a for a, b in zip(ts, ts[1:])) >= 59
+    for bad in ({}, {"faucet": None}, {"faucet": {"status": "open", "agent": {"queue": {"accepting": "no"}}}}, [], None):
+        assert fac.queue_open(200, bad) is None
+    lim = {"faucet": {"status": "paused", "agent": {"queue": {"accepting": True}}}}
+    assert fac.queue_open(200, lim) is False and fac.queue_open(503, lim) is None
+
+
+def test_a_network_error_while_spreading_is_retried_soon_with_the_same_nonce(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+
+    def boom():
+        raise TimeoutError
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(boom), sleep=c.sleep)
+    assert out == "error-post:TimeoutError" and rec["nonce"] and rec["next_ts"] <= c.t + fac.SPREAD_ERROR_RETRY + 1
+
+
 def test_spread_off_or_invalid_keeps_the_slot_schedule(monkeypatch):
     for v, want in (("", 0), ("0", 0), ("abc", 0), ("inf", 0), ("-5", 0), ("5", 60), ("80", 80), ("9999", 240)):
         monkeypatch.setenv("FLOP_FAUCET_SPREAD_SEC", v)
