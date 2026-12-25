@@ -119,17 +119,19 @@ GITHUB_SLOT_OFFSET_MIN = 10
 HOME_SLOT_OFFSET_MIN = 0
 # RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
 # 5 phút xin của mỗi khung. Mỗi lần gửi cách lần trước chừng này giây, nối tiếp qua các lượt 5 phút, xin trong mọi khung giờ.
-# 80 s = 15 lần / 20 phút, bằng tổng số lần của lịch khung. Một lượt gửi trong tối đa SPREAD_RUN_SEC để không đè lượt sau.
+# 25/12: mặc định 80 -> 50 s (24 lần / 20 phút) theo yêu cầu, faucet phát lại theo đợt dồn. Dày hơn nữa dễ bị Cloudflare chặn IP
+# (02/12: 20 s liên tục -> 429, chặn 1 giờ) nên không nhận dưới SPREAD_MIN_SEC. Một lượt gửi trong tối đa SPREAD_RUN_SEC để không đè lượt sau.
 SPREAD_RUN_SEC = 240
+SPREAD_MIN_SEC = 50
 
 
 def spread_sec() -> int:
-    """FLOP_FAUCET_SPREAD_SEC: giây giữa hai lần xin khi rải đều (60..240); rỗng / 0 / sai = tắt (xin theo khung)."""
+    """FLOP_FAUCET_SPREAD_SEC: giây giữa hai lần xin khi rải đều (50..240); rỗng / 0 / sai = tắt (xin theo khung)."""
     try:
         v = int(float(os.environ.get("FLOP_FAUCET_SPREAD_SEC", "").strip() or 0))
     except (ValueError, OverflowError):
         return 0
-    return max(60, min(SPREAD_RUN_SEC, v)) if v > 0 else 0
+    return max(SPREAD_MIN_SEC, min(SPREAD_RUN_SEC, v)) if v > 0 else 0
 
 
 def slot_offset(env: str, default: int):
