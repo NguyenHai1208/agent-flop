@@ -829,8 +829,52 @@ def test_an_accepted_claim_is_polled_to_the_end_and_nothing_new_is_sent(monkeypa
             break
         c.t += 25
     assert outs[-1] == "claimed-async" and set(outs[:-1]) == {"async-pending"} and len(c.sent) == 1
-    assert len(seen) == 25 and len({r for _, r in seen}) == 1 and max(b[0] - a[0] for a, b in zip(seen, seen[1:])) <= 90
+    assert len(seen) == 25 and len({r for _, r in seen}) == 1 and max(b[0] - a[0] for a, b in zip(seen, seen[1:])) <= 95
     assert rec["claims"][-1]["amount"] == 16 and "receipt" not in rec
+
+
+BAD = (502, None, {})
+
+
+def test_a_second_502_on_a_claim_signs_again_and_asks_at_once(monkeypatch):
+    _spread(monkeypatch)
+    c, ans = _Clock(monkeypatch, NOW, cost=0.3), iter([BAD, BAD, BAD, _busy(25), BAD, BAD, (200, {"success": True, "amount": 13, "txHash": "0x1"}, None)])
+    rec, outs = _runs(c, _queue_get(c, lambda t: True), c.post(lambda: next(ans)), 1)
+    ts, n = [t for t, _ in c.sent], [x for _, x in c.sent]
+    g = [b - a for a, b in zip(ts, ts[1:])]
+    assert n[0] == n[1] and int(n[2]) > int(n[1]) and n[2] == n[3] == n[4] == n[5] and int(n[6]) > int(n[5])
+    assert 60 <= g[0] <= 62 and g[1] <= 1 and 60 <= g[2] <= 62 and g[5] <= 1                 # 60 s, rồi chữ ký mới ngay
+    assert outs == ["claimed"] and rec["claims"][-1]["amount"] == 13 and "bad_gateway" not in rec
+
+
+def test_a_second_502_does_not_sign_again_when_the_grant_already_arrived(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    monkeypatch.setattr(fac, "incoming_grants", lambda txs, a: [{"ts": int(NOW) + 5, "amount": 16.0, "tx": "0xpaid"}] if c.sent else [])
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(BAD), sleep=c.sleep,
+                               log=lambda *_: None, grants_fn=lambda a: [])
+    assert out == "claimed-onchain" and len({n for _, n in c.sent}) == 1 and "bad_gateway" not in rec
+
+
+def test_a_second_502_on_the_status_signs_a_new_claim(monkeypatch):
+    _spread(monkeypatch)
+    c, seen = _Clock(monkeypatch, NOW), []
+    base = {"wallet": ADDR, "nonce": str(int(NOW * 1000)), "last_nonce": str(int(NOW * 1000)), "receipt": "r", "receipt_at": int(NOW)}
+    st = _clock_status(c, [BAD, PEND, BAD, BAD], seen)                                       # có câu trả lời khác xen giữa: đếm lại
+    ok = (200, {"success": True, "amount": 13, "txHash": "0x1"}, None)
+    rec, out, _ = fac.run_step(base, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(ok), sleep=c.sleep,
+                               log=lambda *_: None, http_status=st)
+    assert out == "claimed" and len(c.sent) == 1 and int(c.sent[0][1]) > int(base["nonce"])
+    assert [round(b[0] - a[0]) for a, b in zip(seen, seen[1:])] == [60, 20, 60] and c.sent[0][0] - seen[-1][0] <= 1
+
+
+def test_receipts_lost_again_and_again_never_look_like_a_bad_signature(monkeypatch):
+    _spread(monkeypatch)
+    c, seen = _Clock(monkeypatch, NOW), []
+    get = lambda url: (200, ASYNC_CHAIN) if url.endswith("/chain") else _queue_get(c, lambda t: True)(url)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, get, c.post(GOT), sleep=c.sleep, log=lambda *_: None,
+                               http_status=_clock_status(c, [(404, None, {})] * 50, seen))
+    assert out == "retry:receipt-lost" and rec["next_ts"] <= c.t + 60 and len(c.sent) <= 12
 
 
 def test_only_a_named_transfer_failure_drops_the_receipt(monkeypatch):

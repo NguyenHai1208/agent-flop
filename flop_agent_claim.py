@@ -64,6 +64,7 @@ EDGE_MARGIN_SEC = 60
 # <receipt>" tới 200 (included / finalized) hoặc 502 (transfer_failed). Biên nhận KHÔNG vào URL, log hay KV công khai.
 STATUS_PATH = "/v1/testnet/agent-claims/status"
 ASYNC_POLLS = 4                    # số lần hỏi trạng thái ngay trong lượt (khi faucet hẹn ngắn)
+BAD_GATEWAY_SEC = 60                # 502 không rõ kết quả: hỏi lại sau chừng này; vẫn 502 -> nonce + chữ ký mới, xin ngay (25/12)
 STATUS_BUSY_SEC = 10                # hỏi trạng thái mà cổng nghẽn / lỗi mạng: hỏi lại sau chừng này giây
 ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
 ASYNC_MAX_AGE = 6 * 3600           # biên nhận treo quá lâu -> bỏ, gửi lại cùng nonce (faucet trả cùng giao dịch)
@@ -357,12 +358,15 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
 
     # Yêu cầu trước CHƯA có kết quả cuối (5xx/mạng, nonce còn giữ): faucet có thể đã chuyển tiền dù trả lỗi.
     # Kiểm on-chain: có khoản người khác chuyển vào ví từ lúc tạo nonce (nonce = mili giây lúc tạo) -> coi là đã nhận.
-    pend = str(rec.get("nonce") or "")
-    if pend:
+    def born_ts():
         try:
-            born = int(pend) // 1000
+            return int(str(rec.get("nonce") or "")) // 1000
         except ValueError:
-            born = None
+            return None
+
+    def paid_onchain():
+        """Khoản đã vào ví từ lúc tạo nonce đang giữ -> kết quả của lượt; không thấy / không đọc được -> None."""
+        born = born_ts()
         if grants_fn is not None and born is not None:
             known = {c.get("tx") for c in rec.get("claims") or [] if isinstance(c, dict)}
             try:
@@ -382,6 +386,13 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 return done("claimed-onchain", retry=REFILL_POLL_SEC,
                             alert=(f"✅ Faucet testnet: phản hồi lỗi nhưng {g['amount']:g} FLOP đã vào ví "
                                    f"{address[:8]}…{address[-4:]} (tx {g['tx'][:18]}…) — ghi nhận; xin lại khi đã chi đủ."))
+        return None
+
+    if rec.get("nonce"):
+        r = paid_onchain()
+        if r is not None:
+            return r
+        born = born_ts()
         if born is not None and now_i - born > NONCE_MAX_AGE:
             rec["nonce"] = None                        # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
             rec.pop("receipt", None)
@@ -398,6 +409,18 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
                                 f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
 
+    def second_502():
+        """502 không kèm lý do. Lần đầu: False (hỏi lại sau BAD_GATEWAY_SEC, giữ nguyên). Lần thứ hai liền nhau: bỏ nonce và
+        biên nhận -> True. Khoản cũ nếu về muộn vẫn được lượt sau ghi nhận qua kiểm on-chain; faucet tự chặn cấp quá mức."""
+        rec["bad_gateway"] = int(rec.get("bad_gateway") or 0) + 1
+        if rec["bad_gateway"] < 2:
+            log(f"[claim] 502 từ cổng — giữ chữ ký, hỏi lại sau {BAD_GATEWAY_SEC}s")
+            return False
+        for k in ("bad_gateway", "nonce", "receipt", "receipt_at", "last_post", "hint"):
+            rec.pop(k, None)
+        log("[claim] vẫn 502 — đổi nonce + chữ ký, xin tiếp ngay")
+        return True
+
     def poll():
         """Hỏi trạng thái claim bất đồng bộ. Trả kết quả cuối của lượt (tuple của done), ("pending", giây chờ) hoặc
         ("lost", None) khi faucet không còn biết biên nhận (gửi lại cùng nonce)."""
@@ -411,6 +434,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         body = body if isinstance(body, dict) else {}
         state_ = str(body.get("status") or "").lower()
         wait = _wait_s(hdr, body)
+        if st != 502:
+            rec.pop("bad_gateway", None)
         if st == 200 and state_ in ("included", "finalized"):
             return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
         if state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
@@ -421,6 +446,14 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             return ("pending", wait if wait is not None else 60)
         if st in (401, 403, 404, 410):
             rec.pop("receipt", None)
+            return ("lost", None)
+        if spread and st == 502:
+            r = paid_onchain() if rec.get("bad_gateway") and rec.get("nonce") else None
+            if r is not None:
+                rec.pop("bad_gateway", None)
+                return r
+            if not second_502():
+                return ("pending", BAD_GATEWAY_SEC)
             return ("lost", None)
         if st >= 500 or st == 429:
             # Cổng nghẽn hoặc 502 không kèm transfer_failed: chưa nói gì về khoản đã giữ chỗ (SDK 0.19 faucet.js) -> GIỮ biên nhận.
@@ -564,6 +597,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         body = body if isinstance(body, dict) else {}
         reason = str(body.get("reason") or "")[:60]
         wait = _wait_s(hdr, body)
+        if st != 502:
+            rec.pop("bad_gateway", None)
         if st == 202 and use_async and body.get("receipt"):
             # Faucet đã giữ chỗ trong sổ: chờ Retry-After rồi hỏi trạng thái (biên nhận chỉ nằm trong state cục bộ).
             rec["receipt"] = str(body["receipt"])[:1024]
@@ -572,6 +607,14 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             r = wait_receipt(wait if wait is not None else 30)
             if r is not None:
                 return r
+            if spread:
+                r = paid_onchain() if rec.get("nonce") else None
+                if r is not None:
+                    return r
+                busy_n += 1
+                if ready():
+                    continue
+                return done("retry:receipt-lost", retry=rest())
             sig_tries += 1                                       # faucet quên biên nhận ngay: gửi lại cùng nonce MỘT lần
             continue
         if st == 200 and body.get("success") is True:
@@ -615,6 +658,13 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             busy_n += 1
             if spread:
                 rec["hint"] = wait
+                if st == 502:
+                    r = paid_onchain() if rec.get("bad_gateway") and rec.get("nonce") else None
+                    if r is not None:
+                        rec.pop("bad_gateway", None)
+                        return r
+                    if not second_502():
+                        rec["hint"] = wait = BAD_GATEWAY_SEC
                 if wait is None or wait <= BURST_IGNORE_WAIT_SEC:
                     log(f"[claim] [{busy_n}] faucet bận ({st} {reason or '-'}), hàng đợi "
                         + {True: "đang mở", False: "đóng", None: "không rõ"}[q["open"]] + busy_detail(body, wait))
