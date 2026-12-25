@@ -4229,6 +4229,7 @@ def mt_min_sec(stop_sec: int = 0) -> int:
     return min(_int_env("FLOP_DIRECT_MT_MIN_SEC", 0, 0, 1800), stop_sec or mt_max_sec())
 
 
+SLOW_STOP_REST_SEC = 6 * 3600       # miner vừa làm phiên phải đóng sớm vì chậm: nghỉ chừng này rồi mới mở lại
 MT_SLOW_MAX_SEC = 200              # một lượt lâu hơn chừng này: đóng kênh ngay (miner tự cắt lượt ở ~240 s)
 
 
@@ -4424,7 +4425,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
     # SDK ghi kênh vào journal TRƯỚC khi ký; bị từ chối ký, hoặc giao dịch mở hỏng trên chain, thì SDK đối chiếu block chốt
     # rồi ghi "closed / never opened": không có kênh nào -> là từ chối, không phải phiên đã mở.
     chans = [c for c in chans or [] if not (str(c.get("state")) == "closed" and c.get("note") == NEVER_OPENED)]
-    turns, tok, err, secs = 0, 0, None, []
+    turns, tok, err, secs, slow = 0, 0, None, [], ""
     for d in _mt_lines(f"{so or ''}\n{se or ''}"):
         if d.get("ev") == "turn":
             tok += int(d.get("completion_tokens") or 0)
@@ -4432,6 +4433,8 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
                 secs.append(round(float(d.get("secs")), 1))
             except (TypeError, ValueError):
                 pass
+        elif d.get("ev") == "stop" and str(d.get("reason") or "").startswith("slow miner"):
+            slow = str(d["reason"])[:120]
         elif d.get("ev") == "done":
             turns, err = int(d.get("turns") or 0), d.get("error")
     if chans:
@@ -4446,6 +4449,8 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["reply"] = f"{turns} turns"
         if secs:
             res["turn_secs"] = secs
+        if slow:
+            res["slow_stop"] = slow
         fs = {str(k).lower(): str(v.get("tx") or "") for k, v in (settled or {}).items()
               if isinstance(v, dict) and v.get("ok") and v.get("tx")}
         if fs:
@@ -6033,6 +6038,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 log(f"[direct] kênh nhiều lượt với miner {m['miner'][:8]}…: {res.get('turns')} lượt, "
                     f"{res.get('completion_tokens')} token, trạng thái {','.join(res.get('states') or [])}"
                     + (f" — lượt hỏng: {te[:600]}" if te else ""))
+                if res.get("slow_stop"):
+                    # Trung bình cả phiên có thể vẫn dưới mức "chậm" (nhiều lượt nhanh, một lượt 218 s) nên phải cho nghỉ riêng. Giờ
+                    # THỰC lúc dừng, không phải `now` (giờ bắt đầu lượt).
+                    st.update(wait_until=now + max(0, int(clock() - t0)) + SLOW_STOP_REST_SEC, wait_why="slow turns")
+                    log(f"[direct] đóng kênh sớm vì miner {m['miner'][:8]}… chậm ({max(res.get('turn_secs') or [0])} s/lượt lâu nhất) — "
+                        f"nghỉ miner này {SLOW_STOP_REST_SEC // 3600}h")
                 low_te = te.lower()
                 why_op = next((x for x in OP_HOLD_ERRORS if x in low_te), "")
                 op = operator_key(m.get("endpoint") or "")

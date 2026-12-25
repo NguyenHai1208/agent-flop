@@ -8167,6 +8167,32 @@ def test_agent_slow_rule_ignores_the_first_turn_and_can_be_off(tmp_path):
     assert L[-1]["turns"] == 4
 
 
+def test_a_session_closed_early_rests_the_slow_miner(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    secs, reasons = [30, 40, 218.4], ["slow miner: turn 3 took 218.4s, closing to get the finished work paid", "time 1200s"]
+    for why in reasons:
+        cli = LaunchCLI(turns=3)
+
+        def runner(cmd, env, t):
+            rc, so, se = cli(cmd, env, t)
+            if "launch" not in cmd:
+                return rc, so, se
+            L = [{"mt": 1, "ev": "turn", "i": i + 1, "completion_tokens": 9, "secs": x} for i, x in enumerate(secs)]
+            L += [{"mt": 1, "ev": "stop", "reason": why}, {"mt": 1, "ev": "done", "turns": 3, "error": None}]
+            return rc, "\n".join(map(json.dumps, L)), se
+        st, logs, slow = {}, [], why == reasons[0]
+        r = step(st, runner, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+        s = mst(st)
+        assert r["outcome"] == "opened" and s["turn_s"] < 120 and not s.get("own_fail")          # trung bình chưa tới mức "chậm"
+        assert (NOW + 6 * 3600 <= s.get("wait_until", 0) <= NOW + 6 * 3600 + 60) is slow
+        assert (s.get("wait_why") == "slow turns") is slow
+        assert any("đóng kênh sớm" in x and "218.4" in x for x in logs) is slow, logs
+        cli2 = LaunchCLI(turns=3)
+        step(st, cli2, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], now=NOW + 5 * 3600, explorer={CH: paid()})
+        assert not (slow and cli2.sessions())                                    # còn nghỉ: không mở lại
+
+
 def test_slow_rule_settings_reach_the_agent(monkeypatch, tmp_path):
     cfg = lambda n: json.loads((tmp_path / "home" / n / "mt.json").read_text())
     fd.mt_prepare(str(tmp_path), "/work", "a", ["q"], 256)
