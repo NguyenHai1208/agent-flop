@@ -797,6 +797,52 @@ def test_a_busy_answer_logs_who_refused_and_the_hint(monkeypatch):
     assert busy[2].endswith("[không rõ nơi]")
 
 
+def _clock_status(c, answers, seen):
+    it = iter(answers)
+
+    def g(url, receipt):
+        seen.append((c.t, receipt))
+        a = next(it)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    return g
+
+
+ASYNC_CHAIN = dict(CHAIN, asyncClaims=True)
+PEND = (202, {"status": "pending"}, {"Retry-After": "20"})
+GOT = (202, {"success": False, "status": "pending", "receipt": "0x" + "a" * 32}, {"Retry-After": "5"})
+
+
+def test_an_accepted_claim_is_polled_to_the_end_and_nothing_new_is_sent(monkeypatch):
+    _spread(monkeypatch)
+    c, seen = _Clock(monkeypatch, NOW), []
+    get = lambda url: (200, ASYNC_CHAIN) if url.endswith("/chain") else _queue_get(c, lambda t: True)(url)
+    bad = [(503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "12"}), (502, None, {}), TimeoutError(), (429, None, {})]
+    final = (200, {"success": True, "status": "finalized", "amount": 16, "txHash": "0xabc"}, {})
+    st = _clock_status(c, [PEND] * 6 + bad + [PEND] * 14 + [final], seen)
+    rec, outs, post = {}, [], c.post(GOT)
+    for _ in range(4):
+        rec, out, _a = fac.run_step(rec, KEY, ADDR, c.t, get, post, sleep=c.sleep, log=lambda *_: None, http_status=st)
+        outs.append(out)
+        if out == "claimed-async":
+            break
+        c.t += 25
+    assert outs[-1] == "claimed-async" and set(outs[:-1]) == {"async-pending"} and len(c.sent) == 1
+    assert len(seen) == 25 and len({r for _, r in seen}) == 1 and max(b[0] - a[0] for a, b in zip(seen, seen[1:])) <= 90
+    assert rec["claims"][-1]["amount"] == 16 and "receipt" not in rec
+
+
+def test_only_a_named_transfer_failure_drops_the_receipt(monkeypatch):
+    _spread(monkeypatch)
+    c = _Clock(monkeypatch, NOW)
+    base = {"wallet": ADDR, "nonce": str(int(NOW * 1000)), "receipt": "r", "receipt_at": int(NOW)}
+    failed = (502, {"success": False, "reason": "transfer_failed"}, {})
+    rec, out, _ = fac.run_step(base, KEY, ADDR, NOW, _get(), c.post(BUSY), sleep=c.sleep, log=lambda *_: None,
+                               http_status=_clock_status(c, [(502, None, {}), failed], []))
+    assert out == "async-transfer-failed" and not c.sent and "receipt" not in rec and rec["nonce"] is None
+
+
 def test_an_unreadable_queue_falls_back_to_the_even_pace(monkeypatch):
     _spread(monkeypatch)
     c, seen = _Clock(monkeypatch, NOW), []

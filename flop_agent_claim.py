@@ -64,6 +64,7 @@ EDGE_MARGIN_SEC = 60
 # <receipt>" tới 200 (included / finalized) hoặc 502 (transfer_failed). Biên nhận KHÔNG vào URL, log hay KV công khai.
 STATUS_PATH = "/v1/testnet/agent-claims/status"
 ASYNC_POLLS = 4                    # số lần hỏi trạng thái ngay trong lượt (khi faucet hẹn ngắn)
+STATUS_BUSY_SEC = 10                # hỏi trạng thái mà cổng nghẽn / lỗi mạng: hỏi lại sau chừng này giây
 ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
 ASYNC_MAX_AGE = 6 * 3600           # biên nhận treo quá lâu -> bỏ, gửi lại cùng nonce (faucet trả cùng giao dịch)
 # LUẬT CẤP LẠI (faucet testnet 11/12): cấp lại = 2 x chi kênh compute đã settle (>= 10 FLOP), trần ví 1000 FLOP / 24 giờ,
@@ -403,13 +404,16 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         try:
             st, body, hdr = http_status(f"{base}{STATUS_PATH}", rec["receipt"])
         except Exception as e:
+            if spread:
+                log(f"[claim] hỏi trạng thái lỗi ({type(e).__name__}) — giữ biên nhận, hỏi lại")
+                return ("pending", STATUS_BUSY_SEC)
             return done(f"error-status:{type(e).__name__}", retry=NETWORK_RETRY)
         body = body if isinstance(body, dict) else {}
         state_ = str(body.get("status") or "").lower()
         wait = _wait_s(hdr, body)
         if st == 200 and state_ in ("included", "finalized"):
             return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
-        if st == 502 or state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
+        if state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
             rec["nonce"] = None                                    # kết quả cuối, chưa trả: nonce mới cao hơn
             rec.pop("receipt", None)
             return done("async-transfer-failed", retry=60)
@@ -418,15 +422,21 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if st in (401, 403, 404, 410):
             rec.pop("receipt", None)
             return ("lost", None)
+        if st >= 500 or st == 429:
+            # Cổng nghẽn hoặc 502 không kèm transfer_failed: chưa nói gì về khoản đã giữ chỗ (SDK 0.19 faucet.js) -> GIỮ biên nhận.
+            return ("pending", min(max(wait or 0, 60 if st == 429 else STATUS_BUSY_SEC), ASYNC_POLL_MAX_SEC))
         return done(f"async-status:{st}:{state_ or '-'}", retry=max(60, wait) if wait is not None else 300)
 
     def wait_receipt(first_wait):
         """Chờ + hỏi trạng thái trong lượt khi faucet hẹn ngắn; không thì hẹn lượt sau."""
-        w = first_wait
-        for _ in range(ASYNC_POLLS if sleep is not None else 0):
-            if w > ASYNC_POLL_MAX_SEC:
+        w, n = first_wait, 0
+        while sleep is not None and w <= ASYNC_POLL_MAX_SEC:
+            w = max(3 if spread else 1, w)
+            # Rải đều: hỏi liên tục tới kết quả cuối, hết giờ của lượt thì lượt sau hỏi tiếp trước khi xin gì mới.
+            if (time.monotonic() - t0 + w > run_left) if spread else n >= ASYNC_POLLS:
                 break
-            sleep(max(1, w))
+            n += 1
+            sleep(w)
             r = poll()
             if r[0] == "lost":
                 return None
