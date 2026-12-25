@@ -200,6 +200,14 @@ def error_detail(body, hdr, receipt=None) -> str:
     return "không phải JSON" + (f" ({src})" if src else "") + ": " + (f"“{txt}”" if txt else "nội dung rỗng")
 
 
+def with_body(status: int, data, headers, text) -> dict:
+    """Header trả lời, kèm đoạn đầu nội dung khi là lỗi 5xx không phải JSON (cho error_detail)."""
+    h = dict(headers)
+    if data is None and status >= 500:
+        h[BODY_KEY] = str(text or "")[:4000]
+    return h
+
+
 def slot_offset(env: str, default: int):
     """Phút lệch của khung (0..19) từ biến môi trường; "off"/"none" = tắt lịch khung (None)."""
     raw = os.environ.get(env, "").strip().lower()
@@ -346,13 +354,15 @@ def _trim(rec: dict) -> dict:
 
 
 def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, grants_fn=None, sleep=None, log=print,
-             http_status=None, spent_since=None):
+             http_status=None, spent_since=None, signer=None, spread=None, run_sec=None):
     """Một lượt. `http_get(url) -> (status, json|None)`, `http_post(url, body) -> (status, json|None, headers)`.
     `http_status(url, receipt) -> (status, json|None, headers)`: GET trạng thái claim bất đồng bộ với biên nhận ở header
     Authorization (None = không xin bất đồng bộ). `spent_since`: FLOP đã chi (finalized) kể từ lần cấp gần nhất
     (`last_ok_ts`), None = không biết -> theo lịch hẹn.
     `grants_fn(address)` -> giao dịch explorer gần đây của ví (None = không kiểm on-chain).
     `sleep(giây)` có -> faucet bận thì xin THEO ĐỢT (burst_config); không có -> một lần gửi mỗi lượt như trước.
+    `signer(rec) -> (nonce, chữ ký) | None`: chữ ký KÝ SẴN của máy nhà thay cho khoá ví (rec["nonce"] có thì trả đúng chữ ký đó,
+    không thì chữ ký mới hơn rec["last_nonce"]; None = chưa có). `spread` / `run_sec`: thay nhịp env / số giây tối đa của lượt.
     Trả (rec mới, outcome, alert|None). Không ném lỗi mạng ra ngoài; rec luôn có `at` (luật blob bền)."""
     rec = dict(rec) if isinstance(rec, dict) else {}
     if rec.get("wallet") != address:
@@ -368,9 +378,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     gate_fresh = now_i - int(rec.get("last_ok_ts") or 0) < SPEND_GATE_MAX_SEC
     if after_grant and spent_since is not None and not spent_ok and not rec.get("receipt") and gate_fresh:
         return rec, "wait", None                       # chưa chi đủ phần cấp trước: faucet sẽ từ chối, khỏi gửi
-    spread = spread_sec() if sleep is not None else 0
+    if spread is None:
+        spread = spread_sec() if sleep is not None else 0
     due_in = int(rec.get("next_ts") or 0) - now_i
-    run_left = SPREAD_RUN_SEC
+    run_left = SPREAD_RUN_SEC if run_sec is None else run_sec
     if due_in > 0 and not (after_grant and spent_ok):
         if due_in > spread:
             return rec, "wait", None
@@ -448,6 +459,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if rec["bad_gateway"] < 2:
             log(f"[claim] 502 lần đầu — giữ chữ ký, hỏi lại sau {BAD_GATEWAY_SEC}s")
             return False
+        if signer is not None and signer({**rec, "nonce": None}) is None:
+            for k in ("bad_gateway", "receipt", "receipt_at"):
+                rec.pop(k, None)
+            log("[claim] vẫn 502 — chưa tới giờ của chữ ký ký sẵn kế tiếp, gửi lại chữ ký cũ")
+            return True
         for k in ("bad_gateway", "nonce", "receipt", "receipt_at", "last_post", "hint"):
             rec.pop(k, None)
         log("[claim] vẫn 502 — đổi nonce + chữ ký, xin tiếp ngay")
@@ -562,7 +578,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     busy_n = slept = 0
     sig_tries = 0
     q = {"open": queue_open(ls, lim) if spread and now_i >= int(rec.get("queue_off_ts") or 0) else None}
-    if q["open"] is not None:
+    if q["open"] is not None and run_sec is None:
         run_left += QUEUE_RUN_SEC - SPREAD_RUN_SEC
 
     def clock():
@@ -609,10 +625,17 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     if spread and not ready():
         return done("queue-closed" if q["open"] is False else "retry:spread0", retry=rest())
     while sig_tries < 2:
-        nonce = str(rec.get("nonce") or "") or _new_nonce(rec, now)
+        if signer is not None:
+            got = signer(rec)
+            if got is None:
+                rec["nonce"] = None
+                return done("no-signature", retry=60)
+            nonce, sig = got
+        else:
+            nonce = str(rec.get("nonce") or "") or _new_nonce(rec, now)
+            sig = sign(wallet_priv, message(gen, address, nonce), wrapped)
         rec["nonce"] = nonce
         rec["last_nonce"] = nonce
-        sig = sign(wallet_priv, message(gen, address, nonce), wrapped)
         try:
             req = {"address": address, "nonce": nonce, "signature": sig}
             if use_async:
@@ -665,6 +688,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                                           f"(tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
         if st == 401 and reason == "claim_signature_invalid":
             rec["nonce"] = None                                  # kết quả cuối -> nonce mới cho lượt sau
+            if signer is not None:
+                return done(f"refused:{st}:{reason}", retry=REFUSE_MIN)
             if not wrapped:
                 wrapped = True                                   # thử MỘT lần bản <Bytes>
                 sig_tries += 1
@@ -697,7 +722,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                     if r is not None:
                         rec.pop("bad_gateway", None)
                         return r
-                    if not second_502("gửi yêu cầu", body, hdr):
+                    if not second_502("gửi yêu cầu", body or None, hdr):
                         rec["hint"] = wait = BAD_GATEWAY_SEC
                 if wait is None or wait <= BURST_IGNORE_WAIT_SEC:
                     log(f"[claim] [{busy_n}] faucet bận ({st} {reason or '-'}), hàng đợi "
@@ -730,6 +755,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             return done("claimed-queued", retry=REFILL_POLL_SEC,
                         alert=f"✅ Faucet testnet: yêu cầu của ví {address[:8]}…{address[-4:]} đã vào hàng cấp "
                               "(grant_pending) — coi là đã nhận, xin lại khi đã chi đủ.")
+        if "nonce" in reason.lower() and st in (400, 409, 422):
+            # Nơi khác (máy nhà / GitHub) đã dùng nonce cao hơn cho cùng ví: ký nonce mới, không nghỉ 6 giờ.
+            return done(f"refused-nonce:{st}:{reason}", retry=60)
         if wait is None and reason == "agent_daily_cap":
             wait = _eligible_wait(body, now_i)
         if reason == "agent_spend_missing":

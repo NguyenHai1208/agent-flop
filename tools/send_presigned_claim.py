@@ -1,6 +1,11 @@
-"""Gửi MỘT yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) khi tới giờ — chạy theo lịch trên máy nhà.
+"""Gửi yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) — chạy theo lịch trên máy nhà. Không cần seed.
 
-Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự bỏ qua khi chưa tới giờ):
+CANH HÀNG ĐỢI (mặc định từ 25/12, hàm run_watch): Task Scheduler gọi mỗi 5 phút, mỗi lần chạy ~4,5 phút nên gần như liên tục.
+Ví đã chi đủ kể từ lần nhận trước thì đọc cờ hàng đợi của faucet mỗi 6 giây, mở là gửi ngay, bận thì gửi lại đúng số giây
+faucet hẹn với cùng chữ ký; được nhận thì hỏi biên nhận tới kết quả cuối (cùng mã với agent: flop_agent_claim.run_step).
+Chữ ký mới chỉ có mỗi 20 phút (theo khung đã ký sẵn). Quay lại cách cũ dưới đây: đặt biến môi trường FAUCET_WATCH=off.
+
+CÁCH CŨ (hàm run): Mỗi lần chạy (Task Scheduler mỗi 5 phút; script tự bỏ qua khi chưa tới giờ):
 1. Chưa tới `next_ts` (20 phút sau lần nhận gần nhất, hoặc giờ faucet hẹn) -> thoát ngay, KHÔNG gọi faucet.
 2. Luật cấp lại (11/12): ví vừa nhận faucet (explorer, kể cả agent GitHub nhận) -> chờ 20 phút; sau đó chỉ xin khi ví
    đã tự gửi giao dịch (mở kênh compute) sau khoản đó, tức đã chi; chưa chi thì hẹn 20 phút, thoát.
@@ -139,7 +144,7 @@ def http_status(url: str, receipt: str):
         data = r.json() if r.content else None
     except ValueError:
         data = None
-    return r.status_code, data, dict(r.headers)
+    return r.status_code, data, fac.with_body(r.status_code, data, r.headers, r.text)
 
 
 def _poll(state: dict, base: str, now: float, status) -> tuple:
@@ -373,6 +378,113 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
     return "busy-retry-later"
 
 
+WATCH_RUN_SEC = 270                # mỗi lần chạy canh tối đa chừng này giây kể từ lúc khởi động: xong trước lần gọi sau (5 phút)
+WATCH_SPREAD_SEC = 60              # nhịp khi không đọc được cờ hàng đợi
+WATCH_SPEND_SEC = 120              # ví chưa chi phần vừa cấp: xem lại sau chừng này
+
+
+def watch_enabled() -> bool:
+    return os.environ.get("FAUCET_WATCH", "").strip().lower() not in ("0", "off", "false", "no")
+
+
+def paid_since(address: str, since: int):
+    """FLOP đã quyết toán (PAID) cho miner từ mốc `since` (giây) theo explorer; None = không đọc được."""
+    try:
+        r = requests.get(f"{EXPLORER}/api/compute-channels", params={"agent": address, "limit": "50"},
+                         headers={"User-Agent": UA}, timeout=20)
+        rows = r.json().get("data") if r.status_code == 200 else None
+        if not isinstance(rows, list):
+            return None
+        return sum(int(c.get("escrow") or 0) for c in rows if isinstance(c, dict) and c.get("paymentStatus") == "PAID"
+                   and fac._same_account(c.get("agent"), address) and int(c.get("updatedAt") or 0) // 1000 > since) / 1e18
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return None
+
+
+def due(state: dict, now: float) -> bool:
+    """Lần chạy này có thể gửi yêu cầu không (quyết định kiểm IP ghim và giữ máy thức). Kiểu canh bỏ qua hẹn của cách cũ."""
+    if not watch_enabled():
+        return now >= int(state.get("next_ts") or 0)
+    rec = state.get("watch")
+    return not isinstance(rec, dict) or now >= int(rec.get("next_ts") or 0) - WATCH_SPREAD_SEC
+
+
+def run_watch(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs_fn=wallet_txs, sleep=time.sleep,
+              log=None, status=http_status, paid_fn=paid_since, run_sec: float = WATCH_RUN_SEC) -> str:
+    """Một lần chạy kiểu canh hàng đợi; bản ghi của run_step nằm trong state["watch"]. Trả kết quả ngắn."""
+    addr, gen = doc.get("address") or "", str(doc.get("genesis") or "").lower()
+    if log is None:
+        def log(m):
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} {m}")
+    if gen != fac.expected_genesis():
+        state["next_ts"] = now + 3600
+        return "chain-mismatch"                       # chữ ký chỉ hợp lệ cho đúng genesis đã ký
+    rec = state.get("watch")
+    if not isinstance(rec, dict) or rec.get("wallet") != addr:
+        # Lần đầu canh: nối tiếp nonce / biên nhận đang dở của cách cũ, không dùng lại nonce đã có kết quả cuối.
+        used = [int(n) for n in state.get("used") or [] if str(n).isdigit()]
+        rec = {"wallet": addr, "nonce": state.get("pending"), "last_ok_ts": int(state.get("last_ok_ts") or 0),
+               "last_nonce": str(max(used)) if used else None}
+        if state.get("receipt") and state.get("pending"):
+            rec.update(receipt=state["receipt"], receipt_at=int(state.get("receipt_at") or now))
+        if str(state.get("last_outcome") or "").startswith("edge-rate"):
+            rec["next_ts"] = int(state.get("next_ts") or 0)              # đang bị chặn IP: vẫn nghỉ hết giờ
+        for k in ("pending", "receipt", "receipt_at"):
+            state.pop(k, None)
+    state["watch"] = rec
+    if not due(state, now):
+        state["next_ts"] = int(rec["next_ts"])
+        return "wait"
+    txs = txs_fn(addr)
+    if txs is not None:
+        known = {c.get("tx") for c in rec.get("claims") or [] if isinstance(c, dict)}
+        for g in sorted(fac.incoming_grants(txs, addr), key=lambda g: g["ts"]):
+            if g["tx"] in known or not fac.MIN_GRANT <= g["amount"] <= fac.MAX_AMOUNT or now - g["ts"] > fac.DAY:
+                continue
+            rec.setdefault("claims", []).append({"ts": g["ts"], "amount": g["amount"], "tx": g["tx"], "tier": "onchain"})
+            if g["ts"] > int(rec.get("last_ok_ts") or 0):
+                log(f"[claim] ví đã nhận {g['amount']:g} FLOP lúc {time.strftime('%H:%M:%SZ', time.gmtime(g['ts']))}")
+                rec["last_ok_ts"], rec["nonce"] = g["ts"], None          # nonce / biên nhận đang dở đã xong
+                rec.pop("receipt", None)
+        last = int(rec.get("last_ok_ts") or 0)
+        if last and not rec.get("receipt"):
+            paid = paid_fn(addr, last)
+            need = fac._num(rec.get("min_refill")) or fac.DEFAULT_MIN_REFILL_SPEND
+            if paid < need if paid is not None else not _spent_since(txs, addr, last):
+                state["next_ts"] = rec["next_ts"] = int(now) + WATCH_SPEND_SEC
+                return "wait-spend"                                      # chưa chi phần vừa cấp: faucet sẽ từ chối
+    if str(rec.get("last_outcome") or "") in fac._CLAIMED:
+        rec["last_outcome"] = "spent"                                    # đã chi đủ: xin được ngay, không chờ hẹn cũ
+        rec["next_ts"] = 0
+    t0 = time.monotonic()
+
+    def signer(r):
+        c = pick(doc, {"pending": r.get("nonce"), "used": [r["last_nonce"]] if r.get("last_nonce") else []},
+                 now + time.monotonic() - t0)
+        return (c["nonce"], c["signature"]) if c else None
+
+    while True:
+        spent = time.monotonic() - t0
+        rec, out, _ = fac.run_step(rec, None, addr, now + spent, get, post, grants_fn=lambda a: txs_fn(a) or [], sleep=sleep,
+                                   log=log, http_status=status, signer=signer, spread=WATCH_SPREAD_SEC, run_sec=run_sec - spent)
+        state["watch"] = rec
+        if out != "no-signature":
+            break
+        at = now + time.monotonic() - t0
+        nxt = min((int(c["not_before"]) for c in doc.get("claims") or [] if int(c.get("not_before") or 0) > at), default=None)
+        if nxt is None:
+            break
+        log(f"[claim] chờ chữ ký kế tiếp lúc {time.strftime('%H:%M:%SZ', time.gmtime(nxt))}")
+        rec["next_ts"] = nxt
+        if nxt - now + 10 > run_sec:
+            break
+        sleep(max(1, nxt - at))
+    state["next_ts"] = int(rec.get("next_ts") or 0)
+    if out == "no-signature" and not any(int(c.get("not_before") or 0) > now for c in doc.get("claims") or []):
+        return "no-signature:file-exhausted"
+    return out
+
+
 IP_SERVICES = ("https://api.ipify.org", "https://api64.ipify.org", "https://ipv4.icanhazip.com")
 
 
@@ -573,6 +685,7 @@ def _keep_awake(on: bool) -> bool:
 
 
 def main(argv=None):
+    started = time.monotonic()
     ap = argparse.ArgumentParser(description="Gửi một yêu cầu faucet đã ký sẵn khi tới giờ.")
     ap.add_argument("--file", default=str(DEFAULT_FILE))
     ap.add_argument("--log", default=None, help="nối nhật ký (stdout + stderr) vào file này — dùng với pythonw.exe "
@@ -613,7 +726,7 @@ def main(argv=None):
         state = {"address": doc.get("address")}      # file chữ ký của ví KHÁC (đã tạo ví mới): hẹn giờ cũ không còn đúng
     _migrate_refill(state)                            # trước kiểm IP: lịch 24 giờ cũ không được làm bỏ qua bước ghim IP
     allow = allowed_ips(ipf)
-    if allow and time.time() >= int(state.get("next_ts") or 0):
+    if allow and due(state, time.time()):
         cur = public_ips_retry()
         if not cur & allow:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime())} sai IP: máy đang ra mạng bằng "
@@ -621,9 +734,12 @@ def main(argv=None):
             state["last_outcome"], state["at"] = "wrong-ip", int(time.time())
             _save(sf, state)
             return 0
-    awake = _keep_awake(True) if time.time() >= int(state.get("next_ts") or 0) else False
+    awake = _keep_awake(True) if due(state, time.time()) else False
     try:
-        out = run(doc, state, time.time())
+        if watch_enabled():
+            out = run_watch(doc, state, time.time(), run_sec=max(30, WATCH_RUN_SEC - (time.monotonic() - started)))
+        else:
+            out = run(doc, state, time.time())
     finally:
         if awake:
             _keep_awake(False)

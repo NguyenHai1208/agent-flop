@@ -56,7 +56,7 @@ def http_post(url, body):
         data = r.json() if r.content else None
     except ValueError:
         data = None
-    return r.status_code, data, dict(r.headers)
+    return r.status_code, data, fac.with_body(r.status_code, data, r.headers, r.text)
 
 
 def read_seed(prompt=getpass.getpass):

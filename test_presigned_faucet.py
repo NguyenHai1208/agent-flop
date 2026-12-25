@@ -279,7 +279,7 @@ def test_sender_drops_old_wallet_schedule_when_file_is_for_a_new_wallet(tmp_path
     sf = tmp_path / "faucet_presigned_state.json"
     sf.write_text(json.dumps({"address": "5OldWallet", "next_ts": 9_999_999_999, "used": ["1"]}), encoding="utf-8")
     seen = {}
-    monkeypatch.setattr(sp, "run", lambda doc, state, now: seen.update(state) or "ok")
+    monkeypatch.setattr(sp, "run_watch", lambda doc, state, now, **kw: seen.update(state) or "ok")
     assert sp.main(["--file", str(f)]) == 0
     assert seen == {"address": ADDR, "refill_rules": 1}
     assert json.loads(sf.read_text(encoding="utf-8"))["address"] == ADDR
@@ -334,7 +334,7 @@ def _setup(tmp_path, ip):
 def test_wrong_ip_sends_nothing_and_keeps_schedule(tmp_path, monkeypatch):
     f = _setup(tmp_path, "203.0.113.7")
     monkeypatch.setattr(sp, "public_ips", lambda get=None: {"198.51.100.9"})
-    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    monkeypatch.setattr(sp, "run_watch", lambda *a, **k: pytest.fail("không được gửi"))
     assert sp.main(["--file", str(f)]) == 0
     st = json.loads((tmp_path / "faucet_presigned_state.json").read_text(encoding="utf-8"))
     assert st["last_outcome"] == "wrong-ip" and "pending" not in st and "next_ts" not in st
@@ -343,13 +343,14 @@ def test_wrong_ip_sends_nothing_and_keeps_schedule(tmp_path, monkeypatch):
 def test_unknown_ip_also_sends_nothing(tmp_path, monkeypatch):
     f = _setup(tmp_path, "203.0.113.7")
     monkeypatch.setattr(sp, "public_ips", lambda get=None: set())
-    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    monkeypatch.setattr(sp, "IP_RETRY_PAUSE_SEC", 0)
+    monkeypatch.setattr(sp, "run_watch", lambda *a, **k: pytest.fail("không được gửi"))
     assert sp.main(["--file", str(f)]) == 0
 
 
 def test_matching_ip_or_no_pin_sends(tmp_path, monkeypatch):
     called = []
-    monkeypatch.setattr(sp, "run", lambda doc, state, now: called.append(1) or "ok")
+    monkeypatch.setattr(sp, "run_watch", lambda doc, state, now, **k: called.append(1) or "ok")
     f = _setup(tmp_path, "203.0.113.7")
     monkeypatch.setattr(sp, "public_ips", lambda get=None: {"203.0.113.7", "2001:db8::1"})
     assert sp.main(["--file", str(f)]) == 0
@@ -361,7 +362,7 @@ def test_matching_ip_or_no_pin_sends(tmp_path, monkeypatch):
 def test_not_due_yet_does_not_look_up_ip(tmp_path, monkeypatch):
     f = _setup(tmp_path, "203.0.113.7")
     (tmp_path / "faucet_presigned_state.json").write_text(
-        json.dumps({"address": ADDR, "next_ts": 9_999_999_999}), encoding="utf-8")
+        json.dumps({"address": ADDR, "watch": {"wallet": ADDR, "next_ts": 9_999_999_999}}), encoding="utf-8")
     monkeypatch.setattr(sp, "public_ips", lambda get=None: pytest.fail("chưa tới giờ thì không hỏi IP"))
     assert sp.main(["--file", str(f)]) == 0
 
@@ -444,7 +445,7 @@ def test_dead_proxy_stops_before_any_faucet_call(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sp, "PROXY_URL", "http://u:secret@203.0.113.10:8080")
     monkeypatch.setattr(sp, "install_proxy", lambda url: None)
     monkeypatch.setattr(sp, "proxy_ip", lambda: (None, "proxy không phản hồi trong 15 giây"))
-    monkeypatch.setattr(sp, "run", lambda *a, **k: pytest.fail("không được gửi"))
+    monkeypatch.setattr(sp, "run_watch", lambda *a, **k: pytest.fail("không được gửi"))
     assert sp.main(["--file", str(f)]) == 2
     out = capsys.readouterr().out
     assert "secret" not in out and "u:***@" in out and not (tmp_path / "faucet_presigned_state.json").exists()
@@ -456,7 +457,7 @@ def test_live_proxy_prints_ip_then_runs(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sp, "PROXY_URL", "http://203.0.113.10:8080")
     monkeypatch.setattr(sp, "install_proxy", lambda url: None)
     monkeypatch.setattr(sp, "proxy_ip", lambda: ("203.0.113.10", None))
-    monkeypatch.setattr(sp, "run", lambda doc, state, now: "ok")
+    monkeypatch.setattr(sp, "run_watch", lambda doc, state, now, **k: "ok")
     assert sp.main(["--file", str(f)]) == 0
     assert "IP đang dùng: 203.0.113.10" in capsys.readouterr().out
 
@@ -568,3 +569,114 @@ def test_ip_lookup_failure_is_retried_before_skipping_the_slot():
     naps = []
     assert sp.public_ips_retry(get_ips=lambda: set(), sleep=naps.append, log=lambda m: None) == set()
     assert len(naps) == sp.IP_RETRY_TRIES - 1
+
+
+# --- canh hàng đợi (25/12) ---------------------------------------------------------------------------------------
+
+import test_flop_agent_claim as tf  # noqa: E402
+
+BUSY_EDGE = (503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 25}, {})
+ACCEPT = (202, {"receipt": "secret-rcpt", "retryAfterSeconds": 5}, {})
+NOON = DAY0 + 12 * 3600 + 6 * 60          # 12:06Z: khung 12:05 vừa tới giờ, khung sau 12:25
+
+
+def _w(monkeypatch, c, st, post, is_open=lambda t: True, txs=(), paid=5.0, status=None, logs=None, run_sec=270):
+    limits = tf._queue_get(c, is_open)
+
+    def get(url):
+        code, data = limits(url)
+        return code, ({**data, "asyncClaims": True} if url.endswith("/chain") else data)
+    return sp.run_watch(_doc(), st, c.t, get=get, post=post, txs_fn=lambda a: list(txs), sleep=c.sleep,
+                        log=(logs if logs is not None else []).append, status=status or (lambda u, r: (503, {}, {})), paid_fn=lambda a, s: paid, run_sec=run_sec)
+
+
+def test_watch_sends_the_presigned_signature_when_the_queue_opens_and_retries_at_the_faucets_hint(monkeypatch):
+    c = tf._Clock(monkeypatch, NOON)
+    bodies, inner = [], c.post(BUSY_EDGE)
+    out = _w(monkeypatch, c, st := {}, lambda u, b: bodies.append(b) or inner(u, b), lambda t: t >= NOON + 100)
+    want = max((x for x in _doc()["claims"] if x["not_before"] <= NOON), key=lambda x: x["not_before"])
+    assert out.startswith("retry:503") and 0 <= c.sent[0][0] - (NOON + 100) <= 7       # gửi trong vài giây sau khi mở
+    assert {(b["nonce"], b["signature"]) for b in bodies} == {(want["nonce"], want["signature"])}   # bận: giữ chữ ký
+    assert all(b["async"] is True for b in bodies) and len(bodies) >= 4
+    assert all(25 <= b[0] - a[0] <= 40 for a, b in zip(c.sent, c.sent[1:]))
+    assert c.t - NOON <= 275 and st["watch"]["nonce"] == want["nonce"]                 # xong trước lần gọi 5 phút sau
+
+
+def test_watch_follows_the_receipt_to_the_grant_then_waits_until_it_is_spent(monkeypatch):
+    c, st, logs, seen = tf._Clock(monkeypatch, NOON), {}, [], []
+    answers = iter([(202, {"status": "pending", "retryAfterSeconds": 10}, {}),
+                    (200, {"status": "finalized", "amount": 13, "txHash": "0xpaid"}, {})])
+    out = _w(monkeypatch, c, st, c.post(ACCEPT), status=lambda u, r: seen.append(r) or next(answers), logs=logs)
+    assert out == "claimed-async" and seen == ["secret-rcpt"] * 2 and len(c.sent) == 1
+    assert "secret-rcpt" not in " ".join(logs) and not st["watch"].get("nonce")
+    c.t = NOON + 600
+    assert _w(monkeypatch, c, st, c.post(BUSY_EDGE), paid=0.2) == "wait-spend" and len(c.sent) == 1
+    c.t = NOON + 1200                                                                  # đã chi đủ, có chữ ký 12:25
+    assert _w(monkeypatch, c, st, c.post(BUSY_EDGE), paid=1.0).startswith("retry:503")
+    assert int(c.sent[-1][1]) > int(c.sent[0][1])
+
+
+def test_watch_second_502_uses_a_newer_signature_only_when_one_is_due(monkeypatch):
+    bad = (502, None, {fac.BODY_KEY: "error code: 502 upstream"})
+    c, st, logs = tf._Clock(monkeypatch, NOON), {}, []
+    _w(monkeypatch, c, st, c.post(bad), logs=logs)
+    assert len({n for _, n in c.sent}) == 1 and any("chữ ký ký sẵn kế tiếp" in x for x in logs)
+    assert any("upstream" in x for x in logs)
+    c.t = NOON + 20 * 60
+    _w(monkeypatch, c, st, c.post(bad))
+    assert int(c.sent[-1][1]) == (DAY0 + 12 * 3600 + 25 * 60) * 1000                   # không dùng trước giờ của chữ ký
+
+
+def test_watch_waits_for_the_next_signature_when_the_faucet_burned_this_one(monkeypatch):
+    dead = (503, {"reason": "faucet_busy", "retryAfterSeconds": 10}, {})
+    c, st = tf._Clock(monkeypatch, NOON), {}
+    assert _w(monkeypatch, c, st, c.post(dead)) == "no-signature" and len(c.sent) == 1
+    assert st["watch"]["next_ts"] == DAY0 + 12 * 3600 + 25 * 60
+    c.t = NOON + 300
+    assert _w(monkeypatch, c, st, c.post(dead)) == "wait"
+    c.t = DAY0 + 12 * 3600 + 24 * 60 + 30                                              # chữ ký tới giờ ngay trong lần chạy
+    _w(monkeypatch, c, st, c.post(BUSY_EDGE))
+    assert c.sent[1][0] >= DAY0 + 12 * 3600 + 25 * 60 and c.sent[1][1] != c.sent[0][1]
+
+
+def test_watch_takes_over_the_old_state_and_never_reuses_a_finished_nonce(monkeypatch):
+    first = str((DAY0 + 12 * 3600 + 5 * 60) * 1000)
+    c, st = tf._Clock(monkeypatch, NOON), {"pending": first, "used": [str(int(first) - 1200_000)], "next_ts": NOON + 900}
+    _w(monkeypatch, c, st, c.post(BUSY_EDGE))
+    assert {n for _, n in c.sent} == {first} and "pending" not in st                   # không chờ hẹn 20 phút của cách cũ
+    c2 = tf._Clock(monkeypatch, NOON)
+    assert _w(monkeypatch, c2, {"used": [first]}, c2.post(BUSY_EDGE)) == "no-signature" and not c2.sent
+    c3 = tf._Clock(monkeypatch, NOON)
+    st3 = {"next_ts": NOON + 900, "last_outcome": "edge-rate-limited:429"}
+    assert _w(monkeypatch, c3, st3, c3.post(BUSY_EDGE)) == "wait" and not c3.sent      # IP đang bị chặn: vẫn nghỉ
+
+
+def test_watch_notices_a_grant_won_elsewhere_and_a_too_low_nonce(monkeypatch):
+    grant = {"success": True, "sender": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw", "section": "balances",
+             "method": "transferKeepAlive", "params": [ADDR, "13000000000000000000"], "timestamp": (NOON - 60) * 1000, "hash": "0xg"}
+    c = tf._Clock(monkeypatch, NOON)
+    st = {"watch": {"wallet": ADDR, "nonce": "1", "receipt": "r", "last_ok_ts": NOON - 9000}}
+    assert _w(monkeypatch, c, st, c.post(BUSY_EDGE), txs=[grant], paid=0.0) == "wait-spend" and not c.sent
+    assert st["watch"]["last_ok_ts"] == NOON - 60 and "receipt" not in st["watch"]
+    low = (409, {"reason": "nonce_too_low", "error": "nonce"}, {})
+    c = tf._Clock(monkeypatch, NOON)
+    out = _w(monkeypatch, c, st := {}, c.post(low))
+    assert out == "refused-nonce:409:nonce_too_low" and st["watch"]["next_ts"] - c.t <= 61
+
+
+def test_main_checks_the_pinned_ip_even_when_the_old_schedule_says_wait(tmp_path, monkeypatch):
+    f = tmp_path / "faucet_presigned.json"
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    (tmp_path / "allowed_ip.txt").write_text("1.2.3.4\n", encoding="utf-8")
+    sf = tmp_path / "faucet_presigned_state.json"
+    sf.write_text(json.dumps({"address": ADDR, "refill_rules": 1, "next_ts": 9_999_999_999}), encoding="utf-8")
+    monkeypatch.setattr(sp, "public_ips_retry", lambda: {"5.6.7.8"})
+    ran = []
+    monkeypatch.setattr(sp, "run_watch", lambda *a, **k: ran.append("watch") or "ok")
+    monkeypatch.setattr(sp, "run", lambda *a, **k: ran.append("old") or "ok")
+    assert sp.main(["--file", str(f)]) == 0 and not ran
+    (tmp_path / "allowed_ip.txt").unlink()
+    sp.main(["--file", str(f)])
+    monkeypatch.setenv("FAUCET_WATCH", "off")
+    sp.main(["--file", str(f)])
+    assert ran == ["watch", "old"]
