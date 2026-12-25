@@ -621,9 +621,9 @@ jobs:
           # Faucet bận: xin THEO ĐỢT — tối đa 15 lần cách 20 s, cùng nonce, chỉ bắt đầu ở :10-:15/:30-:35/:50-:55 UTC
           # (khung :00/:20/:40 là của máy nhà; FLOP_FAUCET_SLOT_OFFSET_MIN đổi phút lệch, "off" tắt). Vẫn bận: khung sau
           # (nghỉ ~20 phút). Nhịp đã đo; dày hơn thì Cloudflare chặn IP 1 giờ. Code kẹp: <= 20 lần, >= 10 s, >= 15 phút.
-          # RẢI ĐỀU (mặc định 80 s): thay lịch khung ở trên — mỗi lần xin cách nhau chừng này giây, cả giờ, kể cả khung máy nhà;
-          # tổng số lần vẫn ~15 / 20 phút. Đặt 0 để quay lại xin theo khung.
-          FLOP_FAUCET_SPREAD_SEC: ${{ vars.FLOP_FAUCET_SPREAD_SEC || '80' }}
+          # RẢI ĐỀU (mặc định 60 s, không dưới 60): thay lịch khung ở trên — mỗi lần xin cách nhau chừng này giây, cả giờ, kể cả khung máy nhà;
+          # ~20 lần / 20 phút. Đặt 0 để quay lại xin theo khung.
+          FLOP_FAUCET_SPREAD_SEC: ${{ vars.FLOP_FAUCET_SPREAD_SEC || '60' }}
           FLOP_FAUCET_BURST_TRIES: ${{ vars.FLOP_FAUCET_BURST_TRIES }}
           FLOP_FAUCET_BURST_PAUSE_SEC: ${{ vars.FLOP_FAUCET_BURST_PAUSE_SEC }}
           FLOP_FAUCET_SLOT_OFFSET_MIN: ${{ vars.FLOP_FAUCET_SLOT_OFFSET_MIN }}

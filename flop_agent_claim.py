@@ -119,7 +119,8 @@ GITHUB_SLOT_OFFSET_MIN = 10
 HOME_SLOT_OFFSET_MIN = 0
 # RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
 # 5 phút xin của mỗi khung. Mỗi lần gửi cách lần trước chừng này giây, nối tiếp qua các lượt 5 phút, xin trong mọi khung giờ.
-# 80 s = 15 lần / 20 phút, bằng tổng số lần của lịch khung. Một lượt gửi trong tối đa SPREAD_RUN_SEC để không đè lượt sau.
+# 25/12: mặc định 80 -> 60 s (20 lần / 20 phút) theo yêu cầu, faucet phát lại theo đợt dồn. Dày hơn nữa dễ bị Cloudflare chặn IP
+# (02/12: 20 s liên tục -> 429, chặn 1 giờ) nên không nhận dưới 60 s. Một lượt gửi trong tối đa SPREAD_RUN_SEC để không đè lượt sau.
 SPREAD_RUN_SEC = 240
 
 

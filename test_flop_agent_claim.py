@@ -646,7 +646,7 @@ class _Clock:
         return p
 
 
-def _spread(monkeypatch, v="80"):
+def _spread(monkeypatch, v="60"):
     monkeypatch.setenv("FLOP_FAUCET_SPREAD_SEC", v)
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
 
@@ -666,8 +666,8 @@ def test_spread_keeps_one_even_pace_across_runs_in_every_slot(monkeypatch, cost)
         free = c.t + 5
     ts = [t for t, _ in c.sent]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    assert min(gaps) >= 79 and max(gaps) <= 150, gaps                       # không dồn, không có khoảng trống dài
-    assert 70 <= len(ts) <= 90                                              # lịch khung cũ: 6 đợt x 15 = 90 lần
+    assert min(gaps) >= 59 and max(gaps) <= 150, gaps                       # không dồn, không có khoảng trống dài
+    assert 90 <= len(ts) <= 121, len(ts)                                    # 2 giờ / 60 s = 120 lần
     assert {int(t % 1200) // 300 for t in ts} == {0, 1, 2, 3}               # có xin ở mọi phần của chu kỳ 20 phút
     assert len({n for _, n in c.sent}) == 1                                 # bận ở edge: giữ nguyên nonce
 
