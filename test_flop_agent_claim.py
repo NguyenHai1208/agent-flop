@@ -868,6 +868,55 @@ def test_a_second_502_on_the_status_signs_a_new_claim(monkeypatch):
     assert [round(b[0] - a[0]) for a, b in zip(seen, seen[1:])] == [60, 20, 60] and c.sent[0][0] - seen[-1][0] <= 1
 
 
+def test_a_502_logs_who_answered_without_leaking_the_receipt(monkeypatch):
+    """25/12 09:12Z: đã được nhận rồi gặp 502 hai lần, log không cho biết do cổng hay do faucet. Log repo công khai."""
+    _spread(monkeypatch)
+    c, logs, secret = _Clock(monkeypatch, NOW), [], "0x" + "c" * 32
+    html = (502, None, {"Server": "cloudflare", "Content-Type": "text/html; charset=UTF-8",
+                        fac.BODY_KEY: f"<html><style>p{{x}}</style><title>502 Bad gateway</title> ray {secret} {'k' * 60}</html>"})
+    js = (502, {"error": f"upstream timeout for {secret}", "status": "unknown", "receipt": secret}, {})
+    base = {"wallet": ADDR, "nonce": str(int(NOW * 1000)), "last_nonce": str(int(NOW * 1000)), "receipt": secret, "receipt_at": int(NOW)}
+    ok = (200, {"success": True, "amount": 13, "txHash": "0x1"}, None)
+    fac.run_step(base, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(ok), sleep=c.sleep, log=logs.append,
+                 http_status=_clock_status(c, [html, js], []))
+    txt = "\n".join(logs)
+    assert "502 lúc hỏi trạng thái — không phải JSON (cloudflare, text/html; charset=UTF-8): “502 Bad gateway ray *** …”" in txt
+    assert "JSON: status=unknown, “upstream timeout for ***”" in txt and "đổi nonce" in txt
+    assert secret not in txt and "k" * 24 not in txt and "p{x}" not in txt
+
+
+def test_accepted_and_failed_transfers_are_logged(monkeypatch):
+    _spread(monkeypatch)
+    c, logs, tx = _Clock(monkeypatch, NOW), [], "0x" + "d" * 64
+    get = lambda url: (200, ASYNC_CHAIN) if url.endswith("/chain") else _queue_get(c, lambda t: True)(url)
+    st = _clock_status(c, [(502, {"reason": "transfer_failed", "txHash": tx}, {})], [])
+    _, out, _ = fac.run_step({}, KEY, ADDR, NOW, get, c.post(GOT), sleep=c.sleep, log=logs.append, http_status=st)
+    txt = "\n".join(logs)
+    assert out == "async-transfer-failed" and "ĐÃ NHẬN yêu cầu" in txt and GOT[1]["receipt"] not in txt
+    assert "chuyển tiền thất bại (HTTP 502) — JSON: reason=transfer_failed, tx=" + tx in txt
+    assert fac.error_detail(None, None) == "không phải JSON: nội dung rỗng" and fac.error_detail({"x": 1}, {}) == "JSON: trường x"
+
+
+def test_the_http_layer_keeps_the_text_of_a_non_json_5xx(monkeypatch):
+    import agent_cron as ac
+
+    class R:
+        def __init__(self, code, text, js=None):
+            self.status_code, self.text, self.content, self.headers, self._js = code, text, text.encode(), {"Server": "cf"}, js
+
+        def json(self):
+            if self._js is None:
+                raise ValueError("no json")
+            return self._js
+    assert ac.CLAIM_BODY_KEY == fac.BODY_KEY
+    for r, want in ((R(502, "<h1>Bad gateway</h1>"), "<h1>Bad gateway</h1>"), (R(502, '{"a":1}', {"a": 1}), None), (R(404, "nope"), None),
+                    (R(502, ""), "")):
+        monkeypatch.setattr(ac.requests, "get", lambda *a, **k: r)
+        monkeypatch.setattr(ac.requests, "post", lambda *a, **k: r)
+        for st, body, h in (ac._claim_http_status("u", "r"), ac._claim_http_post("u", {})):
+            assert st == r.status_code and h["Server"] == "cf" and h.get(fac.BODY_KEY) == want
+
+
 def test_receipts_lost_again_and_again_never_look_like_a_bad_signature(monkeypatch):
     _spread(monkeypatch)
     c, seen = _Clock(monkeypatch, NOW), []

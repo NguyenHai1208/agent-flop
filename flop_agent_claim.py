@@ -169,6 +169,32 @@ def busy_detail(body, wait) -> str:
     return f" [{where}" + (f", hẹn {wait:g}s" if wait is not None else "") + (f", “{msg}”" if msg else "") + "]"
 
 
+BODY_KEY = "x-bot-body"            # agent_cron để nội dung không phải JSON của trả lời 5xx ở đây
+
+
+def error_detail(body, hdr, receipt=None) -> str:
+    """Nội dung trả lời lỗi cho log CÔNG KHAI: chỉ các trường đã biết, che biên nhận và mọi chuỗi dài lạ."""
+    def clean(x, n=140):
+        s = str(x if x is not None else "")
+        if receipt:
+            s = s.replace(str(receipt), "***")
+        s = re.sub(r"[A-Za-z0-9_+/=.-]{24,}", "…", re.sub(r"[^\x20-\x7e]", " ", s))
+        return " ".join(s.split())[:n]
+    h = {str(k).lower(): v for k, v in hdr.items()} if isinstance(hdr, dict) else {}
+    if isinstance(body, dict):
+        out = [f"{k}={clean(body[k], 40)}" for k in ("status", "reason", "queue", "action") if body.get(k) not in (None, "")]
+        tx = str(body.get("txHash") or "")
+        if re.fullmatch(r"0x[0-9a-fA-F]{64}", tx) and tx != receipt:
+            out.append(f"tx={tx}")
+        msg = clean(body.get("error") or body.get("message"))
+        out += [f"“{msg}”"] if msg else []
+        return "JSON: " + (", ".join(out) or "trường " + ",".join(clean(k, 20) for k in list(body)[:8]))
+    raw = str(h.get(BODY_KEY) or "")
+    txt = clean(re.sub(r"<[^>]*>", " ", re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", raw)))
+    src = ", ".join(clean(h[k], 40) for k in ("server", "content-type") if h.get(k))
+    return "không phải JSON" + (f" ({src})" if src else "") + ": " + (f"“{txt}”" if txt else "nội dung rỗng")
+
+
 def slot_offset(env: str, default: int):
     """Phút lệch của khung (0..19) từ biến môi trường; "off"/"none" = tắt lịch khung (None)."""
     raw = os.environ.get(env, "").strip().lower()
@@ -409,12 +435,13 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
                                 f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
 
-    def second_502():
+    def second_502(where, body, hdr):
         """502 không kèm lý do. Lần đầu: False (hỏi lại sau BAD_GATEWAY_SEC, giữ nguyên). Lần thứ hai liền nhau: bỏ nonce và
         biên nhận -> True. Khoản cũ nếu về muộn vẫn được lượt sau ghi nhận qua kiểm on-chain; faucet tự chặn cấp quá mức."""
+        log(f"[claim] 502 lúc {where} — {error_detail(body, hdr, rec.get('receipt'))}")
         rec["bad_gateway"] = int(rec.get("bad_gateway") or 0) + 1
         if rec["bad_gateway"] < 2:
-            log(f"[claim] 502 từ cổng — giữ chữ ký, hỏi lại sau {BAD_GATEWAY_SEC}s")
+            log(f"[claim] 502 lần đầu — giữ chữ ký, hỏi lại sau {BAD_GATEWAY_SEC}s")
             return False
         for k in ("bad_gateway", "nonce", "receipt", "receipt_at", "last_post", "hint"):
             rec.pop(k, None)
@@ -431,7 +458,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 log(f"[claim] hỏi trạng thái lỗi ({type(e).__name__}) — giữ biên nhận, hỏi lại")
                 return ("pending", STATUS_BUSY_SEC)
             return done(f"error-status:{type(e).__name__}", retry=NETWORK_RETRY)
-        body = body if isinstance(body, dict) else {}
+        raw, body = body, body if isinstance(body, dict) else {}
         state_ = str(body.get("status") or "").lower()
         wait = _wait_s(hdr, body)
         if st != 502:
@@ -439,6 +466,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if st == 200 and state_ in ("included", "finalized"):
             return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
         if state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
+            log(f"[claim] faucet báo chuyển tiền thất bại (HTTP {st}) — {error_detail(raw, hdr, rec.get('receipt'))}")
             rec["nonce"] = None                                    # kết quả cuối, chưa trả: nonce mới cao hơn
             rec.pop("receipt", None)
             return done("async-transfer-failed", retry=60)
@@ -452,7 +480,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             if r is not None:
                 rec.pop("bad_gateway", None)
                 return r
-            if not second_502():
+            if not second_502("hỏi trạng thái", raw, hdr):
                 return ("pending", BAD_GATEWAY_SEC)
             return ("lost", None)
         if st >= 500 or st == 429:
@@ -601,6 +629,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec.pop("bad_gateway", None)
         if st == 202 and use_async and body.get("receipt"):
             # Faucet đã giữ chỗ trong sổ: chờ Retry-After rồi hỏi trạng thái (biên nhận chỉ nằm trong state cục bộ).
+            log("[claim] faucet ĐÃ NHẬN yêu cầu, chờ trả tiền" + (f" (hẹn {wait:g}s)" if wait is not None else ""))
             rec["receipt"] = str(body["receipt"])[:1024]
             rec["receipt_at"] = now_i
             rec["variant"] = "wrapped" if wrapped else "raw"
@@ -663,7 +692,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                     if r is not None:
                         rec.pop("bad_gateway", None)
                         return r
-                    if not second_502():
+                    if not second_502("gửi yêu cầu", body, hdr):
                         rec["hint"] = wait = BAD_GATEWAY_SEC
                 if wait is None or wait <= BURST_IGNORE_WAIT_SEC:
                     log(f"[claim] [{busy_n}] faucet bận ({st} {reason or '-'}), hàng đợi "

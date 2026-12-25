@@ -3764,6 +3764,9 @@ def _faucet_claim_fn(req: dict) -> dict:
     return out
 
 
+CLAIM_BODY_KEY = "x-bot-body"      # khoá nội bộ trong dict header, trùng flop_agent_claim.BODY_KEY
+
+
 def _claim_http_get(url):
     r = requests.get(url, headers={"User-Agent": UA}, timeout=15)
     try:
@@ -3772,13 +3775,21 @@ def _claim_http_get(url):
         return r.status_code, None
 
 
+def _claim_headers(r, data):
+    """Header trả lời; lỗi 5xx không phải JSON thì kèm đoạn đầu nội dung để log biết ai trả lời (cổng hay faucet)."""
+    h = dict(r.headers)
+    if data is None and r.status_code >= 500:
+        h[CLAIM_BODY_KEY] = str(r.text or "")[:4000]
+    return h
+
+
 def _claim_http_post(url, body):
     r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=30)
     try:
         data = r.json() if r.content else None
     except ValueError:
         data = None
-    return r.status_code, data, dict(r.headers)
+    return r.status_code, data, _claim_headers(r, data)
 
 
 def _claim_http_status(url, receipt):
@@ -3788,7 +3799,7 @@ def _claim_http_status(url, receipt):
         data = r.json() if r.content else None
     except ValueError:
         data = None
-    return r.status_code, data, dict(r.headers)
+    return r.status_code, data, _claim_headers(r, data)
 
 
 # Biên nhận claim bất đồng bộ: state CỤC BỘ riêng (Actions cache), KHÔNG nằm trong `testnet_claim` vì khoá đó được
