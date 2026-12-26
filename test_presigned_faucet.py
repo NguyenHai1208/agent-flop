@@ -16,6 +16,7 @@ import flop_gateway
 def _no_slot(monkeypatch):
     """Các test cũ dùng giờ bất kỳ: tắt lịch khung giờ của máy nhà; test khung giờ tự bật lại."""
     monkeypatch.setenv("FAUCET_SLOT_OFFSET_MIN", "off")
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "on")          # test xin bất đồng bộ; test cách gửi thường tự tắt
 
 
 def _load(name):
@@ -420,6 +421,8 @@ def test_every_request_goes_through_the_proxy_with_15s_cap(monkeypatch):
     _rq.post("https://faucet.example/claim", json={}, timeout=5)
     assert sp.proxy_ip() == ("203.0.113.10", None)
     px = {"http": "http://u:p@203.0.113.10:8080", "https": "http://u:p@203.0.113.10:8080"}
+    _rq.post("https://faucet.example/claim", json={}, timeout=(30, 100))          # lượt xin: chỉ kẹp phần kết nối
+    assert seen.pop()[2] == (15, 100)
     assert [(s[1], s[2], s[3]) for s in seen] == [(px, 15, False), (px, 5, False), (px, 15, False)]
 
 
@@ -683,11 +686,12 @@ def test_main_checks_the_pinned_ip_even_when_the_old_schedule_says_wait(tmp_path
     assert ran == ["watch", "old"]
 
 
-def test_default_mode_and_github_take_turns_15_tries_20s_apart_every_20_minutes(monkeypatch):
-    """Lịch theo yêu cầu 25/12: mỗi bên 20 phút một đợt, mỗi đợt 15 lượt cách nhau 20 giây, hai bên không chồng nhau."""
+def test_default_mode_and_github_take_turns_15_tries_every_20_minutes(monkeypatch):
+    """Lịch 25/12 + hướng dẫn 26/12: mỗi bên 20 phút một đợt 15 lượt, lượt sau đúng giờ faucet hẹn (25 s), hai bên không chồng nhau."""
     monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     monkeypatch.delenv("FLOP_FAUCET_SPREAD_SEC", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
     start, runs = DAY0 + 12 * 3600, {}
     for lane in ("home", "github"):
         c, st, rec, free = tf._Clock(monkeypatch, start), {}, {}, 0
@@ -705,7 +709,7 @@ def test_default_mode_and_github_take_turns_15_tries_20s_apart_every_20_minutes(
         t = [x for x, _ in c.sent]
         bursts = [t[i:i + 15] for i in range(0, len(t), 15)]
         assert len(bursts) == 6 and all(len(b) == 15 for b in bursts), len(t)
-        assert all(20 <= y - x <= 22 for b in bursts for x, y in zip(b, b[1:]))
+        assert all(25 <= y - x <= 27 for b in bursts for x, y in zip(b, b[1:]))
         assert all(1195 <= y[0] - x[0] <= 1205 for x, y in zip(bursts, bursts[1:]))
         runs[lane] = bursts
     both = sorted((b[0], b[-1]) for v in runs.values() for b in v)
@@ -740,3 +744,19 @@ def test_home_replaces_a_stuck_claim_with_the_next_signature(monkeypatch):
     pending = (202, {"status": "pending"}, {"Retry-After": "5"})
     out = _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="", status=lambda u, r: pending)
     assert out.endswith("burst15") and {n for _, n in c.sent} == {str((DAY0 + 12 * 3600 + 45 * 60) * 1000)}
+
+
+def test_home_bursts_use_the_newest_signature_each_window_and_after_a_502(monkeypatch):
+    monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    due = lambda t: str(int(t - (t - DAY0 - 300) % 1200) * 1000)                 # noqa: E731
+    st = {}
+    for t0 in (NOON, NOON + 1200):
+        c = tf._Clock(monkeypatch, t0)
+        assert ":burst" in _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="")
+        assert {n for _, n in c.sent} == {due(t0)}
+        st = json.loads(json.dumps(st))
+    # 502 mà chưa tới giờ chữ ký kế tiếp: gửi lại chữ ký cũ, không bỏ đợt.
+    c, ans = tf._Clock(monkeypatch, NOON + 2400), iter([(502, None, {})] + [BUSY_EDGE] * 20)
+    assert ":burst" in _w(monkeypatch, c, st, c.post(lambda: next(ans)), mode="")
+    assert len(c.sent) > 5 and {n for _, n in c.sent} == {due(NOON + 2400)}

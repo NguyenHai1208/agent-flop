@@ -3784,7 +3784,9 @@ def _claim_headers(r, data):
 
 
 def _claim_http_post(url, body):
-    r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=30)
+    import flop_agent_claim as fac
+    r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"},
+                      timeout=(15, fac.SYNC_WAIT_SEC))      # đơn đã lọt vào thì faucet giữ kết nối lâu
     try:
         data = r.json() if r.content else None
     except ValueError:

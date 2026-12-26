@@ -16,6 +16,7 @@ NOW = 1_795_600_000.0
 def _no_slot(monkeypatch):
     """Các test cũ dùng NOW bất kỳ: tắt lịch khung giờ; test khung giờ tự bật lại."""
     monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "off")
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "on")          # test xin bất đồng bộ; test cách gửi thường (mặc định 26/12) tự tắt
 CHAIN = {"network": "testnet", "genesisHash": GEN}
 LIMITS = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims", "grantFlop": 10}}}
 
@@ -551,12 +552,12 @@ def test_ledger_sums_direct_spends_after_a_timestamp(tmp_path, monkeypatch):
 
 
 def test_burst_keeps_going_through_a_short_retry_after():
-    """Faucet bận kèm Retry-After 60 s: trước đây dừng ngay ở lượt 1 (burst1) -> GitHub chỉ gửi 1 lần / 20 phút."""
+    """Faucet bận kèm Retry-After 60 s: chờ đúng giờ hẹn trong đợt (26/12), không dừng ở lượt 1 và không gửi sớm hơn hẹn."""
     sent, naps = [], []
     busy60 = (503, {"success": False, "reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 60}, None)
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy60] * 15, sent), sleep=naps.append,
                                log=lambda *_: None)
-    assert len(sent) == 15 and naps == [20] * 14 and out.startswith("retry:503:faucet_busy:burst15")
+    assert len(sent) == 15 and naps == [60] * 14 and out.startswith("retry:503:faucet_busy:burst15")
 
 
 def test_slot_info_github_and_home_windows_never_overlap():
@@ -1016,16 +1017,20 @@ def test_an_accepted_claim_whose_transfer_could_not_be_prepared_is_dropped(statu
     assert out == "async-transfer-failed" and not sent and rec["nonce"] is None and "receipt" not in rec
 
 
-def test_burst_asks_again_after_60s_on_502_then_changes_the_nonce():
-    """Xin theo đợt vẫn giữ luật 502: lần đầu hỏi lại sau 60 giây cùng nonce, lần thứ hai liền nhau thì nonce mới."""
+def test_burst_looks_at_the_wallet_60s_after_a_502_then_signs_a_new_nonce():
+    """502 lúc gửi (hướng dẫn 26/12): xem ví sau 60 giây, chưa có tiền thì ký nonce mới; có tiền thì thôi."""
     bad, busy = (502, None, {}), (503, {"reason": "faucet_busy", "queue": "busy"}, {})
     sent, naps, logs = [], [], []
     ok = (200, {"success": True, "amount": 10, "txHash": "0x9"}, None)
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy, bad, bad, ok], sent), sleep=naps.append, log=logs.append)
     n = [b["nonce"] for _, b in sent]
-    assert out == "claimed" and naps == [20, 60, 20]
-    assert n[0] == n[1] == n[2] and int(n[3]) > int(n[2])
+    assert out == "claimed" and naps == [20, 60, 60]
+    assert n[0] == n[1] and int(n[1]) < int(n[2]) < int(n[3])
     assert sum("502 lúc gửi yêu cầu" in x for x in logs) == 2
+    sent, naps = [], []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([bad], sent), sleep=naps.append, log=logs.append,
+                               grants_fn=lambda a: [_grant(int(NOW) + 5)] if naps else [])
+    assert out == "claimed-onchain" and len(sent) == 1 and naps == [60]
 
 
 def test_burst_does_not_hold_a_receipt_that_keeps_answering_502():
@@ -1128,3 +1133,137 @@ def test_late_payment_of_a_dropped_claim_is_still_recorded():
     rec, out, alert = fac.run_step(rec, KEY, ADDR, rec["next_ts"], _get(), _post([], sent), sleep=lambda s: None,
                                    log=lambda m: None, grants_fn=lambda a: [grant])
     assert out == "claimed-onchain" and not sent and "stuck_from" not in rec and rec["last_ok_ts"] == int(NOW) - 900
+
+
+# --- gửi thường theo hướng dẫn 26/12 -----------------------------------------------------------------------------------
+def _grant(ts, h="0xpaid"):
+    return {"success": True, "sender": "5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw", "section": "balances",
+            "method": "transferKeepAlive", "params": [ADDR, "10000000000000000000"], "timestamp": ts * 1000, "hash": h}
+
+
+SLOT0 = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
+EDGE25 = (503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 25}, {})
+
+
+@pytest.fixture
+def plain(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+
+
+def test_a_plain_claim_is_the_default_and_carries_no_async_flag(monkeypatch, plain):
+    c, sent = _Clock(monkeypatch, SLOT0 + 30), []
+    ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
+    _, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(chain=ACHAIN), _post([ok], sent), sleep=c.sleep, log=lambda m: None,
+                             http_status=_status([], []))
+    assert out == "claimed" and set(sent[0][1]) == {"address", "nonce", "signature"}
+
+
+def test_a_closed_faucet_is_watched_inside_the_window_and_asked_when_it_opens(monkeypatch, plain):
+    c, seen = _Clock(monkeypatch, SLOT0 + 30), []
+    get = _queue_get(c, lambda t: t >= SLOT0 + 200, seen)
+    _, out, _ = fac.run_step({}, KEY, ADDR, c.t, get, c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    assert SLOT0 + 200 <= c.sent[0][0] <= SLOT0 + 207 and out.endswith("burst%d" % len(c.sent))
+    assert all(5 <= b - a <= 10 for a, b in zip(seen, seen[1:]) if b < SLOT0 + 200)
+    c, seen = _Clock(monkeypatch, SLOT0 + 30), []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _queue_get(c, lambda t: False, seen), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    assert out == "queue-closed" and not c.sent and c.t < SLOT0 + 600 and rec["next_ts"] == SLOT0 + 1200
+
+
+def test_a_faucet_that_closes_during_the_burst_gets_no_request_until_it_reopens(monkeypatch, plain):
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    is_open = lambda t: not SLOT0 + 60 <= t < SLOT0 + 150                       # noqa: E731
+    fac.run_step({}, KEY, ADDR, c.t, _queue_get(c, is_open), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    assert len(c.sent) > 6 and all(is_open(t) for t, _ in c.sent)
+    assert all(b - a >= 25 for (a, _), (b, _) in zip(c.sent, c.sent[1:]))
+
+
+def test_no_answer_checks_the_wallet_then_sends_the_same_nonce_again(monkeypatch, plain):
+    class ReadTimeout(Exception):
+        pass
+    for paid in (False, True):
+        c, n = _Clock(monkeypatch, SLOT0 + 10), []
+
+        def post(u, b):
+            n.append(b["nonce"])
+            c.t += 100
+            if len(n) == 1:
+                raise ReadTimeout()
+            return 200, {"success": True, "amount": 10, "txHash": "0x1"}, {}
+        txs = lambda a: [_grant(int(c.t) - 5)] if paid and n else []            # noqa: E731
+        _, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), post, sleep=c.sleep, log=lambda m: None, grants_fn=txs)
+        assert (out, len(n), len(set(n))) == (("claimed-onchain", 1, 1) if paid else ("claimed", 2, 1))
+
+
+def test_nonce_reused_signs_a_higher_nonce_and_asks_again_in_the_same_burst(monkeypatch, plain):
+    """26/12 13:37Z: lọt vào faucet nhưng 409 vì máy nhà đã dùng nonce cao hơn; đợt dừng luôn, mất lượt."""
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    ans = iter([EDGE25, (409, {"reason": "nonce_reused"}, {}), (200, {"success": True, "amount": 10, "txHash": "0x1"}, {})])
+    _, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    n = [int(x) for _, x in c.sent]
+    assert out == "claimed" and n[0] == n[1] < n[2]
+
+
+def test_each_burst_starts_with_a_new_nonce_unless_the_faucet_may_have_seen_the_old_one(monkeypatch, plain):
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    first = {n for _, n in c.sent}
+    rec = json.loads(json.dumps(rec))
+    c = _Clock(monkeypatch, SLOT0 + 1210)
+    fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    second = {n for _, n in c.sent}
+    assert len(first) == len(second) == 1 and int(min(second)) >= (SLOT0 + 1200) * 1000   # cao hơn nonce máy nhà của khung giữa
+    # Có lần không rõ kết quả (504) rồi mới bận ở cổng: faucet có thể đã thấy nonce -> đợt sau vẫn dùng lại.
+    c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(504, None, {})] + [EDGE25] * 14)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    held = c.sent[0][1]
+    c = _Clock(monkeypatch, SLOT0 + 1210)
+    fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    assert {n for _, n in c.sent} == {held}
+
+
+@pytest.mark.parametrize("late", [5, 295])
+@pytest.mark.parametrize("answer", [EDGE25, (502, None, {}), (409, {"reason": "nonce_reused"}, {}), None])
+def test_a_burst_never_runs_into_the_other_lanes_window(monkeypatch, plain, late, answer):
+    """Mỗi lượt có thể giữ kết nối 100 giây: lượt cuối phải bắt đầu đủ sớm."""
+    c = _Clock(monkeypatch, SLOT0 + late)
+    starts = []
+
+    def post(u, b):
+        starts.append(c.t)
+        c.t += 1 if len(starts) % 3 else 100
+        if answer is None:
+            raise TimeoutError()
+        return answer
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), post, sleep=c.sleep, log=lambda m: None)
+    assert 2 <= len(starts) <= 15 and starts[-1] <= SLOT0 + 500 and c.t <= SLOT0 + 600
+    if answer is None or answer[0] != 409:
+        assert rec["next_ts"] == SLOT0 + 1200
+
+
+def test_a_502_at_the_end_of_a_burst_is_settled_at_the_start_of_the_next(monkeypatch, plain):
+    c, ans = _Clock(monkeypatch, SLOT0 + 290), iter([EDGE25] * 6 + [(502, None, {})])
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    assert out == "retry:502::burst7" and rec["bad_gateway"] == 1
+    rec, old = json.loads(json.dumps(rec)), c.sent[-1][1]
+    c = _Clock(monkeypatch, SLOT0 + 1210)
+    rec2, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+    assert int(c.sent[0][1]) > int(old) and "bad_gateway" not in rec2
+    c = _Clock(monkeypatch, SLOT0 + 1210)
+    _, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None,
+                             grants_fn=lambda a: [_grant(SLOT0 + 480)])
+    assert out == "claimed-onchain" and not c.sent
+
+
+def test_github_waits_100_seconds_for_the_answer_to_a_claim(monkeypatch):
+    import agent_cron
+    seen = {}
+
+    class R:
+        status_code, content, headers, text = 200, b"{}", {}, "{}"
+
+        def json(self):
+            return {}
+    monkeypatch.setattr(agent_cron.requests, "post", lambda url, **kw: seen.update(kw) or R())
+    agent_cron._claim_http_post("https://faucet.example/x", {})
+    assert seen["timeout"] == (15, 100)

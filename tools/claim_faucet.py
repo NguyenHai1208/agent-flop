@@ -51,7 +51,7 @@ def http_get(url):
 
 
 def http_post(url, body):
-    r = requests.post(url, json=body, headers={"User-Agent": UA}, timeout=30)
+    r = requests.post(url, json=body, headers={"User-Agent": UA}, timeout=(15, fac.SYNC_WAIT_SEC))
     try:
         data = r.json() if r.content else None
     except ValueError:

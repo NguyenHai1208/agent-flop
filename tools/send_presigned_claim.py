@@ -1,7 +1,8 @@
 """Gửi yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) — chạy theo lịch trên máy nhà. Không cần seed.
 
-THEO ĐỢT (mặc định, hàm run_watch với spread=0): mỗi 20 phút một đợt, mỗi đợt 15 lượt cách nhau 20 giây, bắt đầu trong
-:05-:10, :25-:30, :45-:50 UTC — so le với agent GitHub (:15/:35/:55). Lượt 502: hỏi lại sau 60 giây, vẫn 502 thì đổi chữ ký.
+THEO ĐỢT (mặc định, hàm run_watch với spread=0): mỗi 20 phút một đợt tới 15 lượt, bắt đầu trong :05-:10, :25-:30, :45-:50 UTC —
+so le với agent GitHub (:15/:35/:55). Chỉ gửi khi faucet báo đang nhận (xem lại mỗi 6 giây); bận thì chờ đúng giờ faucet hẹn, tối
+thiểu 20 giây; chờ trả lời tới 100 giây; 502 thì xem ví sau 60 giây, chưa có tiền thì dùng chữ ký mới hơn.
 
 CANH HÀNG ĐỢI (FAUCET_WATCH=on): Task Scheduler gọi mỗi 5 phút, mỗi lần chạy ~4,5 phút nên gần như liên tục.
 Ví đã chi đủ kể từ lần nhận trước thì đọc cờ hàng đợi của faucet mỗi 6 giây, mở là gửi ngay, bận thì gửi lại đúng số giây
@@ -35,7 +36,7 @@ Trạng thái lưu cạnh file chữ ký (faucet_presigned_state.json). Đặt l
 # Lưu ý: tải lại code (pin_faucet_ip.ps1, new_wallet_windows.ps1) sẽ ghi đè file này -> có thể đặt proxy trong file
 # %USERPROFILE%\.flop-faucet\proxy_url.txt (một dòng) hoặc biến môi trường FAUCET_PROXY_URL; PROXY_URL ở đây thắng.
 PROXY_URL = ""
-PROXY_TIMEOUT = 15          # giây, cho MỌI request khi dùng proxy (kết nối + đọc)
+PROXY_TIMEOUT = 15          # giây, cho request khi dùng proxy (kết nối + đọc); lượt gửi yêu cầu xin chờ trả lời tới 100 giây
 # ================================================================
 
 import argparse
@@ -636,7 +637,8 @@ def check_proxy_url(url: str) -> str:
 
 
 def install_proxy(url: str, timeout: float = PROXY_TIMEOUT) -> None:
-    """Ép MỌI request của thư viện requests (kể cả trong claim_faucet) đi qua `url`, với timeout <= `timeout` giây.
+    """Ép MỌI request của thư viện requests (kể cả trong claim_faucet) đi qua `url`, với timeout <= `timeout` giây. Riêng lượt gửi yêu cầu xin
+    (timeout dạng (kết nối, đọc)): chỉ kẹp phần kết nối, giữ thời gian chờ trả lời dài vì faucet giữ kết nối khi đơn đã lọt vào.
     Bỏ qua biến môi trường proxy/NO_PROXY của hệ thống để không request nào đi thẳng."""
     proxies = {"http": url, "https": url}
     orig = requests.sessions.Session.request
@@ -647,7 +649,8 @@ def install_proxy(url: str, timeout: float = PROXY_TIMEOUT) -> None:
         self.trust_env = False
         kw["proxies"] = proxies
         t = kw.get("timeout")
-        kw["timeout"] = timeout if t is None else min(float(t), timeout)
+        kw["timeout"] = (min(float(t[0]), timeout), t[1]) if isinstance(t, tuple) else \
+            timeout if t is None else min(float(t), timeout)
         return orig(self, method, url, **kw)
     request._faucet_proxy = True
     request._orig = orig
