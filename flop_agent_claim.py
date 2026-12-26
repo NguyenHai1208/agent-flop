@@ -127,6 +127,7 @@ SLOT_PERIOD_SEC = 1200
 SLOT_START_MIN = 5
 SLOT_LEN_MIN = 10
 SLOT_END_MARGIN_SEC = 20
+BURST_PAUSE_MIN_SEC = 20              # khung còn ít hơn chừng này thì không bắt đầu xin lại nữa
 GITHUB_SLOT_OFFSET_MIN = 15
 HOME_SLOT_OFFSET_MIN = 5
 # RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
@@ -561,6 +562,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     slot = slot_offset(*slot_env) if sleep is not None and not spread else None
     slot_ok, slot_left, slot_next = slot_info(now_i, slot)
     was_closed = str(rec.get("last_outcome") or "").startswith("faucet-closed")
+    if not slot_ok and had_receipt and time.monotonic() - t0 + BURST_PAUSE_MIN_SEC <= slot_left:
+        # Vừa bỏ yêu cầu faucet đã nhận mà không trả (502 hai lần / treo): quá giờ BẮT ĐẦU đợt nhưng khung của bên này
+        # chưa hết -> xin lại NGAY bằng phần khung còn lại, không đợi đợt sau. 25/12 22:00Z và 26/12 07:01Z mất ~14 phút.
+        log(f"[claim] xin lại ngay trong {int(slot_left - (time.monotonic() - t0))}s còn lại của khung")
+        slot_ok = True
     if not slot_ok and not was_closed:
         if had_receipt:
             return done("async-dropped", retry=0)      # vừa bỏ biên nhận: outcome này được lưu (wait-slot thì không)

@@ -1081,13 +1081,40 @@ def test_accepted_claim_stuck_for_30_minutes_is_replaced_by_a_new_one():
 
 
 def test_dropping_a_stuck_claim_outside_the_slot_is_saved(monkeypatch):
-    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", str((int(NOW) // 60 - 8) % 20))
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", str((int(NOW) // 60 - 12) % 20))
     rec, out, _ = fac.run_step(_stuck(1860), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], []), sleep=lambda s: None,
                                log=lambda m: None, http_status=_pending)
     assert out == "async-dropped" and "receipt" not in rec and rec["next_ts"] == int(NOW)
     rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW + 60, _get(), _post([], []), sleep=lambda s: None, log=lambda m: None,
                                http_status=None)
     assert out == "wait-slot"
+
+
+@pytest.mark.parametrize("late,status,least", [(310, 502, 6), (400, 502, 2), (310, 404, 8)])
+def test_a_claim_dropped_after_the_start_minutes_is_sent_again_in_the_rest_of_the_window(monkeypatch, late, status, least):
+    """26/12 07:01Z: 502 hai lần ở phút thứ 6 của khung — xin lại NGAY, xong trước khung của máy nhà."""
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    slot = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
+    c, logs = _Clock(monkeypatch, slot + late), []
+    old = str((slot + 30) * 1000)
+    rec = {"wallet": ADDR, "nonce": old, "last_nonce": old, "receipt": "r", "receipt_at": slot + 30}
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(BUSY), sleep=c.sleep, log=logs.append,
+                               http_status=lambda u, r: (status, None, {}))
+    assert ":burst" in out and least <= len(c.sent) < 15 and "receipt" not in rec
+    assert c.t <= slot + fac.SLOT_LEN_MIN * 60                                          # không lấn khung máy nhà
+    assert all((n == old) == (status == 404) for _, n in c.sent)                        # 502: chữ ký mới
+    assert rec["next_ts"] >= slot + fac.SLOT_PERIOD_SEC and any("xin lại ngay" in x for x in logs)
+
+
+def test_a_claim_dropped_in_the_home_window_waits_for_the_next_slot(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    slot = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
+    for late in (520, 700):                                    # hỏi lại sau 60 s thì khung đã hết / đang khung máy nhà
+        c = _Clock(monkeypatch, slot + late)
+        rec = {"wallet": ADDR, "nonce": str(slot * 1000), "receipt": "r", "receipt_at": slot}
+        rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(BUSY), sleep=c.sleep, log=lambda m: None,
+                                   http_status=lambda u, r: (502, None, {}))
+        assert out == "async-dropped" and not c.sent and "receipt" not in rec
 
 
 def test_late_payment_of_a_dropped_claim_is_still_recorded():
