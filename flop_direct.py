@@ -4195,9 +4195,9 @@ _sleep = time.sleep
 
 
 def parallel_sessions() -> int:
-    """FLOP_DIRECT_PARALLEL: số phiên chạy CÙNG LÚC trong một lượt (mỗi phiên một miner). 1 = tuần tự như cũ; kẹp 1..4."""
+    """FLOP_DIRECT_PARALLEL: số phiên chạy CÙNG LÚC trong một lượt. 1 = tuần tự như cũ; kẹp 1..5."""
     try:
-        return max(1, min(4, int(_env("FLOP_DIRECT_PARALLEL") or 1)))
+        return max(1, min(5, int(_env("FLOP_DIRECT_PARALLEL") or 1)))
     except ValueError:
         return 1
 

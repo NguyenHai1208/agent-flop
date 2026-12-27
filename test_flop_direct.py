@@ -5436,10 +5436,32 @@ def test_four_sessions_still_leave_the_fee_reserve(monkeypatch, three_miners, ba
     assert len(who) == opened, (who, spent, logs)
 
 
-def test_workflow_runs_four_sessions():
+def test_five_sessions_run_at_once_with_at_most_two_per_miner(monkeypatch, three_miners):
+    """27/12 (chủ ví): 5 phiên cùng lúc; mỗi phiên một HOME và một offer riêng, không miner nào quá 2 phiên."""
+    who, runs, logs, r, st, served = _two_on_one(monkeypatch, (FAST, FAST, SLOW), sessions="5", want=5)
+    assert sorted(who) == sorted([MINER, MINER, M2, M2, M3]) and r["opened"] == 5, (who, logs)
+    assert len({c["env"]["HOME"] for c in runs}) == 5 and len(st[fd.KEY]["pending"]) == 5
+    assert len({v[0] for v in served.values()}) == 5, served
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "9")
+    assert fd.parallel_sessions() == 5
+
+
+@pytest.mark.parametrize("balance, opened", [("9.0", 2), ("12", 3), ("14", 4), ("30", 5)])
+def test_five_sessions_still_leave_the_fee_reserve(monkeypatch, three_miners, balance, opened):
+    """Phiên của miner nhanh giữ 1.15 cọc + 1 phí = 2.15: ví 4.5 + 2.15 x 4 = 13.1 mới đủ 4 phiên."""
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "4.5")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    who, runs, logs, r, st, _ = _two_on_one(monkeypatch, (FAST, FAST, SLOW), sessions="5", want=opened,
+                                            balance_fn=lambda a: Decimal(balance))
+    rows = st[fd.KEY].get("pending") or []
+    assert Decimal(balance) - sum(Decimal(str(p["max_flop"])) + 1 for p in rows) >= Decimal("4.5"), (who, logs)
+    assert len(who) == opened, (who, [p["max_flop"] for p in rows], logs)
+
+
+def test_workflow_runs_five_sessions():
     wf = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     for name in ("MAX_PER_RUN", "PARALLEL"):
-        assert f"vars.FLOP_DIRECT_{name} || '4' }}}}" in wf
+        assert f"vars.FLOP_DIRECT_{name} || '5' }}}}" in wf
 
 
 def test_another_free_fast_miner_goes_before_a_second_session(monkeypatch, three_miners):
