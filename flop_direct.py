@@ -60,8 +60,11 @@ KEY = "flop_direct"
 # của CLI (3600 block) không ảnh hưởng: đường force luôn truyền --max-duration.
 # v0.1.848 (= tag 0.13.0, 21/12): testnet nâng runtime 1014058 ngày 22/12, v0.1.772 (CLI 0.12.2) báo "Unsupported runtime
 # spec version 1014058" ở mọi miner. Đã đối chiếu: tham số agent dùng và hai bản vá (trần phí, chờ lượt) còn khớp.
-DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.848"
-                 "@sha256:54ea63379a5373b86328dd3c13a86c8ceda6cd4018e5c71b83a090a221e95fcd")   # CLI 0.13.0 / SDK 0.18.0: nhận runtime 1014058
+# v0.1.880 (= tag 0.14.0, 25/12; vẫn nhận runtime tới 1014058): khi đóng phiên mà miner báo 503 / "đang đóng" / "chưa xong lượt",
+# SDK 0.19.0 gửi lại đúng yêu cầu đóng đó mỗi 5 giây (tối đa ~10 phút); SDK 0.18.0 bỏ kênh ngay lần từ chối đầu. 27/12: đối chiếu
+# gói npm của hai bản, tham số CLI và mọi bản vá của agent khớp như nhau.
+DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.880"
+                 "@sha256:a95f278e961e51c2aaefb5df59ba75f5ac3c793afdc92efb13e35095f5fdd190")   # CLI 0.14.0 / SDK 0.19.0: nhận runtime 1014058
 # ESCROW LÀ CHI PHÍ: SDK (compute-channel/session-estimate) ghi "A cooperative spot settle pays the whole escrow
 # to the miner (D-0403), so the escrow is the cost, not a ceiling". Không đặt FLOP_DIRECT_MAX_FLOP -> escrow =
 # minEscrow của offer miner công bố (mức thấp nhất miner nhận), kẹp dưới FLOP_DIRECT_ESCROW_CAP.
