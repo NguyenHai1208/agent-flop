@@ -7048,6 +7048,13 @@ def test_only_the_long_group_accepts_miners_paid_70_percent_and_uses_them_last(m
     assert "vars.FLOP_DIRECT_LONG_MIN_PAID || '70' }}" in open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
 
 
+def test_workflow_session_fee_covers_the_real_open_fee():
+    """27/12: phí mở kênh trên chain là 1,2665 FLOP mà cấu hình ghi 1 -> mở nhiều phiên thì ví xuống dưới mức chừa."""
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    fee = {k: Decimal(re.search(rf"vars\.FLOP_DIRECT_{k} \|\| '([\d.]+)' }}}}", yml).group(1)) for k in ("FEE_PER_SESSION", "OPEN_PRIORITY_FLOP")}
+    assert fee["FEE_PER_SESSION"] >= Decimal("1.1666") + fee["OPEN_PRIORITY_FLOP"]
+
+
 def test_workflow_groups_name_configured_miners():
     """Mỗi mục của hai nhóm trong workflow khớp đúng một miner đã khai endpoint; biểu thức dưới giới hạn 21.000 ký tự của GitHub."""
     import re

@@ -557,7 +557,9 @@ jobs:
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '130000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
           FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
-          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1' }}
+          # 27/12: phí mở kênh thật là 1,2665 FLOP (1,1665 phí mạng ở hệ số 100x + 0,1 phí ưu tiên); trước ghi 1 nên mở 5 phiên
+          # thì ví hụt dưới mức chừa tới 1,35 FLOP.
+          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1.3' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, trần 5600): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC || '5600' }}
