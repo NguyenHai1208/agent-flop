@@ -3591,6 +3591,13 @@ LONG_TURN_SEC = 55                  # giây/lượt giả định khi ví chưa 
 LONG_LAST_TURN_SEC = 600            # chừa cho lượt cuối: chờ miner 300 s + gửi lại trong 240 s đầu + 30 s + chút dư
 
 
+def long_group_sec() -> int:
+    """FLOP_DIRECT_LONG_GROUP_SEC: thời hạn phiên của miner trong FLOP_DIRECT_LONG_MINERS (0 = tắt, dùng LONG_SESSION_SEC như miner khác).
+    Nửa sau của nhóm được chia ~20-25 nghìn Gn/block nên chain cần 65-75 phút mới cho quyết toán ~30 lượt."""
+    n = _int_env("FLOP_DIRECT_LONG_GROUP_SEC", 0, 0, 4800)
+    return max(LONG_SESSION_SEC, n) if n else 0
+
+
 def mt_turns_max() -> int:
     """FLOP_DIRECT_MT_TURNS_MAX (0 = tắt): số lượt tối đa của phiên dài trên miner đủ nhanh."""
     return _int_env("FLOP_DIRECT_MT_TURNS_MAX", 0, 0, 100)
@@ -3609,7 +3616,8 @@ def offers_max_turns(offers) -> int:
         return 0
 
 
-def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_sec: int, g: dict, model_hash=None):
+def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_sec: int, g: dict, model_hash=None,
+              gate_sec: int = 0):
     """(số lượt, mức cọc) của phiên dài, hoặc None = chạy phiên thường. `ask` = cọc miner đòi, `room` = mức cọc cao nhất được
     đặt (trần phiên, số dư, trần ngày). Chưa biết phần chia hay maxTurns thì chạy phiên thường."""
     top = min(mt_turns_max(), offers_max_turns(offers))
@@ -3617,7 +3625,8 @@ def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_s
         return None
     # "Đủ nhanh" = chain kịp quyết toán ĐỦ số lượt tối đa trong một phiên dài. Miner vừa sức hơn cũng chạy được 20-24 lượt nhưng phải
     # giữ kênh mở ~45 phút để chờ hạn mức: để chúng chạy phiên thường.
-    if (turns_fit(st, now, LONG_SESSION_SEC) or 0) < mt_turns_max() or slow_why(st, now):
+    # `gate_sec`: miner của nhóm nhiều lượt được xét theo thời hạn dài hơn của nhóm.
+    if (turns_fit(st, now, gate_sec or LONG_SESSION_SEC) or 0) < mt_turns_max() or slow_why(st, now):
         return None
     top = min(top, turns_fit(st, now, session_sec))
     # Chỉ tin tốc độ ví mình đo: số ước từ explorer (thời gian mở -> chốt) chấm oan đúng những miner hay chạy phiên dài.
@@ -5743,14 +5752,18 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         mail = offer_cache.get(_mkey(m["miner"])) or ("", [])
         return asked.get(_mkey(m["miner"])) or (mail[1] if mail[0] == "ok" else [])
 
-    def _long_session_sec():
-        """Thời hạn của phiên dài: LONG_SESSION_SEC, thu lại theo giờ còn lại của lượt chạy; không ngắn hơn phiên thường."""
+    def _group_sec(m) -> int:
+        """Thời hạn phiên riêng của miner thuộc nhóm nhiều lượt; 0 = không thuộc nhóm / không đặt."""
+        return long_group_sec() if long_group_sec() and prefer_tier(m["miner"], [long_miners()]) == 0 else 0
+
+    def _long_session_sec(m):
+        """Thời hạn của phiên dài: LONG_SESSION_SEC (miner nhóm nhiều lượt: FLOP_DIRECT_LONG_GROUP_SEC), thu lại theo giờ còn lại của lượt chạy; không ngắn hơn phiên thường."""
         base_s = mt_session_timeout(rpc_timeout_ms() // 1000)
         if deadline is None or deadline == float("inf"):
-            return max(base_s, LONG_SESSION_SEC)
+            return max(base_s, _group_sec(m) or LONG_SESSION_SEC)
         # chừa đúng phần các chốt phía sau còn cần (nạp keystore, chờ RPC, 30 s) và 60 s cho các bước ở giữa
         left_s = int(deadline - clock()) - IMPORT_RESERVE_SEC - 30 - rpc_lag_wait_sec() - 60
-        return max(base_s, min(LONG_SESSION_SEC, left_s))
+        return max(base_s, min(_group_sec(m) or LONG_SESSION_SEC, left_s))
     stale_opens = 0                                      # số lần trong lượt SDK không ký mở kênh vì RPC trễ
     work, password, ks = None, None, None
     last = ("idle", "")                                               # (kết quả, lý do) của lần thử cuối
@@ -6781,7 +6794,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
             tip = Decimal(0)                               # phần cọc thêm cho miner (FLOP_DIRECT_TIP_FLOP)
             long_turns = 0                                 # số lượt khác mt_turns() của phiên này; 0 = mt_turns() lượt
-            long_sess = False                              # phiên dài (miner đủ nhanh): chờ tới LONG_SESSION_SEC
+            long_sess = False                              # phiên dài: chờ tới _long_session_sec(m)
             lifted = False                                 # cọc nâng trên mức miner đòi cho đủ số lượt (turns_deposit)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
@@ -6961,15 +6974,18 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         rooms = [Decimal(str(cfg["max_flop"])), avail(), combined_left(),
                                  Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None]
                         lp = long_plan(st, now, _mt_offers(m), Decimal(esc),
-                                       min(x for x in rooms if x is not None), _long_session_sec(), g, info["model_hash"])
+                                       min(x for x in rooms if x is not None), _long_session_sec(m), g, info["model_hash"],
+                                       _group_sec(m))
                         if lp is not None:
                             (long_turns, need), long_sess = lp, True
                             log(f"[direct] miner {m['miner'][:8]}… đủ nhanh ({channel_share(st, now)} Gn/block mỗi kênh): phiên dài tối "
                                 f"đa {long_turns} lượt, cọc {_flop_str(max(need, Decimal(esc)))} FLOP")
                         else:
                             long_turns = fill_plan(st, now, _mt_offers(m), max(Decimal(esc), need),
-                                                   mt_session_timeout(rpc_s), g, info["model_hash"])
+                                                   _long_session_sec(m) if _group_sec(m) else mt_session_timeout(rpc_s),
+                                                   g, info["model_hash"])
                             if long_turns:
+                                long_sess = bool(_group_sec(m))      # nhóm nhiều lượt: chờ lâu hơn để chain kịp quyết toán đủ lượt
                                 log(f"[direct] miner {m['miner'][:8]}… cọc {_flop_str(max(need, Decimal(esc)))} FLOP trả được nhiều hơn "
                                     f"{mt_turns()} lượt: chạy tối đa {long_turns} lượt, không cọc thêm")
                     n_turns = long_turns or mt_turns()
@@ -7090,7 +7106,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if multiturn_on():
                 sess_timeout = mt_session_timeout(rpc_s)  # N lượt (tới FLOP_DIRECT_MT_MAX_SEC) + lượt cuối + đóng kênh
                 if long_sess:
-                    sess_timeout = _long_session_sec()
+                    sess_timeout = _long_session_sec(m)
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.
             if deadline is not None and clock() + sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30 > deadline:

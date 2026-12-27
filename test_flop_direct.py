@@ -1495,8 +1495,8 @@ def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
     assert ac.direct_deadline() == 4700.0
-    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 4700.0
+    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "9000")
+    assert ac.direct_deadline() == 6600.0
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 
@@ -7384,7 +7384,13 @@ def test_multiturn_session_limit_is_3000s_and_fits_the_run_and_the_job(monkeypat
     assert ac.direct_deadline() - (3000 + fd.IMPORT_RESERVE_SEC + 30) >= 600     # còn >= 10 phút đầu lượt để mở phiên
     here = os.path.dirname(os.path.abspath(fd.__file__))
     with open(os.path.join(here, ".github", "workflows", "agent_cron.yml"), encoding="utf-8") as f:
-        mins = int(re.search(r"^    timeout-minutes: (\d+)", f.read(), re.M).group(1))
+        yml = f.read()
+    mins = int(re.search(r"^    timeout-minutes: (\d+)", yml, re.M).group(1))
+    dflt = lambda k: re.search(rf"{k}: .*\|\| '(\d+)'", yml).group(1)
+    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", dflt("FLOP_DIRECT_RUN_BUDGET_SEC"))
+    monkeypatch.setenv("FLOP_DIRECT_LONG_GROUP_SEC", dflt("FLOP_DIRECT_LONG_GROUP_SEC"))
+    assert ac.direct_deadline() == 5600.0 and fd.long_group_sec() == 4600
+    assert ac.direct_deadline() - (fd.long_group_sec() + fd.IMPORT_RESERVE_SEC + 30 + 60) >= 13 * 60   # đủ giờ canh chỗ rồi vẫn chạy đủ phiên
     assert mins * 60 - ac.direct_deadline() >= 300
 
 
@@ -8352,11 +8358,11 @@ def test_long_plan_only_for_miners_that_can_settle_it(monkeypatch):
 
 
 def test_long_session_leaves_time_for_the_last_turn_and_the_close():
-    for sec in (3000, 3400):
+    for sec in (3000, 3400, 4600):
         worst = fd.FEW_TURNS_START_SEC + fd.long_stop_sec(sec) + (fd.MINER_RETRY_WINDOW_MS + 300_000 + 30_000) / 1000
         assert worst + fd.MT_CLOSE_MARGIN_SEC <= sec
     import agent_cron
-    assert fd.LONG_SESSION_SEC + fd.IMPORT_RESERVE_SEC + 30 < 3700 and "3700" in __import__("inspect").getsource(agent_cron.direct_deadline)
+    assert fd.LONG_SESSION_SEC + fd.IMPORT_RESERVE_SEC + 30 < 3700 and "5600" in __import__("inspect").getsource(agent_cron.direct_deadline)
 
 
 def _long_run(monkeypatch, share=53412, ask=46 * 10 ** 16, on="36", turn_s=40, **kw):
@@ -8532,6 +8538,26 @@ def test_long_session_shrinks_to_the_time_left_in_the_run(monkeypatch):
     assert 0 <= seen[0][0] - fd.long_stop_sec(times[0]) <= 5 and 20 <= seen[0][1] < 36
     r, s, seen, times, _ = _long_run(monkeypatch, turn_s=60, deadline=NOW + 3000, clock=lambda: NOW)
     assert r["outcome"] == "run_budget" and s is None                            # không đủ cả cho phiên thường: như cũ
+
+
+def test_long_group_miners_get_a_longer_session(monkeypatch):
+    """27/12 (chủ ví): miner nhóm nhiều lượt chia 24 nghìn Gn/block chỉ chạy ~20 lượt trong 50 phút; cho tới 4600 giây, không cọc thêm."""
+    kw = dict(share=24000, ask=10 ** 18, turn_s=60, clock=lambda: NOW)
+    r, s, seen, times, _ = _long_run(monkeypatch, deadline=NOW + 5600, **kw)      # chưa đặt: như cũ
+    assert int(s["env"]["FLOP_MT_TURNS"]) == fd.turns_fit(_long_st(24000), NOW) < 24 and times[0] <= 3000
+    monkeypatch.setenv("FLOP_DIRECT_LONG_GROUP_SEC", "4600")
+    assert _long_run(monkeypatch, deadline=NOW + 5600, **kw)[3][0] <= 3000        # không thuộc nhóm: như cũ
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", MINER[:8])
+    r, s, seen, times, _ = _long_run(monkeypatch, deadline=NOW + 5600, **kw)
+    n = int(s["env"]["FLOP_MT_TURNS"])
+    assert n == 31 <= fd.turns_fit(_long_st(24000), NOW, 4600) and 4595 <= times[0] <= 4600 and r["escrow"] == "1"
+    until = int(s["env"]["FLOP_SETTLE_UNTIL_MS"]) / 1000 - __import__("time").time()
+    assert 3950 <= until <= 4000
+    assert fd.turns_deposit({}, MH, 31) <= 1 < fd.turns_deposit({}, MH, 32)       # cọc 1 FLOP trả được đúng 31 lượt
+    r, s, seen, times, _ = _long_run(monkeypatch, deadline=NOW + 3600, **kw)      # mở muộn trong lượt: thu lại, vẫn kịp đóng kênh
+    assert 3000 < times[0] <= 3600 - 90 and 20 <= int(s["env"]["FLOP_MT_TURNS"]) < n
+    r, s, seen, times, _ = _long_run(monkeypatch, deadline=NOW + 5600, turn_s=60, clock=lambda: NOW)   # miner nhanh: đủ 36 lượt
+    assert s["env"]["FLOP_MT_TURNS"] == "36" and 4595 <= times[0] <= 4600
 
 
 def test_long_session_respects_the_balance(monkeypatch):
