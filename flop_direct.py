@@ -5769,9 +5769,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if long_first_sec() and long_miners():
         long_hold["ids"] = {_mkey(m["miner"]) for m in miners if prefer_tier(m["miner"], [long_miners()]) == 0}
         grp = [mstate(m) for m in miners if _mkey(m["miner"]) in long_hold["ids"]]
-        cap_f = Decimal(str(cfg.get("max_flop") or cfg.get("escrow_cap") or 0))
-        asks = [Decimal(str(offer_min_known(x, now))) for x in grp if offer_min_known(x, now)]
-        need = max(min([a for a in asks if a <= cap_f] or [cap_f]), turns_deposit(g))
+        # "Đủ tiền" = đủ cho mọi miner của nhóm trong trần cọc. Lấy mức rẻ nhất từng thấy thì một miner từng đòi 0,2 làm ví nghèo bị
+        # coi là đủ tiền, và lúc faucet trả giờ chờ không tính lại.
+        need = max(Decimal(str(cfg.get("max_flop") or cfg.get("escrow_cap") or 0)), turns_deposit(g))
         lw = g.get("long_wait") if isinstance(g.get("long_wait"), dict) else {}
         since, rich, av = min(now, int(lw.get("since") or now)), lw.get("rich"), avail()
         if av is not None:

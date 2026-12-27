@@ -5583,6 +5583,18 @@ def test_the_hour_starts_again_when_the_wallet_can_afford_the_group(monkeypatch,
     assert len(_long_first(monkeypatch, st, free=("m1", "m3"), balance_fn=lambda a: Decimal("50"))[0]) == 1
 
 
+def test_a_once_cheap_group_miner_does_not_make_a_poor_wallet_look_rich(monkeypatch, three_miners):
+    """27/12: M2 từng đòi 0.2 -> ví 6.11 bị coi là đủ tiền; faucet trả 10 thì mở ngay với nhóm khác, không chờ nhóm."""
+    for k, v in {"MAX_FLOP": "1.25", "ESCROW_BY_OFFER": "on", "FEE_RESERVE": "4.5", "FEE_PER_SESSION": "1"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(M2): {"offer_min": [0.2, NOW - 100]}},
+                   "long_wait": {"since": NOW - 3000}}}
+    _long_first(monkeypatch, st, balance_fn=lambda a: Decimal("6.11"))
+    assert st[fd.KEY]["long_wait"] == {"since": NOW - 3000, "rich": False}
+    got, asked, *_ = _long_first(monkeypatch, st, now=NOW + 900, free=("m1", "m3"), balance_fn=lambda a: Decimal("16.11"))
+    assert got == [] and {k for _, k in asked} == {"m2"} and st[fd.KEY]["long_wait"]["since"] == NOW + 900
+
+
 def test_a_long_turn_miner_full_on_chain_is_checked_again_every_three_minutes(monkeypatch, three_miners):
     reads = []
 
