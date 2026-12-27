@@ -5815,6 +5815,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         ok_g = [m for m in rr if not gate(m)[0]]
         log(f"[direct] cổng chất lượng: {len(ok_g)}/{len(rr)} miner đạt"
             + (": " + ", ".join(f"{m['miner'][:8]}… {gate(m)[1]}/{gate(m)[2]}" for m in ok_g[:8]) if ok_g else ""))
+    def tick():
+        """`tick_fn` (vd. xin faucet theo nhịp, chạy nền) ở mọi chỗ lượt mất thời gian (xếp hạng, dò
+        miner, canh chỗ, chờ phiên), để lượt dài không làm lỡ nhịp của nó."""
+        if tick_fn is not None:
+            try:
+                tick_fn()
+            except Exception as e:
+                log(f"[direct] giữa lượt: tick lỗi ({type(e).__name__})")
+
     if stable_select_on() and len(rr) > 1:
         import miner_stability
         # 22/12: "cũ nhất trước" trên cả 228 miner, 8-24 miner mỗi lượt, mỗi giờ một lượt -> bậc đầu phần lớn mang số liệu cũ
@@ -5832,6 +5841,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             for m in stale[:max(n_first + STAB_REFRESH_MAX, min(cold, STAB_REFRESH_COLD))]:
                 if _explorer["down"] or (deadline is not None and clock() + 120 > deadline):
                     break
+                tick()
                 try:
                     _stab_read(m)
                 except Exception as e:
@@ -6263,14 +6273,6 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     mid = {"at": None, "t0": clock()}
 
-    def tick():
-        """`tick_fn` (vd. xin faucet theo nhịp, chạy nền) ở mọi chỗ lượt phải chờ, để lượt dài không làm lỡ nhịp của nó."""
-        if tick_fn is not None:
-            try:
-                tick_fn()
-            except Exception as e:
-                log(f"[direct] giữa lượt: tick lỗi ({type(e).__name__})")
-
     def mid_recover():
         """Giữa lượt (đang chờ phiên song song): thử lấy lại escrow các kênh đang theo dõi đã quá hạn."""
         tick()
@@ -6403,7 +6405,6 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def watch_round(busy):
         """Một vòng canh: chờ rồi hỏi lại các miner `busy`; miner ký thì thả ra cho vòng chính mở phiên."""
         t0 = clock()
-        tick()                            # 24/12: canh chỗ ~8 phút không xin faucet -> lỡ 4/12 khung giờ xin, ví cạn cứ cạn
         _sleep(SLOT_WATCH_EVERY)
         # Mốc theo watch["spent"]: vòng này rơi vào giây spent + SLOT_WATCH_EVERY của đợt canh.
         eps = {str(x["endpoint"]).rstrip("/"): x for x in busy
@@ -6468,6 +6469,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     try:
         while out["opened"] + len(flights) < cfg["per_run"] and (
                 tried < len(miners) * cfg["per_run"] + watch["extra"] or can_watch()):
+            # Mỗi miner được dò và mỗi vòng canh chỗ. 24/12: canh chỗ ~8 phút không xin faucet -> lỡ 4/12 khung; 27/12 02:35Z:
+            # xếp hạng + dò miner 5 phút rưỡi không xin -> quá 5 phút đầu khung, mất cả đợt.
+            tick()
             if dirty:
                 save()                                                # kết quả phiên trước (kênh mới) xuống đĩa
                 dirty = False

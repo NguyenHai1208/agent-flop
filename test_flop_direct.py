@@ -5583,7 +5583,25 @@ def test_the_faucet_keeps_its_rhythm_while_the_bot_watches_for_a_free_slot(monke
         raise RuntimeError("faucet hỏng không được làm hỏng lượt")
 
     step({}, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=req, tick_fn=tick, log=logs.append)
-    assert len(ticks) == 12 and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), ticks
+    assert len(ticks) >= 12 and any("canh chỗ 60s không miner nào có chỗ" in x for x in logs), ticks
+
+
+def test_the_faucet_keeps_its_rhythm_while_the_bot_ranks_and_asks_miners(monkeypatch, three_miners):
+    """27/12 02:35Z: lượt bắt đầu 02:34:37, xếp hạng và dò miner tới 02:40:11 mới gọi lại bước faucet -> mất cả khung."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "0")
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    seen = []
+
+    def history(a):
+        seen.append("đọc")
+        return _paid_rows(40, age=3700)
+
+    step({}, MultiCLI(), offers_fn=_no_indexer, request_offer_fn=lambda e: [], miner_history_fn=history,
+         ready_fn=lambda m: seen.append("dò") or "miner báo chưa ready", tick_fn=lambda: seen.append("tick"))
+    assert seen.count("đọc") >= 3 and seen.count("dò") == 3, seen
+    slow = [i for i, x in enumerate(seen) if x != "tick"]
+    assert all(seen[i - 1] == "tick" for i in slow), seen                 # trước mỗi việc chậm đều có một lần gọi
 
 
 @pytest.mark.parametrize("bal,age,by_offer,stops", [
