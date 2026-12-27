@@ -1913,8 +1913,8 @@ if (UNTIL > 0) {
   const POLL = Number(process.env.FLOP_SETTLE_POLL_MS) || 30000;
   const nap = (ms) => new Promise((r) => setTimeout(r, ms));
   let need = null, slept = 0;                   // slept: phần ngủ thêm, tính vào hạn chờ của SDK khi đã quá UNTIL
-  // Tới UNTIL mà chỉ còn thiếu ít block (ước tốc độ block lệch) thì chờ nốt, tối đa GRACE: vẫn còn 6 phút để đóng kênh.
-  const GRACE = 240000;
+  // Tới UNTIL mà chỉ còn thiếu ít block (ước tốc độ block lệch) thì chờ nốt, tối đa GRACE: vẫn còn 5 phút để đóng kênh.
+  const GRACE = 300000, SLOW = 1.12;
   let near = false;
   globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL + (near ? GRACE : 0) ? Infinity : sdk - Math.floor(slept / 1000));
   globalThis[Symbol.for("flop.settleRead")] = async (read, extra = 0) => {
@@ -1975,19 +1975,22 @@ if (UNTIL > 0) {
     });
   };
   // Chain khai 1 s/block nhưng thực tế ra 1,45-2,0 s/block (đo 22/12): tính theo 1 s thì tưởng chờ kịp mà không kịp (kênh
-  // cần 1881 block, chờ 2400 s không đủ). Đo ngay trong phiên, khởi đầu bằng 1,8 s/block nặng bằng 120 block.
-  let from = null;
+  // cần 1881 block, chờ 2400 s không đủ). Đo ngay trong phiên, khởi đầu bằng 2,2 s/block (đo 27/12) nặng bằng 120 block.
+  let from = null, opened = null;
   const blockSec = (block) => {
     const t = Date.now() / 1000;
     if (from === null) from = [Number(block), t];
-    return (t - from[1] + 1.8 * 120) / (Math.max(0, Number(block) - from[0]) + 120);
+    return (t - from[1] + 2.2 * 120) / (Math.max(0, Number(block) - from[0]) + 120);
   };
   // Trước mỗi lượt: SDK chỉ xét hạn của offer (3600 block ở phần lớn miner cọc rẻ), nhưng phiên này chỉ chờ được tới UNTIL.
   // Thêm một lượt (cỡ trung bình các lượt trước, dư 1/20) mà không kịp quyết toán thì thôi nhận lượt.
   globalThis[Symbol.for("flop.tooLong")] = async (live, rt) => {
     const turns = BigInt(live.session.turnsVerified()), gn = live.session.aggregateGn();
     const { block, channel: c } = await globalThis[Symbol.for("flop.settleRead")](() => rt.channel(live.channelId));
-    const pace = blockSec(block);
+    // 27/12: 5DZeN15z chạy 25 lượt lúc chain 2,13 s/block, trong lúc chờ chain chậm dần tới 2,56 -> hụt ~118 block, miner không
+    // được trả. Tính chain chậm hơn mức vừa đo SLOW lần: bớt 2-3 lượt, đổi lại phiên dài không mất trắng.
+    const pace = blockSec(block) * SLOW;
+    if (c) opened = c.authoredOpenedAt;
     if (turns < 1n) return false;
     if (!c || c.snapshotCap == null || c.currentCap == null) return false;       // để SDK tự xét
     const cap = c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
@@ -2011,7 +2014,8 @@ if (UNTIL > 0) {
       process.stderr.write("[settle-wait] đủ hạn mức ở block thứ " + elapsed + " — đóng kênh\\n");
       need = null;
     }
-    near = short && Date.now() + (need - Number(elapsed)) * 2000 <= UNTIL + GRACE;
+    const pace = opened === null ? 2.2 : blockSec(opened + elapsed);        // tốc độ đo được, không đoán 2 s/block
+    near = short && Date.now() + (need - Number(elapsed)) * pace * 1000 <= UNTIL + GRACE;
     if (!short) return;
     const ms = Math.min(POLL, (need - Number(elapsed)) * Number(blockMs || 1000n) - 3000, UNTIL - Date.now());
     if (ms > 0) {

@@ -8499,6 +8499,46 @@ console.log(JSON.stringify([await ask(7, 1200n, 10n), await ask(8, 1200n, 10n), 
     assert json.loads(r.stdout) == [False, True, False, False, True, False, False], r.stderr
 
 
+def test_long_session_survives_a_chain_that_slows_down(tmp_path):
+    """27/12: 25 lượt nhận lúc chain 2,13 s/block, sau đó chain chậm tới 2,56 -> hụt 118 block, cả phiên không được trả."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "main.mjs").write_text("""
+const T0 = 1e12, S = (n) => Symbol.for("flop." + n);
+let now = T0;
+Date.now = () => now;
+globalThis.setTimeout = (f, ms) => { now += ms; queueMicrotask(f); return 0; };
+const ask = globalThis[S("tooLong")];
+// kênh thật: 19.076 Gn/block, ~1,45 triệu Gn/lượt, ~38 s/lượt; chain 2,13 s/block trong 1000 s đầu, sau đó 2,3
+const cap = 19076n, gn = 1456000n;
+const session = (turns) => ({ channelId: "0x", session: { turnsVerified: () => turns, aggregateGn: () => BigInt(turns) * gn } });
+const block = (t) => BigInt(Math.floor(t <= 1000 ? t / 2.13 : 1000 / 2.13 + (t - 1000) / 2.3));
+let turns = 0, t = 40;
+for (; turns < 60; turns++, t += 38) {
+  now = T0 + t * 1000;
+  const at = block(t);
+  if (await ask(session(turns), { channel: async () => ({ block: 5000n + at, channel: { snapshotCap: cap, currentCap: cap, maxDuration: 2400n, authoredOpenedAt: 5000n } }) })) break;
+}
+const need = (BigInt(turns) * gn + cap - 1n) / cap;
+let ready = t;
+while (block(ready) < need) ready++;
+// còn thiếu 118 block lúc hết giờ chờ, chain 2,25 s/block: vẫn chờ nốt; thiếu 200 block thì thôi
+const until = T0 + 4000 * 1000, wait = [];
+for (const miss of [118n, 200n]) {
+  now = until;
+  await globalThis[S("settleNote")](cap * 1908n, cap, 1908n - miss, 1000n);
+  wait.push(globalThis[S("settleLimit")](600) === Infinity);
+}
+process.stdout.write(JSON.stringify([turns, ready, wait]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_SETTLE_UNTIL_MS": str(10 ** 12 + 4000 * 1000)}
+    r = subprocess.run([node, str(tmp_path / "main.mjs")], env=env, capture_output=True, text=True, timeout=30)
+    turns, ready, wait = json.loads(r.stdout)
+    assert turns >= 20 and ready <= 4000 and wait == [True, False], (r.stdout, r.stderr[-300:])
+
+
 def test_multiturn_step_passes_the_offer_window_to_the_child_agent(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
