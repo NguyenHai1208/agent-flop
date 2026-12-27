@@ -1547,6 +1547,10 @@ _SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tri
                  "rec_tx", "hold", "mt", "fs_tx", "own_noted", "no_blame")
 _SLIM_DONE = 25
 _SLIM_DROP_ERR = 3
+# Lý do nghỉ ngắn do DÒ miner (chưa mở kênh, chưa tốn gì): mức an toàn của bản KV bỏ các mục này, quên thì chỉ dò lại. 27/12: 49 miner
+# đang nghỉ chiếm gần hết 8192 ký tự (KV còn 7/31 kênh chờ); tới khoảng 60 miner là không sao lưu được gì.
+_PROBE_WAITS = ("không đọc được session-offers", "not ready", "miner đang tạm dừng", "escrow below offer", "miner hết chỗ nhận phiên",
+                "offer above cap", "no offer", "miner không có đường xin offer (404)", "chỉ còn ít chỗ")
 
 
 def _kv_err(e) -> str:
@@ -1609,6 +1613,9 @@ def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
                 q["wait_why"] = q["wait_why"].encode("ascii", "ignore").decode()[:24]
         if safe:
             q.pop("fail_streak", None)
+            if v.get("wait_why") in _PROBE_WAITS and int(v.get("wait_until") or 0) <= now + ERROR_BACKOFF_SEC:
+                q.pop("wait_until", None)
+                q.pop("wait_why", None)
             if isinstance(q.get("unknown_until"), (int, float)) and q["unknown_until"] <= now and "unknown_nonce" not in q:
                 q = {f: x for f, x in q.items() if not f.startswith("unknown_")}
         if q:
@@ -7121,6 +7128,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session,
                    "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}}
+            asked.pop(_mkey(m["miner"]), None)         # offer dùng MỘT lần: mở lại miner này trong cùng lượt thì xin offer mới
             base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
                 lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,
                                                                  runner=runner, log=log)))

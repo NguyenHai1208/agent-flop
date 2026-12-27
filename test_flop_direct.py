@@ -5307,6 +5307,9 @@ def _two_on_one(monkeypatch, shares, per_miner="2", same_nonce=False, **kw):
         monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
     want, enough, n, served = kw.pop("want", 3), threading.Event(), [0], {}
+    only_first = kw.pop("only_first", False)         # chỉ MINER nhận phiên, các phiên nối tiếp nhau
+    if only_first:
+        monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "1")
 
     class Par(_ParLaunchCLI):
         def __call__(self, cmd, env, timeout):
@@ -5323,6 +5326,8 @@ def _two_on_one(monkeypatch, shares, per_miner="2", same_nonce=False, **kw):
 
     def ask(endpoint):
         who = {"m1": MINER, "m2": M2, "m3": M3}[endpoint.split("//")[1].split(".")[0]]
+        if only_first and who != MINER:
+            return []
         n[0] += 1
         row = offer(miner=who, min_escrow=46 * 10 ** 16, model_hash={MINER: MH, M2: MH, M3: MH2}[who], max_turns=64)
         row["offer"].update(maxDuration="2400", nonce="7" if same_nonce else str(100 + n[0]))
@@ -5360,6 +5365,27 @@ def test_no_second_session_when_off_or_same_offer_or_not_fast(monkeypatch, three
 def test_a_second_session_never_spends_below_the_reserve(monkeypatch, three_miners):
     who, runs, logs, r, st, _ = _two_on_one(monkeypatch, (FAST, SLOW, SLOW), want=1, balance_fn=lambda a: Decimal("1.4"))
     assert who == [MINER] and any("số dư không đủ" in x for x in logs), (who, logs)
+
+
+def test_reopening_a_miner_in_one_run_asks_for_a_new_offer(monkeypatch, three_miners):
+    """27/12: phiên thứ hai, thứ ba trên cùng miner nhận lại offer của phiên đầu (offer dùng một lần)."""
+    *_, r, st, served = _two_on_one(monkeypatch, (FAST, 1, 1), want=1, per_miner="1", only_first=True)
+    assert r["opened"] == 3 and len({v[0] for v in served.values()}) == 3, served
+
+
+def test_backup_drops_short_probe_waits_before_pending_channels():
+    """Nhiều miner nghỉ ngắn không được đẩy kênh chờ khỏi bản KV; khoản giữ và lệnh nghỉ vì phiên hỏng vẫn còn."""
+    probe = {f"p{i}": {"wait_until": NOW + 900, "wait_why": w, "fail_streak": 1} for i, w in enumerate(
+        ("không đọc được session-offers", "not ready", "escrow below offer", "miner đang tạm dừng", fd.BUSY_WHY))}
+    kept = {"failed": {"wait_until": NOW + 900, "wait_why": "session failed"},
+            "long": {"wait_until": NOW + 6 * 3600, "wait_why": "not ready"},
+            "unknown": {"wait_until": NOW + 900, "wait_why": "not ready", "unknown_until": NOW + 5000, "unknown_nonce": 4}}
+    g = {"miners": {**probe, **kept}, "pending": [{"channel": "0x" + "1" * 64, "ts": NOW, "error": "x"}]}
+    lv = fd._slim_level(g)
+    assert set(fd.durable_view(g, lv, NOW)["miners"]) == set(probe) | set(kept)          # chỉ bỏ ở mức an toàn
+    v = fd.durable_view(g, lv + 1, NOW)
+    assert set(v["miners"]) == set(kept) and v["miners"]["unknown"]["unknown_nonce"] == 4 and len(v["pending"]) == 1
+    assert v["miners"]["failed"]["wait_until"] == NOW + 900
 
 
 def test_two_unknown_sessions_on_one_miner_keep_the_lower_nonce():
@@ -6141,7 +6167,8 @@ def test_repeated_deadline_failures_mark_a_miner_slow():
 # --- sao lưu KV rút gọn mạnh (19/12: 24 430 ký tự > 8192) ----------------------------------------------------------
 
 def _heavy_state(now):
-    miners = {f"{i:064x}": {"wait_until": now - 100 if i % 2 else now + 3000, "wait_why": "miner hết chỗ nhận phiên",
+    miners = {f"{i:064x}": {"wait_until": now - 100 if i % 2 else now + 3000,
+                            "wait_why": "miner hết chỗ nhận phiên" if i % 8 else "session failed",
                             "cap": 130.5, "sessions": 12, "probe_at": now, "last_used": now, "own_ok": now,
                             "own_fail": now, "own_hist": [[now, 1]] * 10, "own_opens": [now] * 10, "turn_s": 65.4,
                             "turn_at": now, "slow_fails": [now], "fail_streak": 1} for i in range(65)}
@@ -6167,7 +6194,8 @@ def test_heavy_direct_state_still_fits_the_kv_limit(monkeypatch):
     assert any(p.get("fs_tx") == "0xf5" and p.get("force") for p in body["pending"])     # kênh chờ finalize giữ lại
     assert all(p["error"] == "mt-orphan" for p in body["pending"] if p.get("error"))
     held = [v for v in body["miners"].values()]
-    assert held and all(v.get("wait_until", 0) > now for v in held)                    # chỉ miner đang bị giữ
+    # Chỉ miner đang bị giữ thật (phiên hỏng), và đủ cả 9; nghỉ ngắn do dò miner thì quên được.
+    assert len(held) == 9 and all(v["wait_until"] > now and v["wait_why"] == "session failed" for v in held), held
     assert any("mức rút gọn" in x for x in logs), logs
 
 
