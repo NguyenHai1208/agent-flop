@@ -5298,10 +5298,10 @@ def test_parallel_multiturn_sessions_use_separate_homes(monkeypatch, three_miner
     assert r["opened"] == 3 and len(st[fd.KEY]["pending"]) == 3
 
 
-def _two_on_one(monkeypatch, shares, per_miner="2", same_nonce=False, **kw):
+def _two_on_one(monkeypatch, shares, per_miner="2", same_nonce=False, sessions="3", **kw):
     """Chạy 3 phiên song song (chờ nhau) với phần chia công suất `shares` của MINER, M2, M3 -> (miner từng phiên, phiên, log, kết quả, st)."""
     import threading
-    for k, v in {"MULTITURN": "on", "MAX_FLOP": "1.25", "PARALLEL": "3", "MAX_PER_RUN": "3", "ESCROW_BY_OFFER": "on",
+    for k, v in {"MULTITURN": "on", "MAX_FLOP": "1.25", "PARALLEL": sessions, "MAX_PER_RUN": sessions, "ESCROW_BY_OFFER": "on",
                  "MT_TURNS": "10", "MT_MIN_TURNS": "10", "LONG_PROMPT_BYTES": "120000", "MT_TURNS_MAX": "36",
                  "SESSIONS_PER_MINER": per_miner, "SLOT_WATCH_SEC": "0"}.items():
         monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
@@ -5349,6 +5349,32 @@ def test_a_fast_miner_gets_a_second_session_when_no_other_fast_one_is_free(monke
     assert len({c["env"]["HOME"] for c in runs}) == 3 and len(st[fd.KEY]["pending"]) == 3
     assert sorted(len(v) for v in served.values()) == [1, 1, 1] and len({v[0] for v in served.values()}) == 3, served
     assert "attempt" not in st[fd.KEY] and any("phiên thứ hai cùng lúc" in x for x in logs)
+
+
+def test_four_sessions_run_at_once_with_at_most_two_per_miner(monkeypatch, three_miners):
+    """27/12: 4 phiên cùng lúc; mỗi phiên một HOME và một offer riêng, không miner nào quá 2 phiên."""
+    who, runs, logs, r, st, served = _two_on_one(monkeypatch, (FAST, SLOW, SLOW), sessions="4", want=4)
+    assert sorted(who) == sorted([MINER, MINER, M2, M3]) and r["opened"] == 4, (who, logs)
+    assert len({c["env"]["HOME"] for c in runs}) == 4 and len(st[fd.KEY]["pending"]) == 4
+    assert len({v[0] for v in served.values()}) == 4, served
+
+
+@pytest.mark.parametrize("balance, opened", [("5.9", 0), ("6.11", 1), ("9.0", 2), ("12", 4)])
+def test_four_sessions_still_leave_the_fee_reserve(monkeypatch, three_miners, balance, opened):
+    """Chưa đủ tiền cho 4 phiên thì mở ít hơn; sau khi trừ cọc và phí (1 mỗi phiên) ví vẫn còn >= 4.5 FLOP."""
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "4.5")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    who, runs, logs, r, st, _ = _two_on_one(monkeypatch, (FAST, SLOW, SLOW), sessions="4", want=max(1, opened),
+                                            balance_fn=lambda a: Decimal(balance))
+    spent = sum(Decimal(str(p["max_flop"])) + 1 for p in st[fd.KEY].get("pending") or [])
+    assert Decimal(balance) - spent >= Decimal("4.5"), (who, spent, logs)
+    assert len(who) == opened, (who, spent, logs)
+
+
+def test_workflow_runs_four_sessions():
+    wf = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    for name in ("MAX_PER_RUN", "PARALLEL"):
+        assert f"vars.FLOP_DIRECT_{name} || '4' }}}}" in wf
 
 
 def test_another_free_fast_miner_goes_before_a_second_session(monkeypatch, three_miners):
