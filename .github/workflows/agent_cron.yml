@@ -458,7 +458,7 @@ jobs:
           # nhận kênh cọc <= 1,25. Thử trước bậc 1; vẫn phải đạt nấc PAID nên miner đang kém tự đứng ngoài cho tới khi hồi lại.
           # 27/12 (chiều): bỏ 4 miner FLOPMesh đòi cọc 7,5 (phiên 1-2 FLOP của họ gần như của một ví) và 5HEW99y1 (đổi sang DeepSeek); thêm miner
           # đòi <= 1,25 có >= 5 phiên thật từ 20 lượt trong mẫu 24 giờ. Giá đòi đọc từ flopmesh.com/api/miners, kênh từ explorer.
-          # 27/12 (chủ ví): chỉ mở phiên với nhóm nhiều lượt; hết chỗ thì 3 phút hỏi lại một lần, đủ chừng này giây mà nhóm vẫn chưa mở
+          # 27/12 (chủ ví): chỉ mở phiên với nhóm nhiều lượt; hết chỗ thì khoảng 5 giây hỏi lại một lần, đủ chừng này giây mà nhóm vẫn chưa mở
           # được phiên nào thì mới dùng miner nhóm khác. 0 = không chờ (nhóm chỉ đứng trước).
           FLOP_DIRECT_LONG_FIRST_SEC: ${{ vars.FLOP_DIRECT_LONG_FIRST_SEC || '3600' }}
           FLOP_DIRECT_LONG_MINERS: ${{ vars.FLOP_DIRECT_LONG_MINERS || '5E7dXHWN 5CMBruXS 5C4xZQPc 5FRXQa8p 5HmUC88G 5C5jmaUn 5D51RcKg 5HpfwAa7 5F6TTfpV 5F9XDSgB 5H8u1EGE 5GKuMoQb 5HorqUuJ 5EKz9dHu 5Deo2yG1 5EfLZzLx 5FF8tCmM 5Ci8KZWN 5F1orjob 5Fq8bavJ 5Da1DmSG 5Hh5PyHB 5FYxaLeE 5CFMHMQ1 5GNudGDL 5G6m5T9Q 5Dnc5WcP 5Exw3V7e 5GCXvHBw 5DZeN15z' }}

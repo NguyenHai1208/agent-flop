@@ -743,9 +743,6 @@ def long_miners() -> tuple:
     return tuple(x for x in re.split(r"[\s,;|]+", _env("FLOP_DIRECT_LONG_MINERS")) if len(x) >= 8)
 
 
-LONG_ASK_SEC = 180                 # đang chờ nhóm nhiều lượt: hỏi lại chỗ trống mỗi chừng này giây
-
-
 def long_first_sec() -> int:
     """FLOP_DIRECT_LONG_FIRST_SEC: chỉ mở phiên với nhóm nhiều lượt trong chừng này giây; hết mà nhóm chưa mở được phiên nào thì mới
     dùng miner nhóm khác. 0 (mặc định) = nhóm chỉ đứng trước như cũ, không chờ."""
@@ -4802,7 +4799,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None, chain_room_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -5562,7 +5559,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] miner {m['miner'][:8]}… có giá trong catalog trở lại — hết nghỉ sớm {left // 60} phút")
 
     # Chờ nhóm nhiều lượt (27/12, chủ ví): g["long_wait"] = {"since": bắt đầu chờ, "rich": ví đủ tiền cho miner của nhóm}.
-    long_hold = {"ids": set(), "on": False, "room_at": 0}
+    long_hold = {"ids": set(), "on": False, "refused": set()}
 
     def long_left() -> int:
         """Số giây còn phải chờ nhóm nhiều lượt trước khi dùng miner nhóm khác."""
@@ -6324,6 +6321,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             c = st.get("ccap")
             c = list(c) if isinstance(c, list) and len(c) >= 5 else [0, 1, 0, 0.0, 0, 0]
             c[0], c[1], c[2], c[3] = int(now), 1, 0, 0.0
+            long_hold["refused"].add(_mkey(m["miner"]))
             st.update(ccap=c, wait_until=now + 180, wait_why=BUSY_WHY)
             watch["fit"].pop(_mkey(m["miner"]), None)
             if "minercapacityfullyreserved" in low:
@@ -6533,12 +6531,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return _mkey(x["miner"]) in long_hold["ids"]
 
     def full_long():
-        """Đang chờ nhóm nhiều lượt: miner của nhóm chỉ vướng "kín chỗ trên chain" (đọc lại công suất là có thể dùng được)."""
-        if chain_room_fn is None or not long_only():
+        """Đang chờ nhóm nhiều lượt: miner của nhóm chỉ vướng "kín chỗ trên chain" (số đọc đầu lượt). Vẫn hỏi thẳng miner mỗi vòng canh:
+        miner ký offer là có chỗ trở lại. Miner đã ký mà lúc mở chain vẫn báo kín ("refused") thì thôi tới lượt sau."""
+        if not long_only():
             return []
         got = []
         for x in rr:
-            if not in_long(x) or not x.get("endpoint") or flying(x) or blocked(x) != "chain_full":
+            if not in_long(x) or not x.get("endpoint") or flying(x) or blocked(x) != "chain_full" \
+                    or _mkey(x["miner"]) in long_hold["refused"]:
                 continue
             k = "full:" + _mkey(x["miner"])
             if k not in watch["fit"]:
@@ -6552,29 +6552,6 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 got.append(x)
         return got
 
-    def reread_room() -> list:
-        """Mỗi LONG_ASK_SEC đọc lại công suất on-chain của các miner full_long() -> khoá các miner vừa có chỗ."""
-        long_hold["room_at"] = long_hold["room_at"] or watch["spent"] + LONG_ASK_SEC
-        if watch["spent"] + SLOT_WATCH_EVERY < long_hold["room_at"]:
-            return []
-        full = full_long()
-        if not full:
-            return []
-        t1 = clock()
-        try:
-            rows = chain_room_fn([x["miner"] for x in full]) or {}
-        except Exception as e:
-            log(f"[direct] đọc lại công suất nhóm nhiều lượt lỗi ({type(e).__name__}) — thử lại sau {LONG_ASK_SEC // 60} phút")
-            rows = {}
-        apply_chain_caps({"miners": ms}, rows, now)
-        watch["spent"] += int(clock() - t1)
-        long_hold["room_at"] = watch["spent"] + LONG_ASK_SEC
-        got = [x for x in full if not blocked(x)]
-        for x in got:
-            asked.pop(_mkey(x["miner"]), None)
-            log(f"[direct] miner {x['miner'][:8]}… có chỗ trở lại trên chain — xin offer")
-        return [_mkey(x["miner"]) for x in got]
-
     def busy_list():
         got = []
         for x in sorted(rr, key=watch_rank):                          # sort ổn định: cùng hạng giữ thứ tự nhóm
@@ -6587,13 +6564,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return got
 
     def watch_round(busy):
-        """Một vòng canh: chờ rồi hỏi lại các miner `busy`; miner ký thì thả ra cho vòng chính mở phiên."""
+        """Một vòng canh: chờ rồi hỏi lại các miner `busy` (và miner full_long()); miner ký thì thả ra cho vòng chính mở phiên."""
+        full = {_mkey(x["miner"]) for x in full_long()}
+        busy = busy + full_long()
         t0 = clock()
         _sleep(SLOT_WATCH_EVERY)
-        slow_ask = long_only()                                       # chờ nhóm nhiều lượt: mỗi miner hỏi lại mỗi LONG_ASK_SEC
-        if slow_ask:
-            for x in busy:
-                watch["next"].setdefault(_mkey(x["miner"]), watch["spent"] + LONG_ASK_SEC)
         # Mốc theo watch["spent"]: vòng này rơi vào giây spent + SLOT_WATCH_EVERY của đợt canh.
         eps = {str(x["endpoint"]).rstrip("/"): x for x in busy
                if watch["next"].get(_mkey(x["miner"]), 0) <= watch["spent"] + SLOT_WATCH_EVERY}
@@ -6602,22 +6577,25 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need, limit) if eps else {}
         watch["spent"] += max(SLOT_WATCH_EVERY, int(clock() - t0))
         mailbox = clock() >= float(mail_down.get("until") or 0)       # mailbox còn sống: miner hết offer vẫn xét ở đó
-        free = reread_room()
+        free = []
         for ep, rows in got.items():
             x, k, why = eps[ep], _mkey(eps[ep]["miner"]), OFFER_STATUS.get(ep) or ""
             s = mstate(x)
             wait_s, wait_why = offer_refusal_wait(why)
-            if not rows and wait_why == PAUSED_WHY:
+            if not rows and wait_why == PAUSED_WHY and not long_only():
                 watch["next"][k] = watch["spent"] + SLOT_WATCH_PAUSED_EVERY
-            if slow_ask:
-                watch["next"][k] = watch["spent"] + LONG_ASK_SEC
             low = offer_rows_min(rows)
             if low is not None:
                 note_offer_min(s, low, now)
             if over_cap(s, now, limit) and rows:
                 s.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="escrow below offer")
                 log(f"[direct] miner {x['miner'][:8]}… có chỗ nhưng đòi cọc {_flop_str(low)} FLOP, trên trần {limit} — bỏ qua")
+            elif k in full and not rows:
+                if wait_why not in (*WATCH_WHY, FEE_WHY):             # hỏng / từ chối kiểu khác: thôi hỏi miner này
+                    s.update(wait_until=now + wait_s, wait_why=wait_why)
             elif rows or (mailbox and not offer_declined(why)):
+                if k in full:
+                    s["ccap"][2] = 1
                 asked[k] = rows
                 offer_cache.pop(k, None)
                 s.pop("wait_until", None)
@@ -6703,7 +6681,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if can_watch():
                     if not watch["logged"]:
                         watch["logged"] = True
-                        log(f"[direct] nhóm nhiều lượt chưa có chỗ — hỏi lại mỗi {LONG_ASK_SEC // 60} phút, còn "
+                        log(f"[direct] nhóm nhiều lượt chưa có chỗ — hỏi lại mỗi {SLOT_WATCH_EVERY} giây, còn "
                             f"{(long_left() + 59) // 60} phút mới dùng miner khác: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy + full_long())
                             if long_only() and (busy or full_long()) else

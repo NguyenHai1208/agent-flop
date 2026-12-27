@@ -5524,10 +5524,10 @@ def _gone(miner, mh):
     raise e
 
 
-def _long_first(monkeypatch, st, now=NOW, free=(), free_at=None, watch="480", **kw):
+def _long_first(monkeypatch, st, now=NOW, free=(), free_at=None, watch="480", cli=None, **kw):
     """Một lượt với M2 là nhóm nhiều lượt; `free` = miner ký offer ngay, `free_at` = M2 ký từ giây canh thứ mấy.
     -> (miner đã mở, [(giây, miner)] các lần hỏi, log, kết quả)."""
-    clock, asked, logs, cli = [0.0], [], [], MultiCLI()
+    clock, asked, logs, cli = [0.0], [], [], cli or MultiCLI()
     monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", M2[:8])
     monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "3600")
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", watch)
@@ -5545,12 +5545,12 @@ def _long_first(monkeypatch, st, now=NOW, free=(), free_at=None, watch="480", **
     return cli.miners(), asked, logs, r
 
 
-def test_only_the_long_turn_group_is_asked_every_three_minutes_for_one_hour(monkeypatch, three_miners):
-    """27/12 (chủ ví): nhóm nhiều lượt hết chỗ thì 3 phút hỏi lại một lần; đủ 1 giờ không có mới dùng miner khác."""
+def test_only_the_long_turn_group_is_asked_every_five_seconds_for_one_hour(monkeypatch, three_miners):
+    """27/12 (chủ ví): nhóm nhiều lượt hết chỗ thì khoảng 5 giây hỏi lại một lần; đủ 1 giờ không có mới dùng miner khác."""
     st = {}
     got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m3"))
-    assert got == [] and asked == [(0, "m2"), (180, "m2"), (360, "m2")], (got, asked)
-    assert st[fd.KEY]["long_wait"]["since"] == NOW and any("hỏi lại mỗi 3 phút" in x for x in logs), logs
+    assert got == [] and asked == [(t, "m2") for t in range(0, 481, 5)], (got, asked[:9], len(asked))
+    assert st[fd.KEY]["long_wait"]["since"] == NOW and any("hỏi lại mỗi 5 giây" in x for x in logs), logs
     got, asked, *_ = _long_first(monkeypatch, st, now=NOW + 900, free=("m1", "m3"))              # lượt sau: hỏi lại ngay, vẫn chờ
     assert got == [] and asked[0] == (0, "m2") and st[fd.KEY]["long_wait"]["since"] == NOW
     got, asked, logs, _ = _long_first(monkeypatch, st, now=NOW + 3600, free=("m1", "m3"))
@@ -5559,10 +5559,10 @@ def test_only_the_long_turn_group_is_asked_every_three_minutes_for_one_hour(monk
     assert _long_first(monkeypatch, st, now=NOW + 4000, free=("m1", "m3"))[0] == []
 
 
-def test_the_long_turn_group_opens_as_soon_as_a_three_minute_check_finds_room(monkeypatch, three_miners):
+def test_the_long_turn_group_opens_within_seconds_of_a_free_slot(monkeypatch, three_miners):
     st = {}
     got, asked, *_ = _long_first(monkeypatch, st, free=("m1", "m3"), free_at=200)
-    assert got == [M2] and [t for t, _ in asked][:3] == [0, 180, 360] and {k for _, k in asked} == {"m2"}
+    assert got == [M2] and [t for t, _ in asked][-2:] == [195, 200] and {k for _, k in asked} == {"m2"}
 
 
 def test_other_miners_are_used_in_the_same_run_when_the_hour_ends(monkeypatch, three_miners):
@@ -5595,16 +5595,25 @@ def test_a_once_cheap_group_miner_does_not_make_a_poor_wallet_look_rich(monkeypa
     assert got == [] and {k for _, k in asked} == {"m2"} and st[fd.KEY]["long_wait"]["since"] == NOW + 900
 
 
-def test_a_long_turn_miner_full_on_chain_is_checked_again_every_three_minutes(monkeypatch, three_miners):
-    reads = []
+def _full_group(**kw):
+    return {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(M2): {"ccap": [NOW, 1, 0, 0.0, 9, 5], **kw}}}}
 
-    def room(miners):
-        reads.append(list(miners))
-        return {M2: {"cap": 100, "free": 50 if len(reads) > 1 else 0, "rate": 5, "live": True, "fits": len(reads) > 1, "n": 1}}
-    full = {fd._mkey(M2): {"ccap": [NOW, 1, 0, 0.0, 9, 5]}}
-    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": full}}
-    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m2", "m3"), chain_room_fn=room)
-    assert got == [M2] and reads == [[M2], [M2]] and 350 <= asked[0][0] <= 365, (got, reads, asked, logs)
+
+def test_a_long_turn_miner_full_on_chain_is_asked_directly_every_five_seconds(monkeypatch, three_miners):
+    """Đọc công suất trên chain mất ~15 giây một lần: hỏi thẳng miner, miner ký là có chỗ trở lại."""
+    st = _full_group()
+    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m3"), free_at=100)
+    assert got == [M2] and asked[:20] == [(t, "m2") for t in range(5, 101, 5)], (got, asked, logs)
+    assert any("vừa có chỗ sau 100 giây canh" in x for x in logs) and st[fd.KEY]["miners"][fd._mkey(M2)]["ccap"][2:] == [1, 0.0, 9, 5]
+    st = _full_group()
+    got, asked, logs, _ = _long_first(monkeypatch, st)                             # vẫn kín: hỏi đều, không đổi trạng thái của miner
+    assert got == [] and len(asked) == 96 and "wait_why" not in st[fd.KEY]["miners"][fd._mkey(M2)]
+
+
+def test_a_signed_offer_the_chain_still_refuses_is_not_tried_again_in_the_run(monkeypatch, three_miners):
+    """Miner ký offer nhưng chain vẫn báo kín lúc mở (chưa ký giao dịch, không mất phí): không gọi CLI lại mãi trong lượt."""
+    got, asked, logs, r = _long_first(monkeypatch, _full_group(), free=("m2",), cli=MultiCLI(by_miner={M2: _refused(_FULL)}))
+    assert got == [M2] and r["opened"] == 0 and any("vừa kín chỗ trên chain" in x for x in logs), (got, logs)
 
 
 def test_long_first_off_keeps_using_every_miner(monkeypatch, three_miners):

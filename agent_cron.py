@@ -5883,14 +5883,6 @@ def direct_chain_caps(state: dict, now: int, run=None) -> None:
           f"{st['full']} kín chỗ (block {meta.get('block')}, {time.monotonic() - t0:.0f}s)")
 
 
-def direct_chain_room(miners) -> dict:
-    """Đọc lại công suất on-chain của vài miner GIỮA lượt (lúc chờ nhóm nhiều lượt có chỗ). -> {địa chỉ: số liệu}."""
-    import flop_direct
-    if not flop_direct.chain_caps_on() or not miners:
-        return {}
-    return flop_direct.parse_chain_caps(flop_direct.read_chain_caps(miners, timeout=60))[1]
-
-
 def direct_directory_rows() -> list:
     """Các dòng của danh bạ miner công khai (FLOP_DIRECT_DIRECTORY_URL); [] khi tắt. Lỗi mạng / sai dạng -> ném."""
     import flop_direct
@@ -6529,7 +6521,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
             ready_fn=lambda m: direct_miner_ready(m, testnet), tick_fn=mid_claim, fee_mult_fn=fee_mult,
-            catalog_fn=catalog, focus=focus, chain_room_fn=direct_chain_room)
+            catalog_fn=catalog, focus=focus)
         store.stop()
         if store.tries:
             print(f"[direct] danh mục dự phòng: đọc lại được {store.good}/{store.tries} lần trong lượt")
