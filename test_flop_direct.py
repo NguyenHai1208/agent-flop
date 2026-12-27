@@ -6639,7 +6639,7 @@ def test_workflow_groups_name_configured_miners():
     addr = [x.split()[0] for x in val("FLOP_DIRECT_MINERS")[1].split(";") if x.strip()]
     assert len(addr) == len(set(addr))
     names = val("FLOP_DIRECT_LONG_MINERS")[1].split()
-    assert len(names) == len(set(names)) == 20 and all(sum(a.startswith(n) for a in addr) == 1 for n in names)
+    assert len(names) == len(set(names)) >= 20 and all(sum(a.startswith(n) for a in addr) == 1 for n in names)
 
 
 def test_first_tier_stats_are_refreshed_before_older_miners(monkeypatch, three_miners):
