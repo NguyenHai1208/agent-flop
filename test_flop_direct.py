@@ -5596,6 +5596,25 @@ def test_a_wallet_too_poor_for_a_miner_stops_asking_it_for_offers(monkeypatch, t
     assert got == [M2] and asked
 
 
+def test_no_session_is_opened_when_the_wallet_balance_cannot_be_read(monkeypatch, three_miners):
+    """27/12: RPC và explorer cùng lỗi -> bot mở phiên mà không kiểm mức chừa của ví."""
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_BY_OFFER", "on")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "4.5")
+
+    def boom(a):
+        raise TimeoutError("x")
+    for reads, opened in (([None] * 9, False), ([boom] * 9, False), ([None, boom, "30"], True), (["30"], True)):
+        left = list(reads)
+
+        def bal(a):
+            v = left.pop(0)
+            return v(a) if callable(v) else v
+        got, asked, logs, r = _long_first(monkeypatch, {}, free=("m2",), balance_fn=bal)
+        assert got == ([M2] if opened else []), (reads, logs)
+        if not opened:
+            assert r["outcome"] == "balance_unread" and asked == [] and len(left) == 9 - fd.BALANCE_READS, (r, asked, left)
+
+
 def test_a_group_miner_that_is_not_ready_is_asked_again_in_the_same_run(monkeypatch, three_miners):
     """27/12 07:04Z: 5G6m5T9Q báo chưa ready là nghỉ 30 phút dù đang chờ riêng nhóm nhiều lượt."""
     for why, hold, opened in ((fd.NOT_READY_NOW, True, [M2]), ("info-proof không trả lời (TimeoutError)", True, []),

@@ -172,6 +172,7 @@ UNSUPPORTED_BACKOFF_SEC = 24 * 3600
 # Kiểm miner SẴN SÀNG ngay trước phiên (POST <endpoint>/session/info-proof như SDK, không ký, không tốn FLOP): miner
 # không trả lời / chưa ready / sai tài khoản / sai genesis / sai model thì bỏ qua lượt này, thử miner khác, kiểm lại
 # sau chừng này — thay vì mất trọn một phiên ~13 phút (30/11: phiên hỏng chiếm cả lượt).
+BALANCE_READS = 3                   # đọc số dư ví đầu lượt: số lần thử trước khi bỏ lượt
 NOT_READY_NOW = "miner báo chưa ready"
 NOT_READY_BACKOFF_SEC = 1800
 READY_TIMEOUT_SEC = 20
@@ -5727,14 +5728,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def avail():
         if not bal["read"]:
             bal["read"] = True
-            if balance_fn is not None:
+            for i in range(BALANCE_READS if balance_fn is not None else 0):
+                if i:
+                    _sleep(2)
                 try:
                     b = balance_fn(addr)
                     if b is not None:
                         bal["avail"] = Decimal(str(b)) - hold_back()
                         out["balance"] = float(b)
+                        break
                 except Exception as e:
-                    log(f"[direct] đọc số dư ví lỗi ({type(e).__name__}) — không thu escrow theo số dư lượt này")
+                    log(f"[direct] đọc số dư ví lỗi ({type(e).__name__})")
         return None if bal["avail"] is None else bal["avail"] - next_fee()
 
     def next_fee() -> Decimal:
@@ -5810,6 +5814,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] nhóm nhiều lượt ({len(grp)} miner) được ưu tiên: " + (
                 f"còn {(long_left() + 59) // 60} phút chờ nhóm rồi mới dùng miner khác" if long_hold["on"]
                 else f"đã chờ đủ {long_first_sec() // 60} phút — dùng cả miner nhóm khác"))
+    # Không biết số dư thì không giữ được mức chừa của ví (27/12: RPC và explorer cùng lỗi -> trước đây vẫn mở phiên, không kiểm).
+    if escrow_by_offer() and cfg["fee_reserve"] > 0 and balance_fn is not None and avail() is None:
+        return done("balance_unread", reason=f"không đọc được số dư ví sau {BALANCE_READS} lần — lượt này không mở phiên")
     # Ví không đủ cho cả mức cọc thấp nhất từng biết: dừng ngay, khỏi dò miner / canh chỗ ~10 phút (24/12: 0.48 FLOP dùng
     # được, miner đòi từ 0.5). Quá OVER_CAP_SEC không ai ký offer nào thì vẫn dò lại một lượt, phòng miner hạ giá.
     if escrow_by_offer():
