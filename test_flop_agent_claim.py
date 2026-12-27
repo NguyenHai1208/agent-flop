@@ -1222,6 +1222,38 @@ def test_each_burst_starts_with_a_new_nonce_unless_the_faucet_may_have_seen_the_
     assert {n for _, n in c.sent} == {held}
 
 
+def test_an_uncertain_nonce_is_replaced_after_30_minutes_and_its_late_money_is_still_seen(monkeypatch, plain):
+    """27/12: đơn hết giờ chờ lúc 05:01Z được giữ tới 6 giờ; 06:58Z lọt vào faucet thì 409 nonce_reused vì máy nhà đã dùng nonce cao hơn."""
+    c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(504, None, {})] + [EDGE25] * 14)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    held, logs = c.sent[0][1], []
+
+    def burst(rec, n, **kw):
+        c = _Clock(monkeypatch, SLOT0 + 1200 * n + 10)
+        rec, out, _ = fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=logs.append, **kw)
+        return rec, out, {x for _, x in c.sent}
+    rec, _, sent = burst(rec, 1)
+    assert sent == {held} and not any("quá 30 phút" in x for x in logs)
+    # Máy nhà chưa có chữ ký mới hơn: giữ chữ ký cũ, không bỏ lượt.
+    _, _, sent = burst(rec, 2, signer=lambda r: (r["nonce"], "0x1") if r.get("nonce") else None)
+    assert sent == {held}
+    new, _, sent = burst(rec, 2)
+    assert len(sent) == 1 and int(min(sent)) >= (SLOT0 + 2400) * 1000 and any("quá 30 phút" in x for x in logs)
+    assert new["stuck_from"] == int(held) // 1000
+    _, out, sent = burst(new, 3, grants_fn=lambda a: [_grant(SLOT0 + 300)])
+    assert out == "claimed-onchain" and not sent
+
+
+def test_an_accepted_claim_is_not_dropped_by_the_age_of_its_nonce(monkeypatch, plain):
+    """Đơn đã nhận có mốc 30 phút riêng, tính từ lúc nhận chứ không từ lúc tạo nonce."""
+    now = SLOT0 + 2410
+    rec = {"wallet": ADDR, "nonce": str((SLOT0 + 10) * 1000), "last_nonce": str((SLOT0 + 10) * 1000), "receipt": "r1", "receipt_at": now - 600}
+    c = _Clock(monkeypatch, now)
+    rec, _, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(EDGE25), sleep=c.sleep, log=lambda m: None,
+                             http_status=_status([(202, {"status": "pending"}, {"Retry-After": "600"})] * 9, []))
+    assert rec.get("receipt") == "r1" and rec["nonce"] == str((SLOT0 + 10) * 1000)
+
+
 @pytest.mark.parametrize("late", [5, 295])
 @pytest.mark.parametrize("answer", [EDGE25, (502, None, {}), (409, {"reason": "nonce_reused"}, {}), None])
 def test_a_burst_never_runs_into_the_other_lanes_window(monkeypatch, plain, late, answer):

@@ -719,6 +719,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             # Nonce cũ chưa từng tới faucet, còn bên kia có thể đã xin bằng nonce cao hơn trong khung của họ: dùng tiếp thì đúng
             # lúc lọt vào lại bị 409 nonce_reused (26/12 13:37Z). Mỗi đợt một nonce mới.
             rec["nonce"] = None
+        elif slot is not None and not rec.get("receipt") and now_i - (born_ts() or now_i) > ASYNC_MAX_AGE \
+                and (signer is None or signer({**rec, "nonce": None}) is not None):
+            # Nonce không rõ kết quả (hết giờ chờ, 504): đã gửi lại ở đợt sau mà ví vẫn chưa có tiền. Giữ tiếp thì bên kia đã xin bằng
+            # nonce cao hơn: 27/12 đơn hết giờ chờ lúc 05:01Z được giữ qua 5 đợt, 06:58Z lọt vào faucet lại bị 409 nonce_reused.
+            log(f"[claim] nonce không rõ kết quả đã quá {ASYNC_MAX_AGE // 60} phút, ví chưa có tiền — ký nonce mới")
+            let_go()
         elif (rec.get("edge") or [None])[0] != rec["nonce"]:
             rec["edge"] = [rec["nonce"], False]        # không rõ lịch sử: coi như faucet có thể đã thấy
     if burst and not wait_open():
