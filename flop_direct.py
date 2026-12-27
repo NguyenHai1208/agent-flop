@@ -754,6 +754,12 @@ def long_first_sec() -> int:
     return _int_env("FLOP_DIRECT_LONG_FIRST_SEC", 0, 0, 6 * 3600)
 
 
+def long_min_paid() -> float:
+    """FLOP_DIRECT_LONG_MIN_PAID (%): tỉ lệ PAID tối thiểu riêng của nhóm nhiều lượt, kẹp 60..80; 0 hoặc 80 = như miner khác."""
+    n = _int_env("FLOP_DIRECT_LONG_MIN_PAID", 0, 0, 80)
+    return max(60, n) / 100 if 0 < n < 80 else 0
+
+
 def long_group_only() -> bool:
     """FLOP_DIRECT_LONG_ONLY=on: chỉ mở phiên với nhóm nhiều lượt, không hết hạn chờ (27/12, chủ ví: tạm ngưng miner khác)."""
     return _env("FLOP_DIRECT_LONG_ONLY").lower() == "on" and bool(long_first_sec() and long_miners())
@@ -5405,7 +5411,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             import miner_stability
             sv = mstate(m).get("stab") or {}
             net_now = int(sv.get("at") or now) if _explorer["down"] else None
-            _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now, net_now=net_now)
+            floor = long_min_paid() if prefer_tier(m["miner"], [long_miners()]) == 0 else 0
+            _stab_cache[k] = miner_stability.score(_stab_net(m), mstate(m), now, net_now=net_now, floor=floor)
         return _stab_cache[k]
 
     def _stab_stale(m):
@@ -5434,6 +5441,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Nhóm ưu tiên đi trước, nhưng chỉ trong số miner không bị loại VÀ đạt nấc; miner không đạt vẫn ở sau.
             grp = prefer_tier(m["miner"], first)
             grp = grp if grp >= 0 else len(first)
+            if (_stab_score(m).get("tier") or 0) >= len(miner_stability.TIERS):
+                grp += 0.5                                     # nấc E (ngưỡng riêng của nhóm nhiều lượt): sau miner nấc A-D cùng nhóm
             if grp < len(first) and not no_tier and not k[0]:      # trong nhóm ưu tiên: cọc thấp + nhanh trước, rồi mới tới nấc
                 k = k[:1] + (_cheap_fast(m),) + k[1:]
                 return (k[0], no_tier, grp) + k[1:4] + (chain_load_rank(mstate(m), now),) + k[4:]
@@ -5443,7 +5452,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # Chỉ trong đoạn đầu hàng: nhóm ưu tiên, không bị loại, đạt nấc.
         if multiturn_on():
             a = 0
-            for t in range(len(first)):
+            for t in (x for i in range(len(first)) for x in (i, i + 0.5)):
                 n = a
                 while n < len(rr) and _key(rr[n])[:3] == (0, 0, t):
                     n += 1
@@ -5996,7 +6005,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # Xếp: không bị loại -> nấc cao (A > B > C) -> ví vừa được trả với miner -> điểm. Miner không đạt nấc nào (kể cả
         # chưa có số liệu mạng) không được mở (blocked "no_tier").
         _stab_sort()
-        names = [t[0] for t in miner_stability.TIERS]
+        names = [t[0] for t in miner_stability.TIERS] + ([miner_stability.FLOOR_TIER] if long_min_paid() else [])
         top = [m for m in rr if not _stab_score(m)["excl"] and _stab_score(m).get("tier") is not None]
         n_ex = sum(1 for m in rr if _stab_score(m)["excl"])
         cnt = {nm: sum(1 for m in top if _stab_score(m)["tier"] == i) for i, nm in enumerate(names)}

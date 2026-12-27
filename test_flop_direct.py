@@ -6989,6 +6989,32 @@ def test_long_turn_group_goes_before_the_first_prefer_tier(monkeypatch, three_mi
     assert M3 not in bad and bad[0] == MINER and any("nhóm nhiều lượt: 0/1" in x for x in logs), logs
 
 
+def test_only_the_long_group_accepts_miners_paid_70_percent_and_uses_them_last(monkeypatch, three_miners):
+    """27/12 (chủ ví): hạ ngưỡng chất lượng riêng nhóm nhiều lượt xuống 70%; miner nấc A-D của nhóm vẫn đi trước, nhóm khác vẫn 80%."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+
+    def rows(paid):                                                             # paid/50, phần hỏng nằm ngoài 10 kênh gần nhất
+        return _paid_rows(paid, age=3700) + _paid_rows(50 - paid, "REFUNDED", "timedout", age=20000, start=100)
+
+    def run(pct, long, **paid):
+        monkeypatch.setenv("FLOP_DIRECT_LONG_MIN_PAID", pct)
+        monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", long)
+        hist, logs, cli = {MINER: rows(paid["a"]), M2: rows(paid["b"]), M3: rows(paid["c"])}, [], MultiCLI()
+        step({}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda x: hist[x], prompts=["a", "b", "c"])
+        return list(dict.fromkeys(cli.miners())), logs                          # thứ tự miner; một miner có thể mở lại lần nữa
+    grp = f"{MINER[:8]} {M2[:8]}"
+    got, logs = run("70", grp, a=36, b=41, c=36)
+    assert got == [M2, MINER], logs                                             # M2 nấc C trước, MINER 72% sau, M3 ngoài nhóm bị loại
+    assert any("nhóm nhiều lượt: 2/2 miner đạt nấc" in x for x in logs) and any("E=1" in x for x in logs), logs
+    assert run("70", grp, a=34, b=41, c=30)[0] == [M2]                          # 68%: vẫn loại
+    for off in ("80", "0", ""):
+        assert run(off, grp, a=36, b=41, c=36)[0] == [M2]
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MIN_PAID", "20")
+    assert fd.long_min_paid() == 0.6                                            # không bao giờ dưới 60%
+    assert "vars.FLOP_DIRECT_LONG_MIN_PAID || '70' }}" in open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+
+
 def test_workflow_groups_name_configured_miners():
     """Mỗi mục của hai nhóm trong workflow khớp đúng một miner đã khai endpoint; biểu thức dưới giới hạn 21.000 ký tự của GitHub."""
     import re

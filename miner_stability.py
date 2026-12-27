@@ -50,6 +50,8 @@ RATE_N = 50                          # tỉ lệ cho NẤC tính trên tối đa
 # Không hạ dưới 80%: kênh 5 lượt khó hơn kênh thường (mỗi lượt cần ~96% để cả kênh đạt 80%).
 TIERS = (("A", 0.90, 30, 0, 3600), ("B", 0.85, 30, 1, 7200), ("C", 0.80, 20, 1, 3 * 3600),
          ("D", 0.80, 20, 2, 3 * 3600))     # D (19/12): mức cuối — như C nhưng cho 2 timeout / 10 kênh gần nhất
+# Nấc E (27/12, chủ ví): riêng miner được gọi với `floor` (nhóm nhiều lượt), PAID tối thiểu = floor; còn lại như D. Xếp sau A-D.
+FLOOR_TIER = "E"
 OWN_FAIL_REST_SEC = 6 * 3600         # ví hỏng 1 lần với miner -> nghỉ 6 giờ
 OWN_FAIL2_REST_SEC = DAY             # hỏng 2 lần / 24 giờ -> nghỉ 24 giờ
 EXCL_RECENT_TIMEOUTS = (10, 3)       # >= 3 timeout trong 10 kênh đã quyết định gần nhất
@@ -237,8 +239,8 @@ def own_recent_paid(st: dict, now: int) -> bool:
     return bool(h) and bool(max(h, key=lambda x: int(x[0]))[1])
 
 
-def tier(net: dict, now: int) -> tuple:
-    """(chỉ số nấc 0..len(TIERS)-1 | None, mô tả). Chỉ dùng số liệu mạng; luật của ví nằm trong score()["excl"]."""
+def tier(net: dict, now: int, floor: float = 0) -> tuple:
+    """(chỉ số nấc 0..len(TIERS)-1, len(TIERS) = nấc E khi có `floor` | None, mô tả). Chỉ dùng số liệu mạng; luật của ví nằm trong score()["excl"]."""
     if not net:
         return None, "không có số liệu mạng"
     r = net.get("r50") or net.get("recent") or {}
@@ -247,7 +249,10 @@ def tier(net: dict, now: int) -> tuple:
     lp = net.get("last_paid")
     age = max(0, now - int(lp)) if lp else None          # giờ explorer có thể lệch vài phút so với runner
     why = ""
-    for i, (name, rate, min_n, max_to, max_age) in enumerate(_tiers(now)):
+    ts = _tiers(now)
+    if floor:
+        ts += ((FLOOR_TIER, floor) + ts[-1][2:],)
+    for i, (name, rate, min_n, max_to, max_age) in enumerate(ts):
         if n < min_n:
             why = f"ít mẫu ({n} kênh)"
             continue
@@ -264,8 +269,9 @@ def tier(net: dict, now: int) -> tuple:
     return None, f"không đạt nấc nào ({why})"
 
 
-def score(net: dict, st: dict, now: int, net_now: int = None) -> dict:
-    """{"score", "excl" (lý do loại tạm | ""), "flags" [...], "parts"} cho một miner. `net` có thể None (explorer lỗi)."""
+def score(net: dict, st: dict, now: int, net_now: int = None, floor: float = 0) -> dict:
+    """{"score", "excl" (lý do loại tạm | ""), "flags" [...], "parts"} cho một miner. `net` có thể None (explorer lỗi).
+    `floor`: tỉ lệ PAID tối thiểu riêng của miner này (nấc E); 0 = chỉ các nấc chung."""
     st = st if isinstance(st, dict) else {}
     flags, excl = [], ""
     if net:
@@ -310,7 +316,7 @@ def score(net: dict, st: dict, now: int, net_now: int = None) -> dict:
         flags.append(f"chậm {ts_:.0f}s/lượt")
     # net_now: thời điểm chụp số liệu mạng khi explorer đang lỗi (đánh giá "PAID gần đây" theo lúc chụp, không theo giờ
     # hiện tại — kẻo explorer sập vài giờ là mọi miner rớt nấc vì số liệu cũ).
-    ti, tw = tier(net, net_now or now)
+    ti, tw = tier(net, net_now or now, floor)
     return {"score": round(max(0.0, min(1.0, s)), 4), "excl": excl, "flags": flags, "own": (op, on),
             "tier": ti, "tier_why": tw, "own_paid": own_recent_paid(st, now)}
 
@@ -327,7 +333,7 @@ def sort_key(item) -> tuple:
     """(miner, score) -> khoá: không bị loại, nấc cao, ví vừa được trả, điểm cao trước."""
     r = item[1]
     t = r.get("tier")
-    return (1 if r["excl"] else 0, len(TIERS) if t is None else t, 0 if r.get("own_paid") else 1, -r["score"])
+    return (1 if r["excl"] else 0, len(TIERS) + 1 if t is None else t, 0 if r.get("own_paid") else 1, -r["score"])
 
 
 def describe(net: dict) -> str:

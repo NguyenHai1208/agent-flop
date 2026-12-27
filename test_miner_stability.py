@@ -134,3 +134,16 @@ def test_relaxed_timeout_rule_only_inside_window(monkeypatch):
     assert ms.tier(net5, now)[0] is None and ms.score(net5, {}, now)["excl"]
     monkeypatch.setenv("FLOP_DIRECT_TO_RELAX_UNTIL", "2026-01-01T00:00:00Z")   # đã qua -> luật cũ
     assert ms.relax_max_to(now) is None
+
+
+def test_a_floor_adds_one_last_tier_with_the_same_timeout_and_recency_rules():
+    now = 1_000_000
+
+    def net(paid, to10=0, age=3600):
+        return {"r50": {"decided": 50, "paid": paid}, "recent10_timeouts": to10, "last_paid": now - age}
+    e = len(ms.TIERS)
+    assert ms.tier(net(35), now)[0] is None and ms.tier(net(35), now, 0.7)[0] == e and "nấc E" in ms.tier(net(35), now, 0.7)[1]
+    assert ms.tier(net(34), now, 0.7)[0] is None and ms.tier(net(46), now, 0.7)[0] == ms.tier(net(46), now)[0] == 0
+    assert ms.tier(net(35, to10=3), now, 0.7)[0] is None and ms.tier(net(35, age=4 * 3600), now, 0.7)[0] is None
+    k = [ms.sort_key((0, {"excl": "", "tier": t, "score": 0.5})) for t in (0, e, None)]
+    assert k == sorted(k) and len(set(k)) == 3
