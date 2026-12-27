@@ -172,6 +172,7 @@ UNSUPPORTED_BACKOFF_SEC = 24 * 3600
 # Kiểm miner SẴN SÀNG ngay trước phiên (POST <endpoint>/session/info-proof như SDK, không ký, không tốn FLOP): miner
 # không trả lời / chưa ready / sai tài khoản / sai genesis / sai model thì bỏ qua lượt này, thử miner khác, kiểm lại
 # sau chừng này — thay vì mất trọn một phiên ~13 phút (30/11: phiên hỏng chiếm cả lượt).
+NOT_READY_NOW = "miner báo chưa ready"
 NOT_READY_BACKOFF_SEC = 1800
 READY_TIMEOUT_SEC = 20
 # CLI/SDK cũ hơn runtime chain ("Unsupported runtime spec version"): lỗi PHÍA MÌNH, không phải miner -> nghỉ chung (không
@@ -805,6 +806,7 @@ def min_miner_fee_ceiling() -> float:
 # Miner TẠM DỪNG thì vẫn 15 s: hỏi dày hơn vô ích.
 SLOT_WATCH_EVERY = 5
 SLOT_WATCH_PAUSED_EVERY = 15
+SLOT_WATCH_UNREADY_EVERY = 30       # miner nhóm nhiều lượt báo chưa ready, trong giờ chờ nhóm
 SLOT_WATCH_N = 12
 SLOT_WATCH_BATCH = 4
 SLOT_WATCH_TIMEOUT = 8
@@ -1299,7 +1301,7 @@ def _miner_ready_once(endpoint: str, miner: str, *, model: str = "", genesis: st
     if status != 200 or not isinstance(d, dict):
         return f"info-proof HTTP {status}"
     if d.get("ready") is not True:
-        return "miner báo chưa ready"
+        return NOT_READY_NOW
     pk = fg.account_pubkey(miner)
     if pk is None or str(d.get("account_id") or "").lower().removeprefix("0x") != pk.hex():
         return "endpoint không phải tài khoản miner đã khai"
@@ -5559,7 +5561,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             log(f"[direct] miner {m['miner'][:8]}… có giá trong catalog trở lại — hết nghỉ sớm {left // 60} phút")
 
     # Chờ nhóm nhiều lượt (27/12, chủ ví): g["long_wait"] = {"since": bắt đầu chờ, "rich": ví đủ tiền cho miner của nhóm}.
-    long_hold = {"ids": set(), "on": False, "refused": set()}
+    long_hold = {"ids": set(), "on": False, "refused": set(), "unready": set()}
 
     def long_left() -> int:
         """Số giây còn phải chờ nhóm nhiều lượt trước khi dùng miner nhóm khác."""
@@ -5568,6 +5570,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     def long_only() -> bool:
         return bool(long_hold["ids"]) and long_left() > 0
+
+    def too_poor(st) -> bool:
+        """Miner vừa đòi mức cọc cao hơn số dư dùng được của ví."""
+        return (escrow_by_offer() and not cfg.get("escrow_all") and avail() is not None
+                and over_cap(st, now, max(avail(), Decimal("0.000001"))))
 
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
@@ -5588,6 +5595,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "own_cooldown"
         if over_cap(st, now, cfg.get("max_flop") or cfg.get("escrow_cap")):
             return "over_cap"
+        # Ví không đủ mức cọc miner vừa đòi: không xin offer nữa, offer đã ký mà bỏ đó vẫn chiếm chỗ của miner tới khi hết hạn. 27/12:
+        # ví dùng được 0,51 FLOP mà mỗi lượt vẫn xin 2-3 offer 1-1,25 của chính nhóm nhiều lượt rồi bỏ.
+        if too_poor(st):
+            return "low_balance"
         cb = chain_cap_block(st, now)
         if cb:
             if _mkey(m["miner"]) not in _slow_logged:
@@ -6557,8 +6568,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         for x in sorted(rr, key=watch_rank):                          # sort ổn định: cùng hạng giữ thứ tự nhóm
             if (len(got) < SLOT_WATCH_N and x.get("endpoint") and blocked(x) == "backoff"
                     and (str(mstate(x).get("wait_why") or "") in WATCH_WHY
-                         or (in_long(x) and mstate(x).get("wait_why") == FEE_WHY and long_only()))
+                         or (in_long(x) and long_only() and (mstate(x).get("wait_why") == FEE_WHY
+                                                             or (mstate(x).get("wait_why") == "not ready"
+                                                                 and _mkey(x["miner"]) in long_hold["unready"]))))
                     and not any(_mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]) for f in flights) and fit(x)
+                    and not too_poor(mstate(x))
                     and not no_price(x)):
                 got.append(x)
         return got
@@ -6745,8 +6759,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         nr = f"kiểm sẵn sàng lỗi ({type(e).__name__})"
                 if nr:
                     st.update(wait_until=now + NOT_READY_BACKOFF_SEC, wait_why="not ready")
-                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {nr}; thử miner khác, kiểm lại sau "
-                        f"{NOT_READY_BACKOFF_SEC // 60} phút")
+                    k = _mkey(m["miner"])
+                    if nr == NOT_READY_NOW and in_long(m) and long_only():
+                        # Đang chờ nhóm nhiều lượt: miner của nhóm chỉ tạm chưa sẵn sàng thì hỏi lại ngay trong lượt.
+                        again_in = f"{SLOT_WATCH_UNREADY_EVERY} giây"
+                        long_hold["unready"].add(k)
+                        watch["next"][k] = watch["spent"] + SLOT_WATCH_UNREADY_EVERY
+                        watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
+                    else:
+                        again_in = f"{NOT_READY_BACKOFF_SEC // 60} phút"
+                        long_hold["unready"].discard(k)
+                    log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {nr}; thử miner khác, kiểm lại sau {again_in}")
                     last = ("not_ready", f"miner {m['miner'][:8]}…: {nr}")
                     continue
             if stable_select_on():

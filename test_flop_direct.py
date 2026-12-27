@@ -5390,7 +5390,8 @@ def test_no_second_session_when_off_or_same_offer_or_not_fast(monkeypatch, three
 
 def test_a_second_session_never_spends_below_the_reserve(monkeypatch, three_miners):
     who, runs, logs, r, st, _ = _two_on_one(monkeypatch, (FAST, SLOW, SLOW), want=1, balance_fn=lambda a: Decimal("1.4"))
-    assert who == [MINER] and any("số dư không đủ" in x for x in logs), (who, logs)
+    assert who == [MINER] and not any("nhận phiên thứ hai" in x for x in logs), (who, logs)
+    assert sum("không mở thêm phiên thứ hai" in x for x in logs) == 0, logs       # biết trước không đủ tiền: không xin offer thứ hai
 
 
 def test_reopening_a_miner_in_one_run_asks_for_a_new_offer(monkeypatch, three_miners):
@@ -5563,6 +5564,54 @@ def test_the_long_turn_group_opens_within_seconds_of_a_free_slot(monkeypatch, th
     st = {}
     got, asked, *_ = _long_first(monkeypatch, st, free=("m1", "m3"), free_at=200)
     assert got == [M2] and [t for t, _ in asked][-2:] == [195, 200] and {k for _, k in asked} == {"m2"}
+
+
+def test_a_wallet_too_poor_for_a_miner_stops_asking_it_for_offers(monkeypatch, three_miners):
+    """27/12: ví dùng được 0,51 FLOP mà mỗi lượt vẫn xin offer 1-1,25 của nhóm; offer bỏ đó chiếm chỗ của miner tới khi hết hạn."""
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_BY_OFFER", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1.25")
+    # Miner ngoài nhóm từng đòi 0,3: chốt "ví không đủ mức rẻ nhất từng biết" ở đầu lượt không dừng.
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": {fd._mkey(MINER): {"offer_min": [0.3, NOW + 1200]}}}}
+    row = [offer(miner=M2, min_escrow=10 ** 18)]
+    asks = []
+
+    def run(now, bal):
+        clock, cli, logs = [0.0], MultiCLI(), []
+        monkeypatch.setattr(fd, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+        monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", M2[:8])
+        monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "3600")
+        asks.clear()
+
+        def req(ep):
+            asks.append(ep)
+            return row if "m2" in ep else []
+        r = step(st, cli, now=now, offers_fn=_gone, request_offer_fn=req, log=logs.append, clock=lambda: clock[0],
+                 balance_fn=lambda a: Decimal(bal))
+        return cli.miners(), list(asks), r, clock[0]
+    got, asked, *_ = run(NOW, "1.01")                                      # 0,51 sau phần chừa phí
+    assert got == [] and len(asked) == 1                                    # lần đầu: hỏi mới biết giá
+    got, asked, r, spent = run(NOW + 600, "1.01")
+    assert got == [] and asked == [] and spent < 60 and r["outcome"] in ("low_balance", "wait_long"), (asked, r)
+    got, asked, *_ = run(NOW + 1200, "10")                                  # faucet trả: hỏi và mở ngay
+    assert got == [M2] and asked
+
+
+def test_a_group_miner_that_is_not_ready_is_asked_again_in_the_same_run(monkeypatch, three_miners):
+    """27/12 07:04Z: 5G6m5T9Q báo chưa ready là nghỉ 30 phút dù đang chờ riêng nhóm nhiều lượt."""
+    for why, hold, opened in ((fd.NOT_READY_NOW, True, [M2]), ("info-proof không trả lời (TimeoutError)", True, []),
+                              (fd.NOT_READY_NOW, False, [])):
+        checks = []
+
+        def ready(m):
+            checks.append(m["miner"])
+            return why if m["miner"] != M2 or checks.count(M2) < 4 else ""
+        since = NOW if hold else NOW - 4000
+        st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "long_wait": {"since": since}}}
+        got, asked, logs, _ = _long_first(monkeypatch, st, free=("m2",), ready_fn=ready)
+        assert got == opened, (why, hold, logs)
+        assert checks.count(M2) == (4 if opened else 1), (why, hold, checks)
+        t = [x for x, k in asked if k == "m2"]
+        assert not opened or (t[-1] == 90 and any("kiểm lại sau 30 giây" in x for x in logs)), (t, logs)
 
 
 def test_other_miners_are_used_in_the_same_run_when_the_hour_ends(monkeypatch, three_miners):
