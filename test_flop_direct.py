@@ -1277,7 +1277,7 @@ def test_agent_persists_direct_state_to_its_own_kv_key_within_the_limit(monkeypa
     st = _rich_state(40, 3)
     assert ac.direct_kv_persist(st, KEY)
     assert len(writes) == 1 and writes[0][0] == ac.DIRECT_KV_KEY and len(writes[0][1]) <= ac.KV_VALUE_MAX
-    body = ac._kv_open(writes[0][1], KEY)
+    body = ac.direct_kv_unpack(ac._kv_open(writes[0][1], KEY))
     assert body["day"]["escrow"] == 900.0 and sum(1 for p in body["pending"] if p.get("error")) == 3
     assert ac.direct_kv_persist(st, KEY) and len(writes) == 1                # không đổi -> không ghi lại
     st[fd.KEY]["day"]["escrow"] = 1000.0
@@ -6310,14 +6310,44 @@ def test_heavy_direct_state_still_fits_the_kv_limit(monkeypatch):
     now = int(time.time())
     st = {fd.KEY: _heavy_state(now)}
     assert ac.direct_kv_persist(st, KEY) and len(writes[0]) <= ac.KV_VALUE_MAX
-    body = ac._kv_open(writes[0], KEY)
-    assert body["day"]["escrow"] == 40.0
+    body = ac.direct_kv_unpack(ac._kv_open(writes[0], KEY))
+    assert body["day"]["escrow"] == 40.0 and len(body["pending"]) == 50                  # bản nén: đủ mọi kênh chờ
     assert any(p.get("fs_tx") == "0xf5" and p.get("force") for p in body["pending"])     # kênh chờ finalize giữ lại
-    assert all(p["error"] == "mt-orphan" for p in body["pending"] if p.get("error"))
-    held = [v for v in body["miners"].values()]
-    # Chỉ miner đang bị giữ thật (phiên hỏng), và đủ cả 9; nghỉ ngắn do dò miner thì quên được.
-    assert len(held) == 9 and all(v["wait_until"] > now and v["wait_why"] == "session failed" for v in held), held
-    assert any("mức rút gọn" in x for x in logs), logs
+    back = {}
+    assert fd.restore(back, body) and len(back[fd.KEY]["pending"]) == 50 and not any("KV chỉ chứa" in x for x in logs), logs
+    # Các mức rút gọn vẫn còn để dự phòng: chỉ giữ miner đang bị giữ thật (phiên hỏng), đủ cả 9; nghỉ ngắn do dò miner thì quên được.
+    g = st[fd.KEY]
+    v = fd.durable_view(g, fd._slim_level(g) + 1, now)
+    assert all(p["error"] == "mt-orphan" for p in v["pending"] if p.get("error"))
+    held = list(v["miners"].values())
+    assert len(held) == 9 and all(m["wait_until"] > now and m["wait_why"] == "session failed" for m in held), held
+
+
+def test_the_backup_keeps_every_channel_with_many_resting_miners(monkeypatch):
+    """27/12: 31 kênh chờ, 463 miner trong danh sách, hàng trăm miner có số liệu riêng: bản KV vẫn phải đủ 31 kênh và khôi phục được."""
+    import random
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    rnd, now, kv, logs = random.Random(1), int(time.time()), {}, []
+    pk = Ed25519PrivateKey.from_private_bytes(bytes([9]) * 32)
+    hx = lambda: f"{rnd.getrandbits(256):064x}"
+    pend = [{"channel": "0x" + hx(), "ts": now - rnd.randrange(900000), "network": "testnet", "miner": fd.fg.ss58_encode(bytes.fromhex(hx())),
+             "error": fd.MT_ORPHAN_ERR, "alerted": now, "max_flop": "1.25", "rec_at": now - i, "rec_tries": i, "mt": True,
+             "hold": {"ts": now - i, "escrow": "1.25"}, "own_noted": now - i, "no_blame": True} for i in range(31)]
+    miners = {hx(): {"wait_until": now + rnd.randrange(3600), "wait_why": "session failed" if i < 12 else rnd.choice(["not ready", "escrow below offer"]),
+                     "own_ok": now - rnd.randrange(99999), "turn_s": rnd.random() * 99, "turn_at": now} for i in range(150)}
+    st = {fd.KEY: {"day": {"day": "2026-12-27", "escrow": 3.5}, "pending": pend, "miners": miners, "done": ["0x" + hx()[:16] for _ in range(50)],
+                   "long_wait": {"since": now, "rich": False}}}
+    monkeypatch.setattr(ac, "kv_set", lambda k, did, key, val: kv.update({key: val}) or True)
+    monkeypatch.setattr("builtins.print", lambda *a, **k: logs.append(" ".join(map(str, a))))
+    assert ac.direct_kv_persist(st, pk) and len(kv[ac.DIRECT_KV_KEY]) <= ac.KV_VALUE_MAX
+    assert not any("KV chỉ chứa" in x for x in logs), logs
+    assert ac.sweep_for_sign(kv[ac.DIRECT_KV_KEY]) == kv[ac.DIRECT_KV_KEY]                    # bước quét trước khi gửi không đổi ký tự nào
+    raw = ac._kv_open(kv[ac.DIRECT_KV_KEY], pk, ac.DIRECT_KV_KEY)
+    body, back = ac.direct_kv_unpack(raw), {}
+    assert fd.rev_of(raw) == 0 and body["rev"] == 1 and fd.restore(back, body)
+    assert {p["channel"] for p in back[fd.KEY]["pending"]} == {p["channel"] for p in pend}
+    assert back[fd.KEY]["day"]["escrow"] == 3.5 and back[fd.KEY]["long_wait"]["since"] == now
+    assert ac.direct_kv_unpack({"z": "hỏng"}) is None and ac.direct_kv_unpack({"rev": 3}) == {"rev": 3} and ac.direct_kv_unpack(None) is None
 
 
 def test_kv_level_one_shortens_errors_and_drops_expired_holds():

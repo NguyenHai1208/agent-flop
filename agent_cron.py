@@ -10,6 +10,7 @@ import threading
 import unicodedata
 from urllib.parse import quote
 import requests
+import zlib
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 # --- did:key Ed25519 (đặt SỚM để khối branding bên dưới dẫn xuất được DID từ khóa) ---
@@ -6000,7 +6001,7 @@ def direct_kv_hydrate(state: dict, private_key) -> bool:
     local = state.get(flop_direct.KEY)
     try:
         raw = kv_get(DIRECT_KV_KEY)
-        body = _kv_open(raw, private_key, DIRECT_KV_KEY)
+        body = direct_kv_unpack(_kv_open(raw, private_key, DIRECT_KV_KEY))
     except Exception:
         return False
     if flop_direct.restore(state, body):
@@ -6079,6 +6080,24 @@ def _direct_kv_stale_alert(raw) -> None:
         _telegram_send(_m)
 
 
+def direct_kv_pack(view: dict) -> dict:
+    """Thân nén của bản sao lưu: {"z": zlib + base64}. 27/12: 31 kênh chờ + miner đang nghỉ vượt 8192 ký tự nên KV chỉ giữ 25/31 kênh;
+    nén còn khoảng 1/3. Không để `rev` ở ngoài: mã cũ đọc bản nén thấy rev 0 nên không ghi đè trạng thái đang có."""
+    raw = json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {"z": base64.b64encode(zlib.compress(raw, 9)).decode("ascii")}
+
+
+def direct_kv_unpack(body):
+    """Thân bản sao lưu đọc từ KV (đã kiểm chữ ký) -> trạng thái; bản không nén trả nguyên, bản nén hỏng -> None."""
+    if not isinstance(body, dict) or "z" not in body:
+        return body
+    try:
+        got = json.loads(zlib.decompress(base64.b64decode(body["z"])))
+    except (ValueError, TypeError, zlib.error):
+        return None
+    return got if isinstance(got, dict) else None
+
+
 def direct_kv_persist(state: dict, private_key) -> bool:
     """Đẩy bản GỌN của flop_direct lên KV (khoá riêng, niêm phong): không chung khoá `state` vì một khoá chỉ chứa
     8192 ký tự — vượt thì mất CẢ phần sao lưu các mốc khác. Thu gọn dần tới khi vừa; không đổi thì không ghi."""
@@ -6097,6 +6116,8 @@ def direct_kv_persist(state: dict, private_key) -> bool:
     for level in range(0, flop_direct.durable_levels(g)):
         view = flop_direct.durable_view(g, level)
         sealed = _kv_seal(private_key, view, DIRECT_KV_KEY)
+        if len(sealed) > KV_VALUE_MAX:
+            sealed = _kv_seal(private_key, direct_kv_pack(view), DIRECT_KV_KEY)
         if len(sealed) <= KV_VALUE_MAX:
             break
     else:
@@ -6205,7 +6226,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
         save_state({DIRECT_KV_OFF_CHECK_KEY: now})
         try:
             raw = kv_get(DIRECT_KV_KEY)
-            body = _kv_open(raw, private_key, DIRECT_KV_KEY)
+            body = direct_kv_unpack(_kv_open(raw, private_key, DIRECT_KV_KEY))
         except Exception as e:
             print(f"[direct] đọc trạng thái KV lỗi ({type(e).__name__}) — thử lại sau")
             return "off"
