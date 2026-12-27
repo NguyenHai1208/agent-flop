@@ -5524,6 +5524,89 @@ def _gone(miner, mh):
     raise e
 
 
+def _long_first(monkeypatch, st, now=NOW, free=(), free_at=None, watch="480", **kw):
+    """Một lượt với M2 là nhóm nhiều lượt; `free` = miner ký offer ngay, `free_at` = M2 ký từ giây canh thứ mấy.
+    -> (miner đã mở, [(giây, miner)] các lần hỏi, log, kết quả)."""
+    clock, asked, logs, cli = [0.0], [], [], MultiCLI()
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", M2[:8])
+    monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "3600")
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", watch)
+    monkeypatch.setattr(fd, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    rows = {"m1": (MINER, MH), "m2": (M2, MH), "m3": (M3, MH2)}
+
+    def req(ep):
+        k = ep.split("//")[1][:2]
+        asked.append((int(clock[0]), k))
+        if k in free or (k == "m2" and free_at is not None and clock[0] >= free_at):
+            return [offer(miner=rows[k][0], model_hash=rows[k][1])]
+        fd.OFFER_STATUS[ep.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    r = step(st, cli, now=now, offers_fn=_gone, request_offer_fn=req, log=logs.append, clock=lambda: clock[0], **kw)
+    return cli.miners(), asked, logs, r
+
+
+def test_only_the_long_turn_group_is_asked_every_three_minutes_for_one_hour(monkeypatch, three_miners):
+    """27/12 (chủ ví): nhóm nhiều lượt hết chỗ thì 3 phút hỏi lại một lần; đủ 1 giờ không có mới dùng miner khác."""
+    st = {}
+    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m3"))
+    assert got == [] and asked == [(0, "m2"), (180, "m2"), (360, "m2")], (got, asked)
+    assert st[fd.KEY]["long_wait"]["since"] == NOW and any("hỏi lại mỗi 3 phút" in x for x in logs), logs
+    got, asked, *_ = _long_first(monkeypatch, st, now=NOW + 900, free=("m1", "m3"))              # lượt sau: hỏi lại ngay, vẫn chờ
+    assert got == [] and asked[0] == (0, "m2") and st[fd.KEY]["long_wait"]["since"] == NOW
+    got, asked, logs, _ = _long_first(monkeypatch, st, now=NOW + 3600, free=("m1", "m3"))
+    assert len(got) == 1 and got[0] in (MINER, M3) and any("đã chờ đủ 60 phút" in x for x in logs), logs
+    assert st[fd.KEY]["long_wait"]["since"] >= NOW + 3600                                        # mở được rồi: chờ lại từ đầu
+    assert _long_first(monkeypatch, st, now=NOW + 4000, free=("m1", "m3"))[0] == []
+
+
+def test_the_long_turn_group_opens_as_soon_as_a_three_minute_check_finds_room(monkeypatch, three_miners):
+    st = {}
+    got, asked, *_ = _long_first(monkeypatch, st, free=("m1", "m3"), free_at=200)
+    assert got == [M2] and [t for t, _ in asked][:3] == [0, 180, 360] and {k for _, k in asked} == {"m2"}
+
+
+def test_other_miners_are_used_in_the_same_run_when_the_hour_ends(monkeypatch, three_miners):
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "long_wait": {"since": NOW - 3400}}}
+    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m3"))
+    assert len(got) == 1 and got[0] in (MINER, M3) and any("đã chờ nhóm nhiều lượt đủ 60 phút" in x for x in logs), logs
+    assert min(t for t, k in asked if k != "m2") >= 200
+
+
+def test_the_hour_starts_again_when_the_wallet_can_afford_the_group(monkeypatch, three_miners):
+    """Hết giờ chờ trong lúc ví cạn tiền không được tính: faucet vừa trả thì vẫn ưu tiên nhóm đủ 1 giờ."""
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    old = {"since": NOW - 9000, "rich": False}
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "long_wait": dict(old)}}
+    assert _long_first(monkeypatch, st, free=("m1", "m3"), balance_fn=lambda a: Decimal("50"))[0] == []
+    assert st[fd.KEY]["long_wait"] == {"since": NOW, "rich": True}
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "long_wait": {**old, "rich": True}}}
+    assert len(_long_first(monkeypatch, st, free=("m1", "m3"), balance_fn=lambda a: Decimal("50"))[0]) == 1
+
+
+def test_a_long_turn_miner_full_on_chain_is_checked_again_every_three_minutes(monkeypatch, three_miners):
+    reads = []
+
+    def room(miners):
+        reads.append(list(miners))
+        return {M2: {"cap": 100, "free": 50 if len(reads) > 1 else 0, "rate": 5, "live": True, "fits": len(reads) > 1, "n": 1}}
+    full = {fd._mkey(M2): {"ccap": [NOW, 1, 0, 0.0, 9, 5]}}
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "miners": full}}
+    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m2", "m3"), chain_room_fn=room)
+    assert got == [M2] and reads == [[M2], [M2]] and 350 <= asked[0][0] <= 365, (got, reads, asked, logs)
+
+
+def test_long_first_off_keeps_using_every_miner(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "0")
+    assert fd.long_first_sec() == 0
+    st = {}
+    cli = MultiCLI()
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", M2[:8])
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    step(st, cli, offers_fn=_gone, request_offer_fn=lambda ep: [offer()] if "m1" in ep else _busy_everywhere([])(ep))
+    assert cli.miners() == [MINER] and "long_wait" not in st[fd.KEY]
+    assert "vars.FLOP_DIRECT_LONG_FIRST_SEC || '3600' }}" in open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+
+
 def test_slot_watch_uses_every_offer_signed_in_one_round_without_asking_again(monkeypatch, three_miners):
     """M2 và M3 cùng ký trong một vòng canh, mailbox 404: mở cả hai, không xin lại, không đụng tới miner còn kín."""
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
