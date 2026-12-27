@@ -4260,6 +4260,39 @@ def test_parallel_handles_a_failed_and_an_ok_session(monkeypatch, three_miners):
     assert int(st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_until"]) > NOW
 
 
+def test_a_finished_parallel_session_is_handled_while_the_bot_still_watches_for_slots(monkeypatch, three_miners):
+    """27/12 11:32Z: lệnh mở kênh hết hạn trong hàng chờ, bot canh chỗ tới hết 8 phút mới xử lý và không hỏi lại miner còn chỗ."""
+    _escrow_all(monkeypatch, per_day="1000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    monkeypatch.setenv("FLOP_DIRECT_PARALLEL", "3")
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "300")
+    monkeypatch.setattr(fd, "_sleep", lambda s: time.sleep(0.01))
+    dropped = (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED",
+                                  "message": "Transaction outcome unconfirmed (Invalid, 0xab); reconcile finalized state"}))
+
+    class Once(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd and not self.sessions():
+                self.calls.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+                return dropped
+            return super().__call__(cmd, env, timeout)
+
+    def ask(ep):
+        if "m1." in ep:
+            return [offer(min_escrow=10 ** 18)]
+        fd.OFFER_STATUS[ep.rstrip("/")] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    cli, logs, st = Once(), [], {}
+    r = step(st, cli, balance_fn=lambda a: Decimal("40.15"), offers_fn=_no_indexer, request_offer_fn=ask, log=logs.append,
+             prompts=["a", "b", "c"])
+    text = "\n".join(logs)
+    assert cli.miners()[:2] == [MINER, MINER] and r["opened"] >= 1, text           # cùng lượt, cùng miner, lần sau mở được
+    assert "hỏi lại miner này trong lượt" in text
+    end = text.find("không miner nào có chỗ")
+    assert end < 0 or text.find("không kịp vào block") < end, text
+    assert not mst(st).get("own_fail") and not mst(st).get("fail_streak")
+
+
 def test_attempt_list_from_a_killed_parallel_run_marks_both_miners():
     st = {fd.KEY: {"attempt": [{"ts": NOW - 600, "network": "testnet", "miner": MINER, "escrow": "20", "span": 3000},
                                {"ts": NOW - 590, "network": "testnet", "miner": M2, "escrow": "20", "span": 3000}]}}
@@ -7763,6 +7796,7 @@ console.log(JSON.stringify(out));
     ("Transaction outcome unconfirmed (Timeout, 0xab); reconcile finalized state before retrying the original intent", True),
     ("computeChannel.OfferExpired: The standing offer expired against the finalized head.", False)])
 def test_an_open_the_chain_dropped_is_not_the_miners_fault(monkeypatch, why, free):
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "0")
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
     st, blamed, fails = {}, [], []

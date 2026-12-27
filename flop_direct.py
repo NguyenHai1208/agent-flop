@@ -4343,6 +4343,7 @@ _AGENT_REQ_REFUSED = ("unsupported_capability", "invalid_request_error", "allows
 # không vào cầu dao, không ghi lần hỏng của ví — chỉ tạm bỏ miner đó rồi thử ngay miner kế tiếp trong lượt.
 CATALOG_REJECT_WHY, CATALOG_REJECT_SEC = "not admitted for this model", 6 * 3600
 CATALOG_RELEASE_SEC = 600            # bị catalog từ chối: nghỉ ít nhất chừng này rồi mới xét mở lại sớm
+TX_EXPIRED = "transaction outcome unconfirmed"
 PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận miner cho model này"),
                  (_MODEL_NOT_LISTED, 15 * 60, "catalog gateway đang không có model này"),
                  ("no miner-signed offer", 15 * 60, "miner không ký offer lúc mở"),
@@ -4351,7 +4352,7 @@ PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận 
                  ("computechannel.offerexpired", 180, "offer hết hạn trước khi giao dịch vào block"),
                  # SDK đã đối chiếu block chốt ("never opened"): giao dịch hết hiệu lực mà không vào block. Lỗi của chain nghẽn,
                  # không phải của miner — trước 24/12 bị tính là miner hỏng (nghỉ 1 giờ, gấp đôi mỗi lần) và cộng vào cầu dao.
-                 ("transaction outcome unconfirmed", 180, "giao dịch mở kênh không kịp vào block, chain đã bỏ, không mất phí"),
+                 (TX_EXPIRED, 180, "giao dịch mở kênh không kịp vào block, chain đã bỏ, không mất phí"),
                  ("offer was already taken; not signing", 60, "offer đã / đang bị ví khác dùng, chưa ký, không mất phí"),
                  ("offer is about to expire; not signing", 60, "offer sắp hết hạn, chưa ký, không mất phí"))
 # Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
@@ -6398,8 +6399,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             st.update(wait_until=now + soft[1], wait_why=soft[0][:60])
             if soft[0] not in ("offernonceused", "computechannel.offerexpired"):     # giao dịch đã lên chain: phí đã mất
                 release_fee()
-            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {soft[2]} (chưa mở kênh, không mất cọc); thử miner kế tiếp, "
-                f"kiểm lại miner này sau {soft[1] // 60} phút")
+            again_in = f"kiểm lại miner này sau {soft[1] // 60} phút"
+            if soft[0] == TX_EXPIRED and slot_watch_sec():
+                st["wait_why"] = BUSY_WHY                       # chain nghẽn, miner không lỗi: vòng canh hỏi lại ngay trong lượt
+                again_in = "hỏi lại miner này trong lượt"
+            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {soft[2]} (chưa mở kênh, không mất cọc); thử miner kế tiếp, {again_in}")
             last = ("error", msg)
             return "continue"
         streak = int(st.get("fail_streak") or 0) + 1
@@ -6508,7 +6512,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         drop_attempt(done_fl.att)
         opened0, held0 = out["opened"], bal["avail"]
         stop = handle(done_fl.ctx) == "break"
-        if out["opened"] == opened0 and flights and bal["avail"] is not None and balance_fn is not None:
+        if out["opened"] == opened0 and bal["avail"] is not None and balance_fn is not None:
             # Phiên hỏng: CLI có thể đã hoàn cọc -> đọc lại số dư (không vượt phần đã giữ cho phiên đó, tránh đặt trùng).
             try:
                 b = balance_fn(addr)
@@ -6704,6 +6708,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Mỗi miner được dò và mỗi vòng canh chỗ. 24/12: canh chỗ ~8 phút không xin faucet -> lỡ 4/12 khung; 27/12 02:35Z:
             # xếp hạng + dò miner 5 phút rưỡi không xin -> quá 5 phút đầu khung, mất cả đợt.
             tick()
+            # Phiên song song vừa xong thì xử lý ngay. 27/12: phiên hỏng lúc 11:32:06Z nhưng vòng canh chỗ chạy hết 8 phút mới
+            # ngó tới (11:39:34Z) -> miner còn chỗ không được thử lại, cọc của phiên hỏng vẫn bị tính là đang giữ.
+            ended = False
+            while not ended and any(not f.is_alive() for f in flights):
+                ended = drain_any()
+            if ended:
+                break
             if dirty:
                 save()                                                # kết quả phiên trước (kênh mới) xuống đĩa
                 dirty = False
