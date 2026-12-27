@@ -5749,6 +5749,25 @@ def test_a_signed_offer_the_chain_still_refuses_is_not_tried_again_in_the_run(mo
     assert got == [M2] and r["opened"] == 0 and any("vừa kín chỗ trên chain" in x for x in logs), (got, logs)
 
 
+def test_long_only_never_falls_back_to_other_miners(monkeypatch, three_miners):
+    """27/12 (chủ ví): tạm ngưng miner ngoài nhóm để chạy thử phiên nhiều lượt, kể cả khi đã chờ quá 1 giờ."""
+    old = {"image": fd.DEFAULT_IMAGE, "long_wait": {"since": NOW - 90000, "rich": True}}
+    monkeypatch.setenv("FLOP_DIRECT_LONG_ONLY", "on")
+    st = {fd.KEY: json.loads(json.dumps(old))}
+    got, asked, logs, _ = _long_first(monkeypatch, st, free=("m1", "m3"))
+    assert got == [] and asked and {k for _, k in asked} == {"m2"} and max(t for t, _ in asked) >= 475, (got, asked[-3:])
+    assert any("miner nhóm khác đang tạm ngưng" in x for x in logs) and not any("phút mới dùng" in x for x in logs), logs
+    assert st[fd.KEY]["long_wait"]["since"] == NOW                               # bật lại: chờ nhóm đủ 1 giờ từ đầu
+    st = {fd.KEY: json.loads(json.dumps(old))}
+    assert _long_first(monkeypatch, st, free=("m1", "m3"), free_at=100)[0] == [M2]
+    monkeypatch.setenv("FLOP_DIRECT_LONG_ONLY", "off")
+    assert len(_long_first(monkeypatch, {fd.KEY: json.loads(json.dumps(old))}, free=("m1", "m3"))[0]) == 1
+    monkeypatch.setenv("FLOP_DIRECT_LONG_ONLY", "on")
+    monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "0")
+    assert not fd.long_group_only()                                              # tắt hẳn việc chờ nhóm: không khoá miner nào
+    assert "vars.FLOP_DIRECT_LONG_ONLY || 'on' }}" in open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+
+
 def test_long_first_off_keeps_using_every_miner(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "0")
     assert fd.long_first_sec() == 0

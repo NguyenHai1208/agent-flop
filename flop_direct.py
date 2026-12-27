@@ -754,6 +754,11 @@ def long_first_sec() -> int:
     return _int_env("FLOP_DIRECT_LONG_FIRST_SEC", 0, 0, 6 * 3600)
 
 
+def long_group_only() -> bool:
+    """FLOP_DIRECT_LONG_ONLY=on: chỉ mở phiên với nhóm nhiều lượt, không hết hạn chờ (27/12, chủ ví: tạm ngưng miner khác)."""
+    return _env("FLOP_DIRECT_LONG_ONLY").lower() == "on" and bool(long_first_sec() and long_miners())
+
+
 def first_tiers() -> list:
     """Các bậc đi trước trong chế độ xếp hạng ổn định: nhóm nhiều lượt (nếu có) rồi bậc đầu của FLOP_DIRECT_PREFER_MINERS."""
     return prefer_tiers()[:2 if long_miners() else 1]
@@ -5577,7 +5582,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return since + long_first_sec() - (now + int(clock() - t0))
 
     def long_only() -> bool:
-        return bool(long_hold["ids"]) and long_left() > 0
+        return long_group_only() or (bool(long_hold["ids"]) and long_left() > 0)
+
+    def long_until() -> str:
+        return ("miner nhóm khác đang tạm ngưng" if long_group_only()
+                else f"còn {(long_left() + 59) // 60} phút mới dùng miner khác")
 
     def too_poor(st) -> bool:
         """Miner vừa đòi mức cọc cao hơn số dư dùng được của ví."""
@@ -5818,6 +5827,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if av >= need and rich is False:
                 since = now                                  # vừa đủ tiền trở lại (faucet trả): giờ chờ tính từ lúc này
             rich = bool(av >= need)
+        if long_group_only():
+            since = now                                      # bật lại miner nhóm khác thì vẫn chờ nhóm đủ giờ từ đầu
         g["long_wait"] = {"since": since, "rich": rich}
         long_hold["on"] = long_only()
         if long_hold["on"]:
@@ -5827,7 +5838,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     x.pop("wait_why", None)
         if grp:
             log(f"[direct] nhóm nhiều lượt ({len(grp)} miner) được ưu tiên: " + (
-                f"còn {(long_left() + 59) // 60} phút chờ nhóm rồi mới dùng miner khác" if long_hold["on"]
+                long_until() if long_hold["on"]
                 else f"đã chờ đủ {long_first_sec() // 60} phút — dùng cả miner nhóm khác"))
     # Không biết số dư thì không giữ được mức chừa của ví (27/12: RPC và explorer cùng lỗi -> trước đây vẫn mở phiên, không kiểm).
     if escrow_by_offer() and cfg["fee_reserve"] > 0 and balance_fn is not None and avail() is None:
@@ -6725,8 +6736,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if can_watch():
                     if not watch["logged"]:
                         watch["logged"] = True
-                        log(f"[direct] nhóm nhiều lượt chưa có chỗ — hỏi lại mỗi {SLOT_WATCH_EVERY} giây, còn "
-                            f"{(long_left() + 59) // 60} phút mới dùng miner khác: "
+                        log(f"[direct] nhóm nhiều lượt chưa có chỗ — hỏi lại mỗi {SLOT_WATCH_EVERY} giây, {long_until()}: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy + full_long())
                             if long_only() and (busy or full_long()) else
                             f"[direct] chờ giá trở lại trong danh mục, tối đa {PRICE_WAIT_SEC}s: "
