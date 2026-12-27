@@ -707,7 +707,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return wait_open()
 
     def answered(at_edge):
-        """Nhớ nonce này đã có thể tới faucet chưa: rec["edge"] = [nonce, chỉ bị chặn ở cổng]."""
+        """Nhớ nonce này đã có thể được faucet nhận chưa: rec["edge"] = [nonce, chắc chắn chưa]."""
         e = rec.get("edge")
         rec["edge"] = [nonce, bool(at_edge and (e[1] if isinstance(e, list) and e[:1] == [nonce] else True))]
 
@@ -773,7 +773,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         wait = _wait_s(hdr, body)
         if st != 502:
             rec.pop("bad_gateway", None)
-        answered(edge or (reason == "faucet_busy" and body.get("queue") == "busy"))
+        # signing_held: faucet trả lời thẳng "nothing was reserved" (SDK faucet.js cũng coi là từ chối dứt khoát) -> như chưa tới.
+        answered(edge or (reason == "faucet_busy" and body.get("queue") == "busy") or reason == "signing_held")
         if st == 202 and http_status is not None and body.get("receipt"):
             # Faucet đã giữ chỗ trong sổ: chờ Retry-After rồi hỏi trạng thái (biên nhận chỉ nằm trong state cục bộ).
             log("[claim] faucet ĐÃ NHẬN yêu cầu, chờ trả tiền" + (f" (hẹn {wait:g}s)" if wait is not None else ""))

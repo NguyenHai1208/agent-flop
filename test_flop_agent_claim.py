@@ -1222,6 +1222,25 @@ def test_each_burst_starts_with_a_new_nonce_unless_the_faucet_may_have_seen_the_
     assert {n for _, n in c.sent} == {held}
 
 
+def test_a_claim_refused_while_signing_is_held_gets_a_new_nonce_in_the_next_burst(monkeypatch, plain):
+    """27/12 08:16Z: đơn lọt cổng nhưng faucet ngừng ký, "nothing was reserved". Đợt sau phải ký nonce mới, trừ khi nonce đó
+    từng không rõ kết quả."""
+    held = (503, {"success": False, "reason": "signing_held", "retryAfterSeconds": 60}, {})
+    for first, renewed in ((EDGE25, True), ((504, None, {}), False)):
+        c, n = _Clock(monkeypatch, SLOT0 + 5), [0]
+
+        def ans():
+            n[0] += 1
+            return first if n[0] == 1 else held if n[0] == 2 else EDGE25
+        rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(ans), sleep=c.sleep, log=lambda *_: None, grants_fn=lambda a: [])
+        old = {x[1] for x in c.sent}
+        assert len(old) == 1 and len(c.sent) > 2                                # trong đợt vẫn gửi lại cùng nonce
+        c2 = _Clock(monkeypatch, SLOT0 + 1205)
+        fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c2.t, _get(), c2.post(lambda: EDGE25), sleep=c2.sleep,
+                     log=lambda *_: None, grants_fn=lambda a: [])
+        assert ({x[1] for x in c2.sent}.isdisjoint(old)) is renewed and int(c2.sent[0][1]) >= int(c.sent[0][1])
+
+
 def test_an_uncertain_nonce_is_replaced_after_30_minutes_and_its_late_money_is_still_seen(monkeypatch, plain):
     """27/12: đơn hết giờ chờ lúc 05:01Z được giữ tới 6 giờ; 06:58Z lọt vào faucet thì 409 nonce_reused vì máy nhà đã dùng nonce cao hơn."""
     c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(504, None, {})] + [EDGE25] * 14)
