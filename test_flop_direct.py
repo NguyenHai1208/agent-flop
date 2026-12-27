@@ -5298,6 +5298,80 @@ def test_parallel_multiturn_sessions_use_separate_homes(monkeypatch, three_miner
     assert r["opened"] == 3 and len(st[fd.KEY]["pending"]) == 3
 
 
+def _two_on_one(monkeypatch, shares, per_miner="2", same_nonce=False, **kw):
+    """Chạy 3 phiên song song (chờ nhau) với phần chia công suất `shares` của MINER, M2, M3 -> (miner từng phiên, phiên, log, kết quả, st)."""
+    import threading
+    for k, v in {"MULTITURN": "on", "MAX_FLOP": "1.25", "PARALLEL": "3", "MAX_PER_RUN": "3", "ESCROW_BY_OFFER": "on",
+                 "MT_TURNS": "10", "MT_MIN_TURNS": "10", "LONG_PROMPT_BYTES": "120000", "MT_TURNS_MAX": "36",
+                 "SESSIONS_PER_MINER": per_miner, "SLOT_WATCH_SEC": "0"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    want, enough, n, served = kw.pop("want", 3), threading.Event(), [0], {}
+
+    class Par(_ParLaunchCLI):
+        def __call__(self, cmd, env, timeout):
+            res = super().__call__(cmd, env, timeout)
+            if "launch" in cmd:
+                import urllib.request
+                url, who = cmd[cmd.index("--indexer") + 1], cmd[cmd.index("--miner") + 1]
+                if len(self.sessions()) >= want:
+                    enough.set()
+                enough.wait(3)                       # cả ba phiên đã mở rồi mới đọc: offer của phiên đầu không được bị đè
+                data = json.load(urllib.request.urlopen(f"{url}/api/session-offers?miner={who}", timeout=5))["data"]
+                served[cmd[cmd.index("--agent-name") + 1]] = [x["offer"]["nonce"] for x in data]
+            return res
+
+    def ask(endpoint):
+        who = {"m1": MINER, "m2": M2, "m3": M3}[endpoint.split("//")[1].split(".")[0]]
+        n[0] += 1
+        row = offer(miner=who, min_escrow=46 * 10 ** 16, model_hash={MINER: MH, M2: MH, M3: MH2}[who], max_turns=64)
+        row["offer"].update(maxDuration="2400", nonce="7" if same_nonce else str(100 + n[0]))
+        return [row]
+    st = {fd.KEY: {"miners": {fd._mkey(m): {"ccap": [NOW, 1, 1, 0.5, 3, sh]} for m, sh in zip((MINER, M2, M3), shares)}}}
+    cli, logs = Par(turns=2), []
+    monkeypatch.setenv("FLOP_DIRECT_OFFER_ASKS", "1")
+    r = step(st, cli, offers_fn=_no_indexer, request_offer_fn=ask, prompts=["a?", "b?", "c?"], log=logs.append, **kw)
+    who = [c["cmd"][c["cmd"].index("--miner") + 1] for c in cli.sessions()]
+    return who, cli.sessions(), logs, r, st, served
+
+
+FAST, SLOW = 53412, 14500
+
+
+def test_a_fast_miner_gets_a_second_session_when_no_other_fast_one_is_free(monkeypatch, three_miners):
+    who, runs, logs, r, st, served = _two_on_one(monkeypatch, (FAST, SLOW, SLOW))
+    assert who == [MINER, MINER, M2] and r["opened"] == 3, (who, logs)              # tổng vẫn 3; miner chậm lấp chỗ còn lại
+    assert len({c["env"]["HOME"] for c in runs}) == 3 and len(st[fd.KEY]["pending"]) == 3
+    assert sorted(len(v) for v in served.values()) == [1, 1, 1] and len({v[0] for v in served.values()}) == 3, served
+    assert "attempt" not in st[fd.KEY] and any("phiên thứ hai cùng lúc" in x for x in logs)
+
+
+def test_another_free_fast_miner_goes_before_a_second_session(monkeypatch, three_miners):
+    assert _two_on_one(monkeypatch, (FAST, SLOW, FAST))[0] == [MINER, M2, M3]
+    assert _two_on_one(monkeypatch, (FAST, FAST, SLOW))[0] == [MINER, M2, MINER]
+
+
+@pytest.mark.parametrize("kw", [{"per_miner": "1"}, {"per_miner": ""}, {"same_nonce": True}, {"shares": (25000, SLOW, SLOW)}])
+def test_no_second_session_when_off_or_same_offer_or_not_fast(monkeypatch, three_miners, kw):
+    kw = {"shares": (FAST, SLOW, SLOW), **kw}
+    assert sorted(_two_on_one(monkeypatch, **kw)[0]) == sorted([MINER, M2, M3])
+
+
+def test_a_second_session_never_spends_below_the_reserve(monkeypatch, three_miners):
+    who, runs, logs, r, st, _ = _two_on_one(monkeypatch, (FAST, SLOW, SLOW), want=1, balance_fn=lambda a: Decimal("1.4"))
+    assert who == [MINER] and any("số dư không đủ" in x for x in logs), (who, logs)
+
+
+def test_two_unknown_sessions_on_one_miner_keep_the_lower_nonce():
+    """Phiên sau chưa gửi gì (nonce ví vẫn 6) không được gỡ khoản giữ của phiên trước đã mở kênh ở nonce 5."""
+    st, day = {}, "2025-12-27"
+    fd._note_unknown(st, NOW, 5, "1", day)
+    fd._note_unknown(st, NOW + 40, 6, "1", day)
+    assert st["unknown_nonce"] == 5
+    fd._note_unknown(st, NOW + 40 + 2 * fd.UNKNOWN_HOLD_SEC, 9, "1", day)                      # khoản giữ cũ đã hết hạn
+    assert st["unknown_nonce"] == 9
+
+
 def test_multiturn_config_goes_into_home_since_launch_drops_custom_env(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")

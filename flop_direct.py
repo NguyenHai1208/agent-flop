@@ -3745,6 +3745,12 @@ def _health_on() -> bool:
 def _note_unknown(st: dict, since: int, nonce, escrow, day: str) -> None:
     """Ghi kèm khoản giữ "không rõ kết quả" của một miner: nonce ví TRƯỚC phiên (None = không đọc được -> không gỡ
     sớm), giờ giữ (= ts của khoản giữ escrow trong `unknown_escrow`), escrow và ngày UTC đã cộng vào trần ngày."""
+    old = st.get("unknown_nonce")
+    if (isinstance(old, int) and isinstance(nonce, int) and not isinstance(nonce, bool)
+            and abs(int(since) - int(st.get("unknown_since") or 0)) <= UNKNOWN_HOLD_SEC):
+        # Hai phiên cùng lúc trên một miner đều không rõ kết quả: giữ nonce THẤP hơn, kẻo phiên sau "chưa gửi gì" gỡ luôn khoản
+        # giữ của phiên trước (phiên đó có thể đã mở kênh).
+        nonce = min(old, nonce)
     st["unknown_since"] = int(since)
     if isinstance(nonce, int) and not isinstance(nonce, bool) and nonce >= 0:
         st["unknown_nonce"] = nonce
@@ -4147,6 +4153,15 @@ def parallel_sessions() -> int:
         return max(1, min(4, int(_env("FLOP_DIRECT_PARALLEL") or 1)))
     except ValueError:
         return 1
+
+
+DOUBLE_MIN_TURNS = 30               # miner quyết toán kịp chừng này lượt mỗi kênh thì mới được nhận phiên thứ hai cùng lúc
+
+
+def sessions_per_miner() -> int:
+    """FLOP_DIRECT_SESSIONS_PER_MINER: số phiên cùng lúc trên MỘT miner; kẹp 1..2, mặc định 1. Phiên thứ hai chỉ mở với miner
+    nhanh (DOUBLE_MIN_TURNS), khi không còn miner nhanh nào khác nhận được phiên; tổng vẫn theo FLOP_DIRECT_PARALLEL."""
+    return _int_env("FLOP_DIRECT_SESSIONS_PER_MINER", 1, 1, 2)
 
 
 def _fee_refused(rc, so, se) -> bool:
@@ -5675,6 +5690,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     mail_down = {}                   # mailbox đang lỗi (read_mailbox), dùng chung mọi miner trong lượt
     asked = {}                       # miner -> offer miner vừa tự ký (POST /session/offer), phục vụ lại qua OfferRelay
     relay = None
+    more_relays = []                 # indexer riêng của các phiên thứ hai trên cùng miner
     rpc_checked = rpc_ready_fn is None
 
     def _mt_offers(m):
@@ -6392,6 +6408,44 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         low, limit = offer_min_known(mstate(x), now), cfg.get("max_flop") or cfg.get("escrow_cap")
         return 1 if not low or not limit else 0 if Decimal(str(low)) <= Decimal(str(limit)) else 2
 
+    doubled = set()                       # miner đã thử phiên thứ hai trong lượt này (mỗi miner một lần)
+
+    def flying(x) -> int:
+        return sum(1 for f in flights if _mkey(f.ctx["m"]["miner"]) == _mkey(x["miner"]))
+
+    def is_fast(x) -> bool:
+        return (turns_fit(mstate(x), now, LONG_SESSION_SEC) or 0) >= DOUBLE_MIN_TURNS and not slow_why(mstate(x), now)
+
+    def second_session(rest=()):
+        """Miner nhanh đang chạy một phiên và vừa ký thêm offer MỚI cho phiên thứ hai, hoặc None. `rest` = các miner chưa xét:
+        còn miner nhanh khác dùng được thì chưa dồn hai phiên vào một nơi."""
+        if sessions_per_miner() < 2 or not flights or request_offer_fn is None or not multiturn_on():
+            return None
+        if any(is_fast(x) and not flying(x) and not blocked(x) for x in rest):
+            return None
+        for f in list(flights):
+            x = f.ctx["m"]
+            k = _mkey(x["miner"])
+            if (k in doubled or not f.is_alive() or flying(x) >= sessions_per_miner() or not x.get("endpoint")
+                    or not is_fast(x) or blocked(x)):
+                continue
+            doubled.add(k)
+            try:
+                rows = [w for w in request_offer_fn(x["endpoint"]) or []
+                        if _offer_nonce(w) and _offer_nonce(w) not in f.ctx["offer_nonces"]]
+            except Exception:
+                rows = []
+            info = pick_offer(rows, x["miner"], x["model_hash"])[0] if rows else None
+            av = avail()
+            if info is None or (av is not None and max(info["min_escrow"], turns_deposit(g, info["model_hash"])) > av):
+                log(f"[direct] miner {x['miner'][:8]}… không mở thêm phiên thứ hai: "
+                    + ("số dư không đủ" if info is not None else "miner không ký offer mới"))
+                continue
+            asked[k] = rows
+            log(f"[direct] miner {x['miner'][:8]}… nhận phiên thứ hai cùng lúc (không còn miner nhanh nào khác trống)")
+            return x
+        return None
+
     def busy_list():
         got = []
         for x in sorted(rr, key=watch_rank):                          # sort ổn định: cùng hạng giữ thứ tự nhóm
@@ -6492,10 +6546,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # giá / có chỗ trở lại lúc canh không còn được thử.
                     why = "no_price"
                 if not why:
+                    pick = None if is_fast(m) else second_session(order[i + 1:])
+                    if pick is not None:                              # miner chậm hơn `m` chờ lần chọn sau
+                        break
                     pick = m
                     tried += 1 if watch["keys"] else i + 1
                     break
                 last = (why, f"miner {m['miner'][:8]}…: {why}")
+            if pick is None:
+                pick = second_session()
             if pick is None:
                 busy = busy_list()
                 if can_watch():
@@ -6957,11 +7016,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     break
             env_run = {PASSWORD_ENV: password}
             dargs = ()
+            if flying(m):                                # phiên thứ hai trên miner này: indexer riêng, không đè offer của phiên đầu
+                rl = OfferRelay()
+                more_relays.append(rl)
+            else:
+                rl = relay
             if asked.get(_mkey(m["miner"])) and cfg["via"] != "force":
-                if relay is None:
-                    relay = OfferRelay()
-                relay.put(m["miner"], asked[_mkey(m["miner"])])
-                env_run["FLOP_INDEXER_URL"] = relay.url()
+                if rl is None:
+                    rl = relay = OfferRelay()
+                rl.put(m["miner"], asked[_mkey(m["miner"])])
+                env_run["FLOP_INDEXER_URL"] = rl.url()
                 dargs = ("--add-host", "host.docker.internal:host-gateway")
             elif indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
@@ -6973,10 +7037,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             mt_name = None
             if multiturn_on():
                 # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, không có thì offer mailbox, rỗng thì SDK tự xin.
-                if relay is None:
-                    relay = OfferRelay()
+                if rl is None:
+                    rl = relay = OfferRelay()
                 mt_offers = _mt_offers(m)
-                relay.put(m["miner"], mt_offers)
+                rl.put(m["miner"], mt_offers)
                 env_run.pop("FLOP_INDEXER_URL", None)
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
@@ -6999,7 +7063,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 env_run.update(mt_env)
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             if mt_name:
-                cmd = mt_command(base, ks, network, m, max_flop, tokens, relay.url(), mt_name)
+                cmd = mt_command(base, ks, network, m, max_flop, tokens, rl.url(), mt_name)
             else:
                 cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                               "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
@@ -7040,7 +7104,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "nonce": pre_nonce if isinstance(pre_nonce, int) else None,
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
-                   "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session}
+                   "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session,
+                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}}
             base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
                 lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,
                                                                  runner=runner, log=log)))
@@ -7079,8 +7144,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             fl.join()                       # không xoá keystore khi CLI song song còn chạy
         if work:
             shutil.rmtree(work, ignore_errors=True)
-        if relay is not None:
-            relay.close()
+        for x in more_relays + ([relay] if relay is not None else []):
+            x.close()
         if catalog_store is not None:
             catalog_store.detach()
         g["miners"] = ms
