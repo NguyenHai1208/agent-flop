@@ -51,10 +51,12 @@ def test_network_errors_are_retried_then_raised(monkeypatch):
 
 def test_after_a_full_failure_the_same_host_fails_fast_for_the_rest_of_the_run(monkeypatch):
     # 30/11: FLOPScan 503 sau ~10 s mỗi lần -> mỗi lời gọi ~35 s, lượt 8-11 phút, hết giờ lấy lại escrow.
-    calls = _seq(monkeypatch, [503] * ac.EXPLORER_TRIES + [200])
-    assert ac._explorer_get("https://x/api/a/1").status_code == 503 and len(calls) == ac.EXPLORER_TRIES
-    r = ac._explorer_get("https://x/api/a/2?limit=5")
-    assert r.status_code == 503 and len(calls) == ac.EXPLORER_TRIES      # cùng nhóm API: không gọi mạng nữa
+    full = ac.EXPLORER_TRIES * ac.EXPLORER_DOWN_AFTER
+    calls = _seq(monkeypatch, [503] * full + [200])
+    for i in range(ac.EXPLORER_DOWN_AFTER):
+        assert ac._explorer_get(f"https://x/api/a/{i}").status_code == 503 and len(calls) == ac.EXPLORER_TRIES * (i + 1)
+    r = ac._explorer_get("https://x/api/a/9?limit=5")
+    assert r.status_code == 503 and len(calls) == full                   # cùng nhóm API: không gọi mạng nữa
     with pytest.raises(requests.HTTPError):
         r.raise_for_status()
     assert r.json() == {"error": "explorer down"}
@@ -64,10 +66,31 @@ def test_after_a_full_failure_the_same_host_fails_fast_for_the_rest_of_the_run(m
     assert ac._explorer_get("https://x/api/b").status_code == 200 and len(calls2) == 2
 
 
+def test_a_short_503_burst_does_not_blind_the_rest_of_the_run(monkeypatch):
+    """27/12: một kênh hỏng 3 lần trong vài giây khoá cả explorer 10 phút, xếp hạng miner mất trắng."""
+    bad = [503] * ac.EXPLORER_TRIES
+    calls = _seq(monkeypatch, bad + bad + [200] + bad + bad + [200])
+    got = [ac._explorer_get(f"https://x/api/a/{i}").status_code for i in range(6)]
+    assert got == [503, 503, 200, 503, 503, 200] and len(calls) == 14 and not ac._EXPLORER_DOWN    # được một lần là đếm lại từ đầu
+
+
+def test_a_slow_outage_is_skipped_after_one_call(monkeypatch):
+    """30/11: mỗi lần 503 mất ~10-15 s — không chờ đủ 3 lần hỏng."""
+    clock = [100.0]
+    monkeypatch.setattr(ac.time, "monotonic", lambda: clock[0])
+
+    def get(url, **kw):
+        clock[0] += 15
+        return R(503)
+    monkeypatch.setattr(ac.requests, "get", get)
+    assert ac._explorer_get("https://x/api/a/1").status_code == 503 and "x/api/a" in ac._EXPLORER_DOWN
+
+
 def test_network_outage_also_fails_fast_and_expires(monkeypatch):
-    _seq(monkeypatch, [requests.Timeout("slow")] * ac.EXPLORER_TRIES)
-    with pytest.raises(requests.Timeout):
-        ac._explorer_get("https://x/api/a")
+    _seq(monkeypatch, [requests.Timeout("slow")] * ac.EXPLORER_TRIES * ac.EXPLORER_DOWN_AFTER)
+    for _ in range(ac.EXPLORER_DOWN_AFTER):
+        with pytest.raises(requests.Timeout):
+            ac._explorer_get("https://x/api/a")
     calls = _seq(monkeypatch, [200])
     with pytest.raises(requests.ConnectionError):
         ac._explorer_get("https://x/api/a")

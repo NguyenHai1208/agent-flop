@@ -4951,6 +4951,12 @@ EXPLORER_RETRY_PAUSE = 1.5
 # trả lỗi NGAY, cùng dạng (Response 503 / ném lỗi mạng). Mỗi lượt là một tiến trình mới: lượt sau thử lại bình thường.
 EXPLORER_DOWN_SEC = 600
 _EXPLORER_DOWN = {}
+# 27/12: explorer hay 503 vài giây rồi lại bình thường; MỘT kênh đọc hỏng đã khoá cả nhóm API 10 phút, nên 5/14 lượt không làm mới được
+# miner nào và xếp hạng bằng số liệu cũ. Chỉ coi là sập khi hỏng hẳn EXPLORER_DOWN_AFTER lần LIÊN TIẾP, hoặc các lần hỏng liên tiếp
+# đã tốn EXPLORER_DOWN_SPENT giây (explorer sập chậm như 30/11 vẫn được bỏ qua sớm).
+EXPLORER_DOWN_AFTER = 3
+EXPLORER_DOWN_SPENT = 45
+_EXPLORER_FAILS = {}                 # host / nhóm API -> [số lần hỏng hẳn liên tiếp, giây đã tốn]
 
 
 def _explorer_get(url, **kw):
@@ -4972,7 +4978,7 @@ def _explorer_get(url, **kw):
         r.status_code, r.url, r.reason = 503, url, "Service Unavailable (explorer đang lỗi — bỏ qua trong lượt này)"
         r._content = b'{"error":"explorer down"}'
         return r
-    last = None
+    last, t0 = None, time.monotonic()
     for i in range(EXPLORER_TRIES):
         try:
             r = requests.get(url, **kw)
@@ -4980,16 +4986,20 @@ def _explorer_get(url, **kw):
             last = e
         else:
             if r.status_code < 500:
-                _EXPLORER_DOWN.pop(host, None)
-                _EXPLORER_DOWN.pop(fam, None)
+                for k in (host, fam):
+                    _EXPLORER_DOWN.pop(k, None)
+                    _EXPLORER_FAILS.pop(k, None)
                 return r
             last = r
         if i < EXPLORER_TRIES - 1 and EXPLORER_RETRY_PAUSE > 0:
             time.sleep(EXPLORER_RETRY_PAUSE * (i + 1))
-    if isinstance(last, Exception):
-        _EXPLORER_DOWN[host] = (time.time() + EXPLORER_DOWN_SEC, "exc")
-    else:
-        _EXPLORER_DOWN[fam] = (time.time() + EXPLORER_DOWN_SEC, "5xx")
+    key, kind = (host, "exc") if isinstance(last, Exception) else (fam, "5xx")
+    n, spent = _EXPLORER_FAILS.get(key, (0, 0.0))
+    n, spent = n + 1, spent + time.monotonic() - t0
+    _EXPLORER_FAILS[key] = (n, spent)
+    if n >= EXPLORER_DOWN_AFTER or spent >= EXPLORER_DOWN_SPENT:
+        _EXPLORER_DOWN[key] = (time.time() + EXPLORER_DOWN_SEC, kind)
+        _EXPLORER_FAILS.pop(key, None)
     if isinstance(last, Exception):
         raise last
     return last

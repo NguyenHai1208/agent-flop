@@ -55,6 +55,7 @@ def _fresh_direct_rpc(monkeypatch):
     monkeypatch.setattr(agent_cron, "direct_miner_ready", lambda m, testnet: "")    # miner luôn "sẵn sàng" trong test
     monkeypatch.setattr(agent_cron, "EXPLORER_RETRY_PAUSE", 0)          # thử lại explorer không ngủ trong test
     monkeypatch.setattr(agent_cron, "_EXPLORER_DOWN", {})               # explorer "đang lỗi" không rò sang test sau
+    monkeypatch.setattr(agent_cron, "_EXPLORER_FAILS", {}, raising=False)
 
 
 @pytest.fixture(autouse=True)
