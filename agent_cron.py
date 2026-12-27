@@ -6411,11 +6411,18 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             # Hệ số phí chain (HTTPS) — CLI/SDK chỉ mở phiên khi <= trần; giao dịch + phiên vẫn đi websocket của CLI.
             return direct_rpc_fee_multiplier(rpc_call) if rpc_url else None
 
+        rpc_home = {k: os.environ.get(k) for k in _RPC_ENV}
         try:
             pick_direct_rpc(network)
         except Exception as e:
             print(f"[direct] chọn RPC dự phòng lỗi ({type(e).__name__})")
         rpc_url = direct_rpc_url(network)
+
+        def rpc_repick(avoid=False):
+            nonlocal rpc_url
+            moved = repick_direct_rpc(network, rpc_home, avoid=avoid)
+            rpc_url = direct_rpc_url(network)
+            return moved
 
         def rpc_call(method, params):
             r = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
@@ -6514,7 +6521,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             deadline=direct_deadline(), alert=_telegram_send, checkpoint=checkpoint,
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
-            rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
+            rpc_ready_fn=rpc_ready if rpc_url else None, rpc_pick_fn=rpc_repick if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
             miner_history_fn=miner_history,
             miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer, watch_offer_fn=flop_direct.watch_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
@@ -6669,11 +6676,42 @@ def _host_of(url: str) -> str:
     return str(url or "").split("://", 1)[-1].split("/", 1)[0].strip()
 
 
-def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
+_RPC_ENV = ("FLOP_DIRECT_RPC_URL", "FLOP_DIRECT_CLI_RPC")
+
+
+def repick_direct_rpc(network: str, home: dict, avoid: bool = False, make_call=None, log=print) -> str:
+    """Chọn lại RPC giữa lượt, bắt đầu từ cấu hình gốc `home` (RPC chính trước). `avoid`: bỏ RPC đang dùng vì CLI vừa không
+    kết nối được. Không RPC nào dùng được thì giữ nguyên cái đang dùng. Trả host mới nếu có đổi, không thì ''.
+    27/12 10:35Z: RPC chính trễ lúc đầu lượt nên cả lượt dùng dự phòng; 11 phút sau có miner thì dự phòng không kết nối được,
+    phiên hỏng dù RPC chính đã chạy lại."""
+    def put(env):
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    cur = {k: os.environ.get(k) for k in _RPC_ENV}
+    was = _host_of(direct_rpc_url(network))
+    put(home)
+    try:
+        got = pick_direct_rpc(network, make_call=make_call, log=lambda m: None, avoid=was if avoid else "")
+    except Exception:
+        got = ""
+    if not got:
+        put(cur)
+        return ""
+    host = _host_of(direct_rpc_url(network))
+    if host == was:
+        return ""
+    log(f"[direct] đổi RPC giữa lượt: {was} -> {host}" + (" (CLI vừa không kết nối được RPC cũ)" if avoid else ""))
+    return host
+
+
+def pick_direct_rpc(network: str, make_call=None, log=print, avoid: str = "") -> str:
     """Chọn RPC cho lượt mua trực tiếp: RPC chính (FLOP_DIRECT_RPC_URL) nếu đủ mới để SDK ký; không thì RPC dự phòng đầu
     tiên đủ mới trong FLOP_DIRECT_RPC_FALLBACKS (tên host, cùng host phục vụ https + wss) và đặt cả FLOP_DIRECT_RPC_URL lẫn
     FLOP_DIRECT_CLI_RPC sang host đó cho lượt này. 14/12: cumulo đứng block (finalized chậm ~750 block) -> mọi lượt rpc_down
-    cả buổi dù PublicNode vẫn mới. Trả host đã chọn ('' = giữ nguyên)."""
+    cả buổi dù PublicNode vẫn mới. `avoid`: host không dùng. Trả host đã chọn ('' = giữ nguyên)."""
     if network != "testnet":
         return ""
     raw = os.environ.get("FLOP_DIRECT_RPC_FALLBACKS", "").strip()
@@ -6712,6 +6750,8 @@ def pick_direct_rpc(network: str, make_call=None, log=print) -> str:
     for i, h in enumerate(hosts):
         t0 = time.monotonic()
         try:
+            if avoid and _host_of(h) == avoid:
+                raise ConnectionError
             c = make_call(h)
             why = direct_rpc_genesis_bad(c, gen) or direct_rpc_not_ready(c)
         except Exception as e:

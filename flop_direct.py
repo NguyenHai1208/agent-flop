@@ -4805,7 +4805,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              prompts=None, book_fn=None, deny=(), deadline=None, runner=None, alert=None, log=print,
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
-             nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
+             nonce_fn=None, rpc_ready_fn=None, rpc_pick_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
              tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
@@ -4828,6 +4828,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     `spend_room()` -> FLOP còn được cam kết hôm nay dưới trần CHUNG của mọi đường mua (None = không có trần chung).
 
+    `rpc_pick_fn(avoid)` -> chọn lại RPC, trả host mới nếu đổi: gọi ngay trước mỗi lần mở phiên, và với avoid=True khi CLI
+    vừa không kết nối được RPC.
     `rpc_ready_fn()` -> '' khi RPC đủ mới để SDK ký | lý do. Gọi MỘT lần mỗi lượt ngay trước phiên đầu tiên; chưa sẵn
     sàng -> nghỉ chung RPC_BACKOFF_SEC, không chặn miner, không giữ trần ngày, không báo động.
 
@@ -5763,6 +5765,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     relay = None
     more_relays = []                 # indexer riêng của các phiên thứ hai trên cùng miner
     rpc_checked = rpc_ready_fn is None
+    rpc_moves = 0                    # số lần đổi RPC vì CLI không kết nối được
+
+    def repick_rpc(avoid=False) -> str:
+        try:
+            return (rpc_pick_fn(avoid) or "") if rpc_pick_fn is not None else ""
+        except Exception as e:
+            log(f"[direct] chọn lại RPC lỗi ({type(e).__name__}) — giữ RPC đang dùng")
+            return ""
 
     def _mt_offers(m):
         """Các offer sẽ đưa cho SDK của phiên nhiều lượt: offer miner vừa ký, không có thì offer mailbox."""
@@ -6049,7 +6059,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     def handle(c):
         """Xử lý kết quả MỘT phiên (CLI đã thoát). Trả "break" (dừng mở phiên mới trong lượt) | "continue"."""
-        nonlocal last, ds, dirty, rpc_checked, stale_opens
+        nonlocal last, ds, dirty, rpc_checked, stale_opens, rpc_moves
         m, st, pre_nonce, max_flop = c["m"], c["st"], c["pre_nonce"], c["max_flop"]
         orphan_kw, sess_timeout, plan, tokens = c["orphan_kw"], c["sess_timeout"], c["plan"], c["tokens"]
         cmd, per_session = c["cmd"], c["per_session"]
@@ -6303,6 +6313,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 f"không chặn miner {m['miner'][:8]}… (đổi trần: FLOP_DIRECT_MAX_FEE_MULTIPLIER)")
             last = ("fee_high", msg)
             return "break"
+        if refused and not has_ch and rpc_moves < 1 and any(x in low for x in _RPC_DOWN_MARKERS) and repick_rpc(True):
+            rpc_moves += 1
+            release_fee()
+            st.update(wait_until=now + 180, wait_why=BUSY_WHY)      # miner không lỗi: để vòng canh hỏi lại ngay trong lượt
+            last = ("rpc_down", msg)
+            log(f"[direct] CLI không kết nối được RPC khi mở phiên với miner {m['miner'][:8]}… — chưa ký gì, không mất phí; "
+                "đã đổi RPC, thử tiếp trong lượt này")
+            return "continue"
         if refused and not has_ch and any(x in low for x in _RPC_DOWN_MARKERS):
             g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc unreachable")
             log(f"[direct] RPC chain không tới được — nghỉ chung {RPC_BACKOFF_SEC // 60} phút, không chặn miner "
@@ -7128,6 +7146,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if not multiturn_on() and sess_timeout > cfg["timeout"]:
                     continue                          # offer thời hạn dài: miner khác có thể vừa
                 break
+            repick_rpc()                              # RPC chọn đầu lượt có thể đã hỏng trong lúc chờ miner có chỗ
             if not rpc_checked:
                 rpc_checked = True
                 room = rpc_lag_wait_sec()

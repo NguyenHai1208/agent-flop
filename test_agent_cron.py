@@ -4883,6 +4883,38 @@ def test_pick_direct_rpc_falls_back_to_a_fresh_host(monkeypatch):
     assert os.environ["FLOP_DIRECT_CLI_RPC"] == "wss://fresh.example" and "dự phòng" in logs[0]
 
 
+def test_repick_direct_rpc_returns_to_the_primary_and_can_avoid_the_broken_one(monkeypatch):
+    import os
+
+    import agent_cron as ac
+    home = {"FLOP_DIRECT_RPC_URL": "https://main.example", "FLOP_DIRECT_CLI_RPC": "wss://main.example"}
+    monkeypatch.setenv("FLOP_DIRECT_RPC_FALLBACKS", "main.example spare.example")
+    monkeypatch.setattr(ac, "direct_rpc_genesis_bad", lambda call, gen: "")
+    monkeypatch.setattr(ac, "direct_rpc_not_ready", lambda call: call("x", []))
+    bad, logs = set(), []
+
+    def make_call(h):
+        return lambda m, p: "lệch 157s" if h in bad else ""
+
+    def now_on():
+        return os.environ["FLOP_DIRECT_RPC_URL"], os.environ["FLOP_DIRECT_CLI_RPC"]
+
+    def go(avoid=False):
+        return ac.repick_direct_rpc("testnet", home, avoid=avoid, make_call=make_call, log=logs.append)
+    spare = ("https://spare.example", "wss://spare.example")
+    for k, v in zip(ac._RPC_ENV, spare):                                        # đầu lượt đã phải dùng dự phòng
+        monkeypatch.setenv(k, v)
+    bad = {"main.example"}
+    assert go() == "" and now_on() == spare and not logs                        # RPC chính vẫn hỏng: giữ dự phòng
+    bad = {"main.example", "spare.example"}
+    assert go() == "" and now_on() == spare                                     # đều hỏng: giữ cái đang dùng
+    bad = set()
+    assert go() == "main.example" and now_on() == tuple(home.values()) and "spare.example -> main.example" in logs[-1]
+    assert go() == "" and len(logs) == 1                                        # không đổi: không log
+    assert go(avoid=True) == "spare.example" and now_on() == spare              # CLI không nối được RPC chính
+    assert go(avoid=True) == "main.example" and now_on() == tuple(home.values())
+
+
 def test_pick_direct_rpc_keeps_a_fresh_primary(monkeypatch):
     import agent_cron as ac
     monkeypatch.setenv("FLOP_DIRECT_RPC_URL", "https://good.example")

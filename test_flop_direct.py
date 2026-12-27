@@ -365,6 +365,50 @@ def test_rpc_unreachable_stops_the_run_before_other_miners(monkeypatch, three_mi
     assert all(not (ms.get(fd._mkey(k)) or {}).get("wait_until") for k in (MINER, M2, M3))
 
 
+@pytest.mark.parametrize("other, opened", [("wss://good.example", True), ("", False)])
+def test_the_cli_failing_to_reach_the_rpc_switches_rpc_and_retries_the_miner_in_the_same_run(monkeypatch, three_miners, other, opened):
+    """27/12 10:46Z: đầu lượt chọn RPC dự phòng, 11 phút sau 5Ci8KZWN có chỗ thì CLI không kết nối được RPC đó -> nghỉ 10 phút."""
+    monkeypatch.setenv("FLOP_DIRECT_CLI_RPC", "wss://bad.example")
+    err = json.dumps({"ok": False, "code": "RPC_UNREACHABLE", "message": "RPC unreachable: could not connect to wss://bad.example"})
+    picks, used = [], []
+
+    class C(MultiCLI):
+        def __call__(self, cmd, env, timeout):
+            if "session" in cmd:
+                used.append(cmd[cmd.index("--rpc") + 1])
+                if used[-1] == "wss://bad.example":
+                    self.calls.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+                    return 1, "", err
+            return super().__call__(cmd, env, timeout)
+
+    def pick(avoid=False):
+        picks.append(avoid)
+        if avoid and other:
+            os.environ["FLOP_DIRECT_CLI_RPC"] = other
+            return other
+        return ""
+    st = {}
+    got, asked, logs, r = _long_first(monkeypatch, st, free=("m1", "m3"), free_at=200, cli=C(), rpc_pick_fn=pick)
+    assert picks[0] is False and picks.count(True) == 1                         # xem lại trước khi mở, chỉ đổi một lần
+    if opened:
+        assert r["outcome"] == "opened" and got == [M2, M2] and used == ["wss://bad.example", other], (r, got, used, logs)
+        assert not st[fd.KEY].get("wait_until") and not mst(st, M2).get("fail_streak")
+        assert any("đã đổi RPC" in x for x in logs), logs
+    else:
+        assert r["outcome"] == "rpc_down" and got == [M2] and st[fd.KEY]["wait_until"] == NOW + fd.RPC_BACKOFF_SEC
+
+
+def test_the_rpc_is_switched_only_once_per_run_when_every_rpc_fails(monkeypatch, three_miners):
+    err = json.dumps({"ok": False, "code": "RPC_UNREACHABLE", "message": "RPC unreachable: could not connect to wss://x"})
+    cli = MultiCLI(by_miner={k: (1, "", err) for k in (MINER, M2, M3)})
+    r = step({}, cli, offers_fn=_offers_for(MINER, M2, M3), rpc_pick_fn=lambda avoid=False: "y.example" if avoid else "")
+    assert r["outcome"] == "rpc_down" and len(cli.miners()) == 2
+
+    def boom(avoid=False):
+        raise RuntimeError("x")
+    assert step({}, CLI(), rpc_pick_fn=boom)["outcome"] == "opened"              # chọn lại lỗi: dùng RPC đang có
+
+
 def test_cli_gets_a_longer_rpc_connect_bound(monkeypatch):
     cli = CLI()
     step({}, cli)
