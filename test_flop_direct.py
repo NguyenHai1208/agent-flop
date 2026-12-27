@@ -7864,6 +7864,50 @@ console.log(JSON.stringify(out));
     assert all(any(x in why for x in soft) for why in (used, dying))
 
 
+def test_sdk_hook_opens_live_16_blocks_only_when_the_sdk_can_reconcile_them(tmp_path):
+    """27/12: 5FYxaLeE hai lần OfferNonceUsed, mất 2,53 FLOP phí. Hạn 16 block vào chain trước nên ví khác khó chen."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text("""export async function assertFinalizedHeadFresh() {}
+export async function signMortal(api, tx, checkpoint, eraPeriod = 64n) {
+    const head = await api.rpc.chain.getFinalizedHead();
+    await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
+    const finalized = 100n;
+    const best = api.best;
+    const eraBirth = checkpoint?.height ?? finalized;
+    return Number(eraPeriod);
+}
+""", encoding="utf-8")
+    (tmp_path / "wallet-accounting.js").write_text(
+        'export const ledger = (entry) => !["32", "64"].includes(entry.eraPeriod);\n', encoding="utf-8")
+    (tmp_path / "wallet-reconciliation.js").write_text(
+        "export const proof = (period) => ![32n, 64n].includes(period);\n", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+const go = async (best, expiry, method = "openChannelWithProfiledOffer") => {
+  const o = { miner: "5Miner", nonce: "7", expiry };
+  const api = { best, rpc: { chain: { getFinalizedHead: async () => "fin", getHeader: async () => ({ number: 100 }), getBlockHash: async () => "best" } },
+    at: async () => ({ query: { computeChannel: { usedOfferNonces: async () => ({ isSome: false }) } } }) };
+  try { return await signMortal(api, { method: { method, args: [{ ...o, toJSON: () => o }] } }); } catch (e) { return e.message; }
+};
+const out = [await go(102n, 200)];
+const { ledger } = await import("./wallet-accounting.js");
+out.push(await go(102n, 200));
+const { proof } = await import("./wallet-reconciliation.js");
+out.push(await go(102n, 200), await go(105n, 200), await go(106n, 200), await go(undefined, 200), await go(102n, 116), await go(102n, 115), await go(102n, 200, "topUpEscrow"));
+out.push(["16", "32", "64", "8"].map((p) => ledger({ eraPeriod: p })), [16n, 32n, 64n, 8n].map((p) => proof(p)));
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+        "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "10", "FLOP_ROOM_CHECK_MS": "200"})
+    assert p.returncode == 0, p.stderr
+    dying, known = "the miner offer is about to expire; not signing", [False, False, False, True]
+    assert json.loads(p.stdout) == [32, 32, 16, 16, 32, 32, 16, dying, 64, known, known], p.stderr
+    assert "chỉ có hiệu lực 16 block" in p.stderr
+
+
 def test_sdk_hook_reads_the_pending_pool_before_signing(tmp_path):
     """25/12 08:05Z: ví khác dùng cùng offer trước 1 block; giao dịch của họ nằm trong hàng chờ mà bot không nhìn."""
     import subprocess

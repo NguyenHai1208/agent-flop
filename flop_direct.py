@@ -2190,18 +2190,23 @@ if (FRESH > 0) {
 }
 // Giao dịch mở kênh sống 32 block thay vì 64 (SDK dùng sẵn cả hai mức, đối soát ví nhận cả hai). 21-24/12: 4/5 lần mở hỏng là
 // giao dịch chờ 27-63 block mới vào chain — offer đã hết hạn hay đã bị ví khác dùng — mất 1,17-1,27 FLOP phí mỗi lần; lần mở được
-// thường chờ 7-8 block. Quá 32 block chain tự bỏ giao dịch, không mất phí. Offer không sống hết 32 block đó thì không ký.
-globalThis[Symbol.for("flop.openEra")] = (tx, period, birth) => {
+// thường chờ 7-8 block. Quá hạn chain tự bỏ giao dịch, không mất phí. Offer không sống hết hạn đó thì không ký.
+// 27/12: chain nghẽn, block lấy giao dịch sắp hết hạn trước nên giao dịch 32 block chờ gần đủ 32 block, trong lúc đó ví khác chen
+// vào dùng mất offer. Đo 16.900 lần mở của mọi ví trên cùng 1.039 miner: hạn 32 trùng offer 26%%, hạn 16 chỉ 3%%. Dùng 16 khi phần
+// đối soát của SDK (chỉ nhận 32 và 64) đã vá đủ hai chỗ và block chốt không trễ quá 5 block; không thì 32 như trước.
+globalThis[Symbol.for("flop.openEra")] = (tx, period, birth, best) => {
   if (period !== 64n || !/^openChannel/.test(String(tx?.method?.method))) return period;
+  const ok = globalThis[Symbol.for("flop.eraJournalOk")] && globalThis[Symbol.for("flop.eraProofOk")];
+  const life = ok && typeof best === "bigint" && best - birth <= 5n ? 16n : 32n;
   for (const a of tx.method.args ?? []) {
     const expiry = a?.toJSON?.()?.expiry;
-    if (expiry != null && BigInt(expiry) < birth + 32n) {
+    if (expiry != null && BigInt(expiry) < birth + life) {
       process.stderr.write("[open-era] offer của miner chỉ còn " + (BigInt(expiry) - birth) + " block — không ký, không mất phí\\n");
       throw new Error("the miner offer is about to expire; not signing");
     }
   }
-  process.stderr.write("[open-era] giao dịch mở kênh chỉ có hiệu lực 32 block\\n");
-  return 32n;
+  process.stderr.write("[open-era] giao dịch mở kênh chỉ có hiệu lực " + life + " block\\n");
+  return life;
 };
 globalThis[Symbol.for("flop.openTip")] = (tx, atoms) => {
   const say = (m) => process.stderr.write("[priority] " + m + "\\n");
@@ -2300,6 +2305,9 @@ const R = Number(String(process.env.FLOP_MINER_RETRIES || "").replace(/[^0-9]/g,
 const FH = Number(String(process.env.FLOP_FRESH_HEAD_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HR = /const head = await api\\.rpc\\.chain\\.getFinalizedHead\\(\\);\\s*await assertFinalizedHeadFresh\\(api, head, Date\\.now\\(\\), eraPeriod\\);(?=\\s*const finalized\\b)/;
 const HL = /const eraBirth = checkpoint\\?\\.height \\?\\? finalized;/;
+// Hai chỗ SDK đối chiếu hạn giao dịch với 32/64 block: sổ phí (bằng chứng hết hạn) và đối soát block chốt. Thêm 16.
+const HJ = /!\\["32", "64"\\]\\.includes\\(entry\\.eraPeriod\\)/;
+const HK = /!\\[32n, 64n\\]\\.includes\\(period\\)/;
 const HM = /export async function readMinerCapacity\\(/;
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
@@ -2351,8 +2359,18 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (FH && HL.test(src)) {
-    src = src.replace(HL, '$&\\n    if (!checkpoint) eraPeriod = globalThis[Symbol.for("flop.openEra")](tx, eraPeriod, eraBirth);');
+    src = src.replace(HL, '$&\\n    if (!checkpoint) eraPeriod = globalThis[Symbol.for("flop.openEra")](tx, eraPeriod, eraBirth, typeof best === "bigint" ? best : undefined);');
     process.stderr.write("[open-era] bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (FH && HJ.test(src)) {
+    src = src.replace(HJ, '!["16", "32", "64"].includes(entry.eraPeriod)') + "\\n;globalThis[Symbol.for('flop.eraJournalOk')] = true;\\n";
+    process.stderr.write("[open-era] sổ phí bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (FH && HK.test(src)) {
+    src = src.replace(HK, "![16n, 32n, 64n].includes(period)") + "\\n;globalThis[Symbol.for('flop.eraProofOk')] = true;\\n";
+    process.stderr.write("[open-era] đối soát bật trong " + where + "\\n");
     hit = true;
   }
   if (FH && HM.test(src)) {
