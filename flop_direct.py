@@ -1552,14 +1552,15 @@ def rebind_wallet(g: dict, addr: str, log=print) -> dict:
 # Rút gọn MẠNH cho KV (19/12: trạng thái niêm phong 24 430 ký tự > 8192 -> không sao lưu được): dòng lỗi tiếng Việt của
 # kênh bỏ dở phình 6 lần khi niêm phong (\uXXXX), 65 miner mang đủ trường. Từ mức 1: lỗi kênh chờ thành mã ASCII ngắn
 # (code chỉ xét có/không có lỗi), bỏ lệnh chờ đã hết hạn. Mức "gọn": mỗi miner/kênh chỉ giữ trường cần cho an toàn.
-# Các mức sau đó: bỏ dần kênh lỗi CŨ NHẤT (không phải kênh đang chờ finalize) — sao lưu thiếu vẫn hơn không sao lưu được.
+# Các mức sau đó: bỏ dần kênh chờ theo thứ tự _drop_order — sao lưu thiếu vẫn hơn không sao lưu được.
 _SAFE_MINER = ("unknown_until", "wait_until", "wait_why", "unknown_nonce", "unknown_since", "unknown_escrow",
                "unknown_day", "fail_streak")
 _SLIM_MINER = _SAFE_MINER + ("own_ok", "own_fail", "turn_s", "own_hist")
 _SLIM_PENDING = ("channel", "ts", "network", "miner", "error", "force", "fin_tries", "fin_at", "fin_tx", "max_flop",
                  "rec_tx", "hold", "mt", "fs_tx", "own_noted", "no_blame")
 _SLIM_DONE = 25
-_SLIM_DROP_ERR = 3
+_SLIM_DROP = 3                       # mỗi mức sau mức an toàn bỏ thêm chừng này kênh chờ
+_RECENT_OPEN_SEC = 86400             # kênh không lỗi mở trong chừng này là phiên đang chạy / chờ ghi sổ: bỏ sau cùng
 # Lý do nghỉ ngắn do DÒ miner (chưa mở kênh, chưa tốn gì): mức an toàn của bản KV bỏ các mục này, quên thì chỉ dò lại. 27/12: 49 miner
 # đang nghỉ chiếm gần hết 8192 ký tự (KV còn 7/31 kênh chờ); tới khoảng 60 miner là không sao lưu được gì.
 _PROBE_WAITS = ("không đọc được session-offers", "not ready", "miner đang tạm dừng", "escrow below offer", "miner hết chỗ nhận phiên",
@@ -1574,20 +1575,28 @@ def _kv_err(e) -> str:
     return e.encode("ascii", "ignore").decode()[:40].strip() or "err"
 
 
-def _pend_split(g: dict):
-    pend = [p for p in (g.get("pending") or []) if isinstance(p, dict) and p.get("channel")]
-    return sum(1 for p in pend if not p.get("error")), sum(1 for p in pend if p.get("error"))
+def _drop_order(g: dict, now: int) -> list:
+    """Kênh chờ được phép bỏ khỏi bản KV, bỏ trước đứng trước: kênh không lỗi đã cũ -> kênh lỗi (cũ nhất trước) -> phiên vừa
+    mở. Kênh đang chờ finalize không bao giờ bỏ. 27/12: thứ tự cũ bỏ mọi kênh không lỗi trước cả khi rút gọn trường, nên
+    phiên vừa mở mất khỏi bản sao lưu còn 31 kênh bỏ dở từ lâu thì giữ đủ."""
+    old, bad, new = [], [], []
+    for p in g.get("pending") or []:
+        if not isinstance(p, dict) or not p.get("channel") or p.get("force") or p.get("fin_tx"):
+            continue
+        if p.get("error"):
+            bad.append(p)
+        else:
+            (new if int(p.get("ts") or 0) > now - _RECENT_OPEN_SEC else old).append(p)
+    return [str(p["channel"]) for p in old + bad + new]
 
 
-def _slim_level(g: dict) -> int:
-    n_ok, _ = _pend_split(g if isinstance(g, dict) else {})
-    return 2 + (n_ok + 4) // 5
+_SLIM_LEVEL = 2
 
 
 def durable_levels(g: dict) -> int:
     """Số mức của durable_view (thử 0 .. durable_levels-1 cho tới khi vừa KV)."""
-    _, n_err = _pend_split(g if isinstance(g, dict) else {})
-    return _slim_level(g) + 2 + (n_err + _SLIM_DROP_ERR - 1) // _SLIM_DROP_ERR
+    n = len(_drop_order(g if isinstance(g, dict) else {}, 0))
+    return _SLIM_LEVEL + 2 + (n + _SLIM_DROP - 1) // _SLIM_DROP
 
 
 def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
@@ -1595,13 +1604,12 @@ def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
     trần ngày (chi gấp đôi), kênh chờ ghi sổ, lệnh giữ 6 giờ và miner đang có kênh lỗi.
 
     level 0: đủ trường; 1: bỏ stats + trường để học của kênh chờ, lỗi thành mã ASCII ngắn, bỏ lệnh chờ hết hạn;
-    2+: thêm việc bỏ dần kênh chờ CŨ NHẤT không lỗi (mỗi mức 5); _slim_level: chỉ giữ trường cần thiết
-    (_SLIM_MINER/_SLIM_PENDING); mức kế: miner chỉ còn trường an toàn và chỉ miner đang bị giữ/khoá; sau đó mỗi mức
-    bỏ thêm _SLIM_DROP_ERR kênh lỗi cũ nhất (không đụng kênh đang chờ finalize)."""
+    2: chỉ giữ trường cần thiết (_SLIM_MINER/_SLIM_PENDING); 3: miner chỉ còn trường an toàn và chỉ miner đang bị
+    giữ/khoá; từ 4: mỗi mức bỏ thêm _SLIM_DROP kênh chờ theo _drop_order."""
     g = g if isinstance(g, dict) else {}
     now = int(time.time()) if now is None else int(now)
-    slim = level >= 1 and level >= _slim_level(g)
-    safe = slim and level > _slim_level(g)
+    slim = level >= _SLIM_LEVEL
+    safe = level > _SLIM_LEVEL
     out = {k: g[k] for k in _DURABLE_TOP if k in g and not (level >= 1 and k == "stats")}
     if level >= 1 and isinstance(out.get("op_hold"), dict):
         out["op_hold"] = {k: v for k, v in out["op_hold"].items()
@@ -1642,16 +1650,10 @@ def durable_view(g: dict, level: int = 0, now: int = None) -> dict:
             if isinstance(q.get("error"), str):
                 q["error"] = _kv_err(q["error"]) if level >= 1 else q["error"][:60]
             pend.append(q)
-    drop = max(0, level - 1) * 5
-    if drop:
-        ok = [i for i, p in enumerate(pend) if not p.get("error")]
-        gone = set(ok[:drop])
-        pend = [p for i, p in enumerate(pend) if i not in gone]
-    if safe and level > _slim_level(g) + 1:
-        n = (level - _slim_level(g) - 1) * _SLIM_DROP_ERR
-        errs = [i for i, p in enumerate(pend) if p.get("error") and not (p.get("force") or p.get("fin_tx"))]
-        gone = set(errs[:n])
-        pend = [p for i, p in enumerate(pend) if i not in gone]
+    n = max(0, level - _SLIM_LEVEL - 1) * _SLIM_DROP
+    if n:
+        gone = set(_drop_order(g, now)[:n])
+        pend = [p for p in pend if str(p["channel"]) not in gone]
     out["pending"] = pend
     return out
 

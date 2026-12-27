@@ -1,6 +1,7 @@
 """Test flop_direct — mua compute TRỰC TIẾP từ một miner (kênh đứng tên ví agent).
 
 CLI chính thức và explorer được giả (runner/fetch_channel tiêm vào): không Docker, không Node, không mạng."""
+import hashlib
 import json
 import os
 import re
@@ -1263,12 +1264,32 @@ def test_restore_never_overrides_local_state():
     assert not fd.restore({}, "garbage")
 
 
-def test_durable_view_trims_oldest_ok_pending_but_keeps_errors():
-    g = _rich_state(30, 3)[fd.KEY]
-    v = fd.durable_view(g, level=3)                                           # bỏ 10 kênh cũ nhất không lỗi
-    assert len(v["pending"]) == 23 and sum(1 for p in v["pending"] if p.get("error")) == 3
-    assert v["pending"][0]["channel"] == g["pending"][10]["channel"] and "model_hash" not in v["pending"][0]
-    assert "stats" not in v
+def test_backup_drops_dead_channels_before_sessions_just_opened(monkeypatch):
+    """27/12: 31 kênh bỏ dở từ lâu + vài phiên vừa mở. Bản KV cũ bỏ đúng các phiên vừa mở và giữ đủ 31 kênh kia."""
+    now = int(time.time())
+    ch = lambda i: "0x" + hashlib.sha256(str(i).encode()).hexdigest()
+    row = lambda i, ts, **k: {"channel": ch(i), "ts": ts, "network": "testnet", "miner": fd.fg.ss58_encode(hashlib.sha256(b"m%d" % i).digest()),
+                              "model": "qwen/qwen3-14b", "max_flop": "1.25", **k}
+    old_ok = [row(i, now - 5 * 86400 + i) for i in range(4)]
+    dead = [row(100 + i, now - 9 * 86400 + i, error=fd.MT_ORPHAN_ERR, mt=True) for i in range(31)]
+    fin = [row(200, now - 9 * 86400, error="x", force=True)]
+    new = [row(300 + i, now - 60 + i, mt=True) for i in range(4)]
+    g = {"pending": old_ok + dead + fin + new, "miners": {}}
+    ids = lambda rows: {p["channel"] for p in rows}
+    for lv in (0, 1, fd._SLIM_LEVEL, fd._SLIM_LEVEL + 1):                       # rút gọn trường trước, chưa bỏ kênh nào
+        assert ids(fd.durable_view(g, lv, now)["pending"]) == ids(g["pending"])
+    left = ids(fd.durable_view(g, fd._SLIM_LEVEL + 3, now)["pending"])          # bỏ 6: 4 kênh cũ không lỗi + 2 kênh lỗi cũ nhất
+    assert left == ids(dead[2:] + fin + new)
+    last = [ids(fd.durable_view(g, lv, now)["pending"]) for lv in range(fd.durable_levels(g))]
+    assert all(ids(new) <= x for x in last if x & ids(dead)) and last[-1] == ids(fin)
+    # Trọn đường sao lưu với trạng thái nặng như thật: phiên vừa mở luôn có trong KV.
+    kv = {}
+    monkeypatch.setattr(ac, "kv_set", lambda pk, did, key, val: kv.update({key: val}) or True)
+    g["miners"] = {hashlib.sha256(b"w%d" % i).hexdigest(): {"wait_until": now + 1500, "wait_why": "session failed", "offer_min": "6",
+                                                            "offer_ts": now - i} for i in range(120)}
+    assert ac.direct_kv_persist({fd.KEY: g}, KEY)
+    body = ac.direct_kv_unpack(ac._kv_open(kv[ac.DIRECT_KV_KEY], KEY))
+    assert ids(new + fin) <= ids(body["pending"])
 
 
 def test_agent_persists_direct_state_to_its_own_kv_key_within_the_limit(monkeypatch):
@@ -5408,7 +5429,7 @@ def test_backup_drops_short_probe_waits_before_pending_channels():
             "long": {"wait_until": NOW + 6 * 3600, "wait_why": "not ready"},
             "unknown": {"wait_until": NOW + 900, "wait_why": "not ready", "unknown_until": NOW + 5000, "unknown_nonce": 4}}
     g = {"miners": {**probe, **kept}, "pending": [{"channel": "0x" + "1" * 64, "ts": NOW, "error": "x"}]}
-    lv = fd._slim_level(g)
+    lv = fd._SLIM_LEVEL
     assert set(fd.durable_view(g, lv, NOW)["miners"]) == set(probe) | set(kept)          # chỉ bỏ ở mức an toàn
     v = fd.durable_view(g, lv + 1, NOW)
     assert set(v["miners"]) == set(kept) and v["miners"]["unknown"]["unknown_nonce"] == 4 and len(v["pending"]) == 1
@@ -6394,7 +6415,7 @@ def test_heavy_direct_state_still_fits_the_kv_limit(monkeypatch):
     assert fd.restore(back, body) and len(back[fd.KEY]["pending"]) == 50 and not any("KV chỉ chứa" in x for x in logs), logs
     # Các mức rút gọn vẫn còn để dự phòng: chỉ giữ miner đang bị giữ thật (phiên hỏng), đủ cả 9; nghỉ ngắn do dò miner thì quên được.
     g = st[fd.KEY]
-    v = fd.durable_view(g, fd._slim_level(g) + 1, now)
+    v = fd.durable_view(g, fd._SLIM_LEVEL + 1, now)
     assert all(p["error"] == "mt-orphan" for p in v["pending"] if p.get("error"))
     held = list(v["miners"].values())
     assert len(held) == 9 and all(m["wait_until"] > now and m["wait_why"] == "session failed" for m in held), held
