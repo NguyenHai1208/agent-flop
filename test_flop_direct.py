@@ -6606,6 +6606,42 @@ def test_stable_select_tries_first_prefer_tier_before_better_tiers(monkeypatch, 
     assert first(f"{M3[:8]} | {MINER[:8]}")[0] == M2                            # chỉ bậc đầu được đi trước
 
 
+def test_long_turn_group_goes_before_the_first_prefer_tier(monkeypatch, three_miners):
+    """FLOP_DIRECT_LONG_MINERS đứng trước bậc 1; bậc 1 vẫn đứng trước phần còn lại; miner không đạt nấc vẫn không được mở."""
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    good, better = _paid_rows(40, age=3700), _paid_rows(40, age=3700) + _paid_rows(1, age=600, start=100)
+
+    def order(long, prefer, m3=better):
+        monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", long)
+        monkeypatch.setenv("FLOP_DIRECT_PREFER_MINERS", prefer)
+        hist, logs, cli = {MINER: good, M2: good, M3: m3}, [], MultiCLI()
+        step({}, cli, log=logs.append, offers_fn=_any_offer, miner_history_fn=lambda a: hist[a], prompts=["a", "b", "c"])
+        return cli.miners(), logs
+    got, logs = order(M2[:8], MINER[:8])
+    assert got == [M2, MINER, M3], logs                                        # nhóm nhiều lượt, bậc 1, rồi miner nấc cao hơn
+    assert any("nhóm nhiều lượt: 1/1 miner đạt nấc" in x for x in logs) and any("nhóm ưu tiên: 1/1" in x for x in logs)
+    assert order(M2[:8], f"{MINER[:8]} {M2[:8]}")[0][:2] == [M2, MINER]         # có ở cả hai: tính theo nhóm nhiều lượt
+    assert order(M2[:8], "")[0][0] == M2 and order("", MINER[:8])[0][0] == MINER
+    bad, logs = order(M3[:8], MINER[:8], _paid_rows(30, "REFUNDED", "timedout"))
+    assert M3 not in bad and bad[0] == MINER and any("nhóm nhiều lượt: 0/1" in x for x in logs), logs
+
+
+def test_workflow_groups_name_configured_miners():
+    """Mỗi mục của hai nhóm trong workflow khớp đúng một miner đã khai endpoint; biểu thức dưới giới hạn 21.000 ký tự của GitHub."""
+    import re
+    with open(os.path.join(os.path.dirname(os.path.abspath(fd.__file__)), ".github", "workflows", "agent_cron.yml"), encoding="utf-8") as f:
+        yml = f.read()
+
+    def val(k):
+        return re.search(rf"^ +{k}: (\$\{{\{{ vars\.{k} \|\| '([^']*)' \}}\}})", yml, re.M).groups()
+    assert all(len(x) < 21000 for x, _ in map(val, ("FLOP_DIRECT_MINERS", "FLOP_DIRECT_LONG_MINERS", "FLOP_DIRECT_PREFER_MINERS")))
+    addr = [x.split()[0] for x in val("FLOP_DIRECT_MINERS")[1].split(";") if x.strip()]
+    assert len(addr) == len(set(addr))
+    names = val("FLOP_DIRECT_LONG_MINERS")[1].split()
+    assert len(names) == len(set(names)) == 20 and all(sum(a.startswith(n) for a in addr) == 1 for n in names)
+
+
 def test_first_tier_stats_are_refreshed_before_older_miners(monkeypatch, three_miners):
     """Bậc đầu được đọc lại trước dù miner khác có số liệu cũ hơn; miner khác vẫn có phần cập nhật của mình."""
     monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")

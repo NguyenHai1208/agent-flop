@@ -737,10 +737,21 @@ BIG_ESCROW_MIN = Decimal("2")      # ngưỡng "cọc lớn" tối thiểu khi c
 HIGH_PAID_RATE = 0.75              # nhóm ưu tiên số 1: PAID >= 75% kênh cọc lớn (mọi agent)
 
 
+def long_miners() -> tuple:
+    """FLOP_DIRECT_LONG_MINERS: nhóm riêng các miner chạy được nhiều lượt (địa chỉ hoặc 8+ ký tự đầu), đứng TRƯỚC mọi bậc của
+    FLOP_DIRECT_PREFER_MINERS. Chỉ là thứ tự thử: miner không đạt nấc PAID / đang nghỉ vẫn bị bỏ qua. Trống = không có nhóm."""
+    return tuple(x for x in re.split(r"[\s,;|]+", _env("FLOP_DIRECT_LONG_MINERS")) if len(x) >= 8)
+
+
+def first_tiers() -> list:
+    """Các bậc đi trước trong chế độ xếp hạng ổn định: nhóm nhiều lượt (nếu có) rồi bậc đầu của FLOP_DIRECT_PREFER_MINERS."""
+    return prefer_tiers()[:2 if long_miners() else 1]
+
+
 def prefer_tiers() -> list:
     """FLOP_DIRECT_PREFER_MINERS theo BẬC, ngăn bằng "|": bậc trước được thử hết (trừ miner hỏng/đang nghỉ) rồi mới tới
     bậc sau. Trong một bậc: địa chỉ (hoặc 8+ ký tự đầu) ngăn bằng dấu phẩy / khoảng trắng, xếp theo sức khoẻ."""
-    out = []
+    out = [long_miners()] if long_miners() else []
     for part in _env("FLOP_DIRECT_PREFER_MINERS").split("|"):
         t = tuple(x for x in re.split(r"[\s,;]+", part) if len(x) >= 8)
         if t:
@@ -5378,13 +5389,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def _stab_sort():
         import miner_stability
         _stab_cache.clear()
-        first = prefer_tiers()[:1]                 # chỉ BẬC ĐẦU của FLOP_DIRECT_PREFER_MINERS (22/12)
+        first = first_tiers()                      # nhóm nhiều lượt + BẬC ĐẦU của FLOP_DIRECT_PREFER_MINERS (22/12)
         def _key(m):
             k = miner_stability.sort_key((m, _stab_score(m)))
             no_tier = 1 if _stab_score(m).get("tier") is None else 0
             # Nhóm ưu tiên đi trước, nhưng chỉ trong số miner không bị loại VÀ đạt nấc; miner không đạt vẫn ở sau.
-            grp = 0 if first and prefer_tier(m["miner"], first) == 0 else 1
-            if grp == 0 and not no_tier and not k[0]:      # trong nhóm ưu tiên: cọc thấp + nhanh trước, rồi mới tới nấc
+            grp = prefer_tier(m["miner"], first)
+            grp = grp if grp >= 0 else len(first)
+            if grp < len(first) and not no_tier and not k[0]:      # trong nhóm ưu tiên: cọc thấp + nhanh trước, rồi mới tới nấc
                 k = k[:1] + (_cheap_fast(m),) + k[1:]
                 return (k[0], no_tier, grp) + k[1:4] + (chain_load_rank(mstate(m), now),) + k[4:]
             return (k[0], no_tier, grp) + k[1:3] + (chain_load_rank(mstate(m), now),) + k[3:]   # cùng nấc: còn nhiều chỗ trước
@@ -5392,12 +5404,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         # 22/12: cọc bằng nhau thì miner chia nhiều công suất cho mỗi kênh đi trước (kênh đóng sớm hơn, chạy được nhiều lượt).
         # Chỉ trong đoạn đầu hàng: nhóm ưu tiên, không bị loại, đạt nấc.
         if multiturn_on():
-            n = 0
-            while n < len(rr) and _key(rr[n])[:3] == (0, 0, 0):
-                n += 1
-            if first and n > 1:
-                rr[:n] = share_reorder(rr[:n], lambda m: deposit_est(mstate(m), _stab_net(m))[0],
-                                       lambda m: close_sec_est(mstate(m), _stab_net(m), now))
+            a = 0
+            for t in range(len(first)):
+                n = a
+                while n < len(rr) and _key(rr[n])[:3] == (0, 0, t):
+                    n += 1
+                if n - a > 1:
+                    rr[a:n] = share_reorder(rr[a:n], lambda m: deposit_est(mstate(m), _stab_net(m))[0],
+                                            lambda m: close_sec_est(mstate(m), _stab_net(m), now))
+                a = n
 
     def _stab_recheck(m):
         """Ngay trước khi mở: số liệu mạng cũ hơn STAB_FRESH_SEC thì đọc lại; '' nếu miner vẫn đạt nấc và còn >= 2 chỗ
@@ -5844,8 +5859,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         import miner_stability
         # 22/12: "cũ nhất trước" trên cả 228 miner, 8-24 miner mỗi lượt, mỗi giờ một lượt -> bậc đầu phần lớn mang số liệu cũ
         # (agent thấy 4/33 miner đạt nấc, số liệu tươi cùng lúc là 12/33). Bậc đầu làm mới trước, phần còn lại như cũ.
-        pt = prefer_tiers()[:1]
-        in_first = {_mkey(m["miner"]) for m in rr if pt and prefer_tier(m["miner"], pt) == 0}
+        pt = first_tiers()
+        in_first = {_mkey(m["miner"]) for m in rr if prefer_tier(m["miner"], pt) >= 0}
         weak = {_mkey(m["miner"]) for m in rr if few_turns_block(mstate(m), now)}   # blocked() loại sẵn: đọc sau cùng
         in_first -= weak
         stale = sorted((m for m in rr if _stab_stale(m)),
@@ -5882,16 +5897,16 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         for m in rr:
             a, b = miner_stability.own_counts(mstate(m), now)
             op_, on_ = op_ + a, on_ + b
-        pf = prefer_tiers()[:1]
-        if pf and pf[0]:
-            in_g = [m for m in top if prefer_tier(m["miner"], pf) == 0]
+        pf = first_tiers()
+        for gi, grp_m in enumerate(pf):
+            in_g = [m for m in top if prefer_tier(m["miner"], pf) == gi]
             def _cf(m):
                 om, osrc = deposit_est(mstate(m), _stab_net(m))
                 t, src = turn_sec_est(mstate(m), _stab_net(m), now)
                 return (f"{m['miner'][:8]}… cọc {'?' if om is None else ('~' if osrc == 'ước' else '') + f'{om:g}'}, "
                         + ("tốc độ ?" if t is None else f"{'~' if src == 'ước' else ''}{t:.0f}s/lượt")
                         + (f", {sh} Gn/block mỗi kênh" if (sh := channel_share(mstate(m), now)) else ""))
-            log(f"[direct] nhóm ưu tiên: {len(in_g)}/{len(pf[0])} miner đạt nấc, thử trước"
+            log(f"[direct] nhóm {'nhiều lượt' if long_miners() and gi == 0 else 'ưu tiên'}: {len(in_g)}/{len(grp_m)} miner đạt nấc, thử trước"
                 + (" (cọc thấp + nhanh trước; cọc bằng nhau thì kênh đóng sớm trước): " + "; ".join(_cf(m) for m in in_g[:8]) if in_g else ""))
         log(f"[direct] xếp hạng ổn định ({fresh_n} miner vừa cập nhật, {len(stale) - fresh_n} chờ cập nhật"
             + (f", explorer lỗi {err_last}" if err_last else "") + f"; ví 24h: {op_}/{on_} kênh được trả"
