@@ -1101,7 +1101,7 @@ def test_a_claim_dropped_after_the_start_minutes_is_sent_again_in_the_rest_of_th
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     slot = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
     c, logs = _Clock(monkeypatch, slot + late), []
-    old = str((slot + 30) * 1000)
+    old = str(fac.shared_slot(0, slot) * 1000)
     rec = {"wallet": ADDR, "nonce": old, "last_nonce": old, "receipt": "r", "receipt_at": slot + 30}
     rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(BUSY), sleep=c.sleep, log=logs.append,
                                http_status=lambda u, r: (status, None, {}))
@@ -1204,63 +1204,90 @@ def test_nonce_reused_signs_a_higher_nonce_and_asks_again_in_the_same_burst(monk
     assert out == "claimed" and n[0] == n[1] < n[2]
 
 
-def test_each_burst_starts_with_a_new_nonce_unless_the_faucet_may_have_seen_the_old_one(monkeypatch, plain):
-    c = _Clock(monkeypatch, SLOT0 + 10)
-    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
-    first = {n for _, n in c.sent}
-    rec = json.loads(json.dumps(rec))
-    c = _Clock(monkeypatch, SLOT0 + 1210)
-    fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
-    second = {n for _, n in c.sent}
-    assert len(first) == len(second) == 1 and int(min(second)) >= (SLOT0 + 1200) * 1000   # cao hơn nonce máy nhà của khung giữa
-    # Có lần không rõ kết quả (504) rồi mới bận ở cổng: faucet có thể đã thấy nonce -> đợt sau vẫn dùng lại.
+def test_the_same_claim_is_kept_across_bursts(monkeypatch, plain):
+    """27/12: hai làn chung một đơn, nên đơn giữ nguyên qua các đợt dù chưa tới faucet hay không rõ kết quả."""
+    for first in (EDGE25, (504, None, {}), (503, {"reason": "signing_held", "retryAfterSeconds": 60}, {})):
+        rec, seen = {}, set()
+        for i in range(4):
+            c, n = _Clock(monkeypatch, SLOT0 + 1200 * i + 10), [i]
+
+            def ans():
+                n[0] += 1
+                return first if n[0] == 1 else EDGE25
+            rec, _, _ = fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(ans), sleep=c.sleep, log=lambda m: None,
+                                     grants_fn=lambda a: [])
+            seen |= {x for _, x in c.sent}
+        assert seen == {str(fac.shared_slot(0, SLOT0 + 10) * 1000)}
+
+
+def test_shared_slot_is_one_of_the_presigned_times_and_changes_every_six_hours():
+    grant = 1_795_600_000
+    first = fac.shared_slot(grant, grant + 1300)
+    assert grant < first <= grant + 1200 and first // 60 % 20 == fac.HOME_SLOT_OFFSET_MIN
+    assert {fac.shared_slot(grant, first + x) for x in (0, 60, 3600, 21599)} == {first}
+    assert fac.shared_slot(grant, first + 21600) == first + 21600 and fac.shared_slot(grant, first + 5 * 21600 + 9) == first + 5 * 21600
+    # Đơn hỏng: mốc kế tiếp, không phải mốc mới nhất, để bên kia tính ra cùng mốc.
+    assert fac.shared_slot(grant, first + 9000, first * 1000 + 1) == first + 1200
+    assert fac.shared_slot(grant, first + 9000, first * 1000) == first
+    assert fac.shared_slot(grant, grant) > grant                                       # vừa nhận: mốc chưa tới giờ
+
+
+def test_an_uncertain_claim_is_held_up_to_six_hours_and_its_late_money_is_still_seen(monkeypatch, plain):
     c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(504, None, {})] + [EDGE25] * 14)
     rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
     held = c.sent[0][1]
-    c = _Clock(monkeypatch, SLOT0 + 1210)
-    fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
-    assert {n for _, n in c.sent} == {held}
-
-
-def test_a_claim_refused_while_signing_is_held_gets_a_new_nonce_in_the_next_burst(monkeypatch, plain):
-    """27/12 08:16Z: đơn lọt cổng nhưng faucet ngừng ký, "nothing was reserved". Đợt sau phải ký nonce mới, trừ khi nonce đó
-    từng không rõ kết quả."""
-    held = (503, {"success": False, "reason": "signing_held", "retryAfterSeconds": 60}, {})
-    for first, renewed in ((EDGE25, True), ((504, None, {}), False)):
-        c, n = _Clock(monkeypatch, SLOT0 + 5), [0]
-
-        def ans():
-            n[0] += 1
-            return first if n[0] == 1 else held if n[0] == 2 else EDGE25
-        rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(ans), sleep=c.sleep, log=lambda *_: None, grants_fn=lambda a: [])
-        old = {x[1] for x in c.sent}
-        assert len(old) == 1 and len(c.sent) > 2                                # trong đợt vẫn gửi lại cùng nonce
-        c2 = _Clock(monkeypatch, SLOT0 + 1205)
-        fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c2.t, _get(), c2.post(lambda: EDGE25), sleep=c2.sleep,
-                     log=lambda *_: None, grants_fn=lambda a: [])
-        assert ({x[1] for x in c2.sent}.isdisjoint(old)) is renewed and int(c2.sent[0][1]) >= int(c.sent[0][1])
-
-
-def test_an_uncertain_nonce_is_replaced_after_30_minutes_and_its_late_money_is_still_seen(monkeypatch, plain):
-    """27/12: đơn hết giờ chờ lúc 05:01Z được giữ tới 6 giờ; 06:58Z lọt vào faucet thì 409 nonce_reused vì máy nhà đã dùng nonce cao hơn."""
-    c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(504, None, {})] + [EDGE25] * 14)
-    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
-    held, logs = c.sent[0][1], []
-
-    def burst(rec, n, **kw):
+    born, n = int(held) // 1000, 0
+    while True:
+        n += 1
         c = _Clock(monkeypatch, SLOT0 + 1200 * n + 10)
-        rec, out, _ = fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=logs.append, **kw)
-        return rec, out, {x for _, x in c.sent}
-    rec, _, sent = burst(rec, 1)
-    assert sent == {held} and not any("quá 30 phút" in x for x in logs)
-    # Máy nhà chưa có chữ ký mới hơn: giữ chữ ký cũ, không bỏ lượt.
-    _, _, sent = burst(rec, 2, signer=lambda r: (r["nonce"], "0x1") if r.get("nonce") else None)
-    assert sent == {held}
-    new, _, sent = burst(rec, 2)
-    assert len(sent) == 1 and int(min(sent)) >= (SLOT0 + 2400) * 1000 and any("quá 30 phút" in x for x in logs)
-    assert new["stuck_from"] == int(held) // 1000
-    _, out, sent = burst(new, 3, grants_fn=lambda a: [_grant(SLOT0 + 300)])
-    assert out == "claimed-onchain" and not sent
+        rec, _, _ = fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
+        if {x for _, x in c.sent} != {held}:
+            break
+        assert SLOT0 + 1200 * n + 10 < born + 21600
+    assert SLOT0 + 1200 * n + 10 >= born + 21600 and {x for _, x in c.sent} == {str((born + 21600) * 1000)}
+    assert rec["stuck_from"] == born
+    c = _Clock(monkeypatch, SLOT0 + 1200 * (n + 1) + 10)
+    _, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None, grants_fn=lambda a: [_grant(SLOT0 + 300)])
+    assert out == "claimed-onchain" and not c.sent
+
+
+@pytest.mark.parametrize("bad", [(503, {"reason": "faucet_busy", "retryAfterSeconds": 20}, {}), (409, {"reason": "nonce_reused"}, {}),
+                                 (502, {"reason": "transfer_failed"}, {})])
+def test_a_failed_claim_moves_to_the_next_shared_time(monkeypatch, plain, bad):
+    c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([bad] + [EDGE25] * 14)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    n = [int(x) for _, x in c.sent]
+    assert len(n) > 3 and set(n[1:]) == {n[0] + 1200_000}
+    # Mốc kế tiếp chưa tới giờ: chờ, không ký mốc tương lai.
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    now_slot = (SLOT0 - 600) * 1000
+    rec = {"wallet": ADDR, "last_ok_ts": SLOT0 - 700, "last_outcome": "spent"}
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(bad), sleep=c.sleep, log=lambda m: None)
+    assert {int(x) for _, x in c.sent} == {now_slot}
+    assert bad[0] == 502 or out == "wait-nonce" and rec["next_ts"] == SLOT0 + 600
+
+
+def test_a_claim_refused_twice_as_reused_jumps_to_the_newest_time(monkeypatch, plain):
+    c, ans = _Clock(monkeypatch, SLOT0 + 10), iter([(409, {"reason": "nonce_reused"}, {})] * 2 + [EDGE25] * 14)
+    fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(lambda: next(ans)), sleep=c.sleep, log=lambda m: None)
+    n = [int(x) for _, x in c.sent]
+    assert n[1] == n[0] + 1200_000 and set(n[2:]) == {(SLOT0 - 600) * 1000}
+
+
+def test_money_won_by_the_other_lane_is_seen_before_a_new_claim_is_chosen(monkeypatch, plain):
+    c = _Clock(monkeypatch, SLOT0 + 1210)
+    last = str((SLOT0 - 3000) * 1000)
+    rec = {"wallet": ADDR, "nonce": None, "last_nonce": last, "seen": last, "last_outcome": "refused-nonce:409:nonce_reused"}
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=lambda m: None, grants_fn=lambda a: [_grant(SLOT0 + 700)])
+    assert out == "claimed-onchain" and not c.sent and rec["last_ok_ts"] == SLOT0 + 700
+
+
+def test_a_claim_accepted_but_stuck_is_sent_again_unchanged(monkeypatch, plain):
+    nonce = str(fac.shared_slot(0, SLOT0 + 10) * 1000)
+    rec = {"wallet": ADDR, "nonce": nonce, "last_nonce": nonce, "receipt": "r1", "receipt_at": SLOT0 - 1900}
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    rec, _, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(EDGE25), sleep=c.sleep, log=lambda m: None, http_status=_pending)
+    assert {x for _, x in c.sent} == {nonce} and "receipt" not in rec
 
 
 def test_an_accepted_claim_is_not_dropped_by_the_age_of_its_nonce(monkeypatch, plain):

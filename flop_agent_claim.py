@@ -71,7 +71,7 @@ BAD_GATEWAY_SEC = 60                # 502 không rõ kết quả: hỏi lại sa
 STATUS_BUSY_SEC = 10                # hỏi trạng thái mà cổng nghẽn / lỗi mạng: hỏi lại sau chừng này giây
 ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
 # Faucet gián đoạn có thể nhận yêu cầu, không trả rồi loại nó mà vẫn báo "pending" mãi (gợi ý 25/12). Biên nhận treo quá mức
-# này -> bỏ, ký nonce mới. Các khoản đã trả có kết quả trong vài phút; khoản cũ về muộn vẫn được ghi nhận (rec["stuck_from"]).
+# này -> bỏ biên nhận: đơn chung của hai làn thì gửi lại đúng đơn đó, không thì ký nonce mới. Các khoản đã trả có kết quả trong vài phút; khoản cũ về muộn vẫn được ghi nhận (rec["stuck_from"]).
 ASYNC_MAX_AGE = 1800
 # LUẬT CẤP LẠI (faucet testnet 11/12): cấp lại = 2 x chi kênh compute đã settle (>= 10 FLOP), trần ví 1000 FLOP / 24 giờ,
 # KHÔNG còn chờ 24 giờ: đã chi >= minimumRefillSpendFlop (0.425) kể từ lần cấp trước là xin lại được ngay. Sau một lần
@@ -128,8 +128,7 @@ def burst_config() -> tuple:
 
 # Lịch xin theo KHUNG GIỜ (13/12): GitHub và máy nhà không xin cùng lúc. Chu kỳ 20 phút tính theo giờ UTC; mỗi bên chỉ
 # BẮT ĐẦU một đợt trong SLOT_START_MIN phút đầu khung của mình và phải XONG trong SLOT_LEN_MIN phút. Mặc định (25/12) máy
-# nhà khung :05/:25/:45 — đúng lúc có chữ ký ký sẵn mới — và GitHub khung :15/:35/:55: không chồng nhau, và nonce của bên xin
-# sau luôn cao hơn bên xin trước (faucet từ chối nonce thấp hơn nonce đã có kết quả cuối).
+# nhà khung :05/:25/:45 — đúng lúc có chữ ký ký sẵn mới — và GitHub khung :15/:35/:55: không chồng nhau.
 SLOT_PERIOD_SEC = 1200
 SLOT_START_MIN = 5
 SLOT_LEN_MIN = 10
@@ -137,6 +136,10 @@ SLOT_END_MARGIN_SEC = 20
 BURST_PAUSE_MIN_SEC = 20              # khung còn ít hơn chừng này thì không bắt đầu xin lại nữa
 GITHUB_SLOT_OFFSET_MIN = 15
 HOME_SLOT_OFFSET_MIN = 5
+# HAI LÀN CHUNG MỘT ĐƠN (27/12): khi xin theo khung giờ, GitHub và máy nhà cùng dùng một nonce nên gửi lại đơn của nhau thay vì
+# làm hỏng nó bằng nonce cao hơn. Không cần liên lạc: nonce là một mốc :05/:25/:45 (máy nhà đã ký sẵn đúng các mốc này), tính từ
+# lần faucet trả gần nhất mà cả hai đều thấy trên chain. Đơn giữ tối đa SHARED_HOLD_SEC; có kết quả hỏng thì cả hai sang mốc kế tiếp.
+SHARED_HOLD_SEC = NONCE_MAX_AGE
 # RẢI ĐỀU (24/12, thay khung giờ khi FLOP_FAUCET_SPREAD_SEC > 0): faucet mở từng đợt ngắn; hôm đó 40/65 lô >= 50 ví rơi ngoài
 # 5 phút xin của mỗi khung. Mỗi lần gửi cách lần trước chừng này giây, nối tiếp qua các lượt 5 phút, xin trong mọi khung giờ.
 # 25/12: mặc định 80 -> 60 s (20 lần / 20 phút) theo yêu cầu, faucet phát lại theo đợt dồn. Dày hơn nữa dễ bị Cloudflare chặn IP
@@ -283,6 +286,21 @@ def _new_nonce(rec: dict, now: float) -> str:
     return str(n)
 
 
+def _slot_after(t: float) -> int:
+    """Mốc :05/:25/:45 UTC đầu tiên SAU giây `t`."""
+    off = HOME_SLOT_OFFSET_MIN * 60
+    return (int(t) - off) // SLOT_PERIOD_SEC * SLOT_PERIOD_SEC + SLOT_PERIOD_SEC + off
+
+
+def shared_slot(last_ok: float, now: float, least_ms: int = 0) -> int:
+    """Mốc (giây) của đơn hai làn dùng chung lúc `now`: mốc đầu sau lần nhận gần nhất, cứ SHARED_HOLD_SEC sang mốc mới, và không
+    thấp hơn nonce `least_ms`. Có thể > now: mốc đó chưa tới giờ."""
+    at = _slot_after(min(last_ok, now))
+    if now > at:
+        at += int(now - at) // SHARED_HOLD_SEC * SHARED_HOLD_SEC
+    return max(at, _slot_after(math.ceil(least_ms / 1000) - 1) if least_ms > 0 else 0)
+
+
 def _same_account(a: str, b: str) -> bool:
     a, b = str(a or ""), str(b or "")
     if a == b:
@@ -401,6 +419,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         now, now_i, run_left = now + due_in, now_i + due_in, run_left - due_in
     t0 = time.monotonic()
     base = base_url()
+    slot_env = slot_env or ("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN)
+    slot = slot_offset(*slot_env) if sleep is not None and not spread else None
+    share = slot is not None and burst_config()[0] > 1
+
+    def clock():
+        return now_i + time.monotonic() - t0
 
     def done(outcome, alert=None, retry=None):
         if retry is not None:
@@ -449,10 +473,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         born = born_ts()
         if born is not None:
             rec["stuck_from"] = min(born, rec.get("stuck_from") or born)
+            rec["seen"] = str(max(int(_num(rec.get("seen")) or 0), int(rec["nonce"])))
         for k in ("bad_gateway", "nonce", "receipt", "receipt_at", "last_post", "hint"):
             rec.pop(k, None)
 
-    if now_i - int(rec.get("stuck_from") or now_i) > NONCE_MAX_AGE:
+    if now_i - int(rec.get("stuck_from") or now_i) > 2 * NONCE_MAX_AGE:      # đơn giữ tới 6 giờ mới bỏ: nhớ thêm 6 giờ nữa
         rec.pop("stuck_from", None)
     if rec.get("nonce") or rec.get("stuck_from"):
         r = paid_onchain()
@@ -460,8 +485,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             return r
         born = born_ts()
         if born is not None and now_i - born > NONCE_MAX_AGE:
-            rec["nonce"] = None                        # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
-            rec.pop("receipt", None)
+            let_go()                                   # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
 
     def ok(amt, tx, tier, how):
         rec["nonce"] = None
@@ -476,10 +500,32 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return done(how, alert=(f"✅ Faucet testnet: nhận {f'{amt:g}' if good else '?'} FLOP vào ví "
                                 f"{address[:8]}…{address[-4:]} (tx {tx[:18]}…)."), retry=REFILL_POLL_SEC)
 
+    def unseen():
+        """Đơn đang giữ chắc chắn chưa tới faucet (mọi lần gửi đều bị chặn ở cổng)."""
+        return rec.get("edge") == [rec.get("nonce"), True]
+
+    def shared_at(keep=True):
+        """Mốc của đơn chung lúc này. `keep`: đơn đang giữ mà faucet có thể đã thấy thì chưa bỏ trước hạn."""
+        held = int(_num(rec.get("nonce")) or 0)
+        if keep and held and not unseen():
+            least = held
+        else:
+            seen = rec.get("seen")
+            if seen is None and not held:
+                seen = rec.get("last_nonce")          # bản ghi cũ: nonce cuối đã có kết quả
+            least = max(int(_num(seen) or 0), held if not keep else 0) + 1
+        return shared_slot(int(rec.get("last_ok_ts") or 0), clock(), max(least, int(rec.get("nonce_min") or 0)))
+
+    def can_renew():
+        """Có nonce mới hơn dùng được ngay không (đơn chung: mốc kế tiếp đã tới giờ; máy nhà: chữ ký kế tiếp đã tới giờ)."""
+        if share:
+            return shared_at(keep=False) <= clock()
+        return signer is None or signer({**rec, "nonce": None}) is not None
+
     def drop_502():
         """502 lúc gửi, đã chờ và ví chưa có tiền: bỏ nonce để ký nonce mới. Máy nhà chưa tới giờ chữ ký kế tiếp -> giữ chữ ký cũ."""
         rec.pop("bad_gateway", None)
-        if signer is not None and signer({**rec, "nonce": None}) is None:
+        if not can_renew():
             log("[claim] ví chưa có tiền — chưa tới giờ của chữ ký ký sẵn kế tiếp, gửi lại chữ ký cũ")
             return
         let_go()
@@ -493,7 +539,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if rec["bad_gateway"] < 2:
             log(f"[claim] 502 lần đầu — giữ chữ ký, hỏi lại sau {BAD_GATEWAY_SEC}s")
             return False
-        if signer is not None and signer({**rec, "nonce": None}) is None:
+        if not can_renew():
             for k in ("bad_gateway", "receipt", "receipt_at"):
                 rec.pop(k, None)
             log("[claim] vẫn 502 — chưa tới giờ của chữ ký ký sẵn kế tiếp, gửi lại chữ ký cũ")
@@ -564,7 +610,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     if had_receipt:
         age = now_i - int(rec.get("receipt_at") or now_i)
         r = poll()                                     # quá hạn vẫn hỏi lần cuối: có thể vừa có kết quả
-        if r[0] == "pending" and age > ASYNC_MAX_AGE:
+        if r[0] == "pending" and age > ASYNC_MAX_AGE and share:
+            log(f"[claim] yêu cầu đã nhận nhưng treo {age // 60} phút chưa trả — gửi lại cùng đơn")
+            rec.pop("receipt", None)
+            rec.pop("receipt_at", None)
+        elif r[0] == "pending" and age > ASYNC_MAX_AGE:
             log(f"[claim] yêu cầu đã nhận nhưng treo {age // 60} phút chưa trả — bỏ, ký yêu cầu mới")
             let_go()
         elif r[0] == "pending":
@@ -574,8 +624,6 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         elif r[0] != "lost":
             return r
 
-    slot_env = slot_env or ("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN)
-    slot = slot_offset(*slot_env) if sleep is not None and not spread else None
     slot_ok, slot_left, slot_next = slot_info(now_i, slot)
     hold = 0 if async_on() or slot is None else SYNC_HOLD_SEC
     was_closed = str(rec.get("last_outcome") or "").startswith("faucet-closed")
@@ -627,9 +675,6 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
     q = {"open": queue_open(ls, lim) if (spread or burst) and now_i >= int(rec.get("queue_off_ts") or 0) else None}
     if spread and q["open"] is not None and run_sec is None:
         run_left += QUEUE_RUN_SEC - SPREAD_RUN_SEC
-
-    def clock():
-        return now_i + time.monotonic() - t0
 
     def gap():
         """Giây còn phải chờ trước lần gửi kế tiếp, tính từ câu trả lời gần nhất (kể cả của lượt trước)."""
@@ -707,31 +752,43 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return wait_open()
 
     def answered(at_edge):
-        """Nhớ nonce này đã có thể được faucet nhận chưa: rec["edge"] = [nonce, chắc chắn chưa]."""
+        """Nhớ nonce này đã có thể được faucet nhận chưa: rec["edge"] = [nonce, chắc chắn chưa]; rec["seen"] = nonce cao nhất đã tới."""
+        if not at_edge:
+            rec["seen"] = str(max(int(_num(rec.get("seen")) or 0), int(nonce)))
         e = rec.get("edge")
         rec["edge"] = [nonce, bool(at_edge and (e[1] if isinstance(e, list) and e[:1] == [nonce] else True))]
 
     if burst and rec.get("nonce"):
+        if (rec.get("edge") or [None])[0] != rec["nonce"]:
+            rec["edge"] = [rec["nonce"], False]        # không rõ lịch sử: coi như faucet có thể đã thấy
         if rec.get("bad_gateway"):
             drop_502()                                 # 502 cuối đợt trước, tới giờ ví vẫn chưa có tiền
-        elif slot is not None and rec.get("edge") == [rec["nonce"], True] \
-                and (signer is None or signer({**rec, "nonce": None}) is not None):
-            # Nonce cũ chưa từng tới faucet, còn bên kia có thể đã xin bằng nonce cao hơn trong khung của họ: dùng tiếp thì đúng
-            # lúc lọt vào lại bị 409 nonce_reused (26/12 13:37Z). Mỗi đợt một nonce mới.
-            rec["nonce"] = None
-        elif slot is not None and not rec.get("receipt") and now_i - (born_ts() or now_i) > ASYNC_MAX_AGE \
-                and (signer is None or signer({**rec, "nonce": None}) is not None):
-            # Nonce không rõ kết quả (hết giờ chờ, 504): đã gửi lại ở đợt sau mà ví vẫn chưa có tiền. Giữ tiếp thì bên kia đã xin bằng
-            # nonce cao hơn: 27/12 đơn hết giờ chờ lúc 05:01Z được giữ qua 5 đợt, 06:58Z lọt vào faucet lại bị 409 nonce_reused.
-            log(f"[claim] nonce không rõ kết quả đã quá {ASYNC_MAX_AGE // 60} phút, ví chưa có tiền — ký nonce mới")
-            let_go()
-        elif (rec.get("edge") or [None])[0] != rec["nonce"]:
-            rec["edge"] = [rec["nonce"], False]        # không rõ lịch sử: coi như faucet có thể đã thấy
+    if share and rec.get("nonce"):
+        # Đơn chung giữ nguyên qua các đợt; chỉ đổi khi hết hạn giữ, ví đã nhận tiền, hoặc bản cũ để lại nonce riêng của làn này.
+        at = shared_at()
+        if at <= clock() and rec["nonce"] != str(at * 1000):
+            if unseen():
+                rec["nonce"] = None
+            else:
+                let_go()
+    elif share and rec.get("last_nonce") and str(rec.get("last_outcome") or "") not in _CLAIMED:
+        # Đơn trước đã hỏng, bên kia có thể đã nhận được tiền từ đó tới nay: xem ví trước khi chọn mốc.
+        rec["nonce"] = rec["last_nonce"]
+        r = paid_onchain()
+        if r is not None:
+            return r
+        rec["nonce"] = None
     if burst and not wait_open():
         return done("queue-closed", retry=busy_wait)
     if spread and not ready():
         return done("queue-closed" if q["open"] is False else "retry:spread0", retry=rest())
     while sig_tries < 2:
+        if share and not rec.get("nonce"):
+            at = shared_at()
+            if at > clock():
+                log(f"[claim] đơn trước đã xong — đơn chung kế tiếp từ {time.strftime('%H:%MZ', time.gmtime(at))}")
+                return done("wait-nonce", retry=max(60, at - now_i))
+            rec["nonce"] = str(at * 1000)
         if signer is not None:
             got = signer(rec)
             if got is None:
@@ -775,6 +832,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec.pop("bad_gateway", None)
         # signing_held: faucet trả lời thẳng "nothing was reserved" (SDK faucet.js cũng coi là từ chối dứt khoát) -> như chưa tới.
         answered(edge or (reason == "faucet_busy" and body.get("queue") == "busy") or reason == "signing_held")
+        if not unseen() and "nonce" not in reason.lower():
+            rec.pop("reused", None)
         if st == 202 and http_status is not None and body.get("receipt"):
             # Faucet đã giữ chỗ trong sổ: chờ Retry-After rồi hỏi trạng thái (biên nhận chỉ nằm trong state cục bộ).
             log("[claim] faucet ĐÃ NHẬN yêu cầu, chờ trả tiền" + (f" (hẹn {wait:g}s)" if wait is not None else ""))
@@ -903,6 +962,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                               "(grant_pending) — coi là đã nhận, xin lại khi đã chi đủ.")
         if "nonce" in reason.lower() and st in (400, 409, 422):
             # Nơi khác (máy nhà / GitHub) đã dùng nonce cao hơn cho cùng ví: ký nonce mới, không nghỉ 6 giờ.
+            # Đơn chung: thử mốc kế tiếp (bên kia cũng sang mốc đó); lại bị từ chối thì sang hẳn mốc mới nhất.
+            rec["reused"] = int(rec.get("reused") or 0) + 1
+            if share and rec["reused"] > 1:
+                rec["nonce_min"] = (_slot_after(clock()) - SLOT_PERIOD_SEC) * 1000
             if burst:
                 rec["nonce"] = nonce
                 r = paid_onchain()                               # bên kia có thể đã nhận được tiền

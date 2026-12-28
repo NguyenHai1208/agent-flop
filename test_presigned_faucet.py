@@ -746,17 +746,38 @@ def test_home_replaces_a_stuck_claim_with_the_next_signature(monkeypatch):
     assert out.endswith("burst15") and {n for _, n in c.sent} == {str((DAY0 + 12 * 3600 + 45 * 60) * 1000)}
 
 
-def test_home_bursts_use_the_newest_signature_each_window_and_after_a_502(monkeypatch):
+def test_both_lanes_send_the_same_claim_and_move_on_together(monkeypatch):
+    """27/12: hai làn chung một đơn, không cần liên lạc với nhau; ví nhận tiền thì cả hai sang cùng một mốc mới."""
+    for k in ("FAUCET_SLOT_OFFSET_MIN", "FLOP_FAUCET_SLOT_OFFSET_MIN", "FLOP_FAUCET_SPREAD_SEC", "FLOP_FAUCET_ASYNC"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(tf, "ADDR", ADDR)
+    paid_at = NOON + 5 * 3600 + 600
+    # Lúc bắt đầu mỗi làn còn giữ nonce riêng kiểu cũ, chưa từng tới faucet.
+    old_h, old_g = str((NOON - 60) * 1000), str((NOON - 1500) * 1000 + 7)
+    st = {"watch": {"wallet": ADDR, "nonce": old_h, "last_nonce": old_h, "edge": [old_h, True]}}
+    rec, used = {"wallet": ADDR, "nonce": old_g, "last_nonce": old_g, "edge": [old_g, True]}, []
+    for i in range(36):                                                      # 12 giờ
+        t = NOON + 1200 * i
+        txs = [tf._grant(paid_at)] if t > paid_at else []
+        c = tf._Clock(monkeypatch, t)
+        _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="", txs=txs)
+        st, h = json.loads(json.dumps(st)), {n for _, n in c.sent}
+        c = tf._Clock(monkeypatch, t + 600)
+        rec, _, _ = fac.run_step(rec, tf.KEY, ADDR, c.t, tf._get(), c.post(BUSY_EDGE), sleep=c.sleep, log=lambda m: None,
+                                 grants_fn=lambda a: [tf._grant(paid_at)] if c.t > paid_at else [], spent_since=5.0)
+        rec, g = json.loads(json.dumps(rec)), {n for _, n in c.sent}
+        if h and g:
+            assert h == g and len(h) == 1, (i, h, g)
+            used += [n for n in h if n not in used]
+    assert len(used) == 3 and paid_at * 1000 < int(used[-1]) or len(used) == 4
+    assert all(int(b) > int(a) for a, b in zip(used, used[1:]))
+
+
+def test_home_sends_the_old_signature_again_after_a_502_when_the_next_is_not_due(monkeypatch):
     monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
     monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
-    due = lambda t: str(int(t - (t - DAY0 - 300) % 1200) * 1000)                 # noqa: E731
-    st = {}
-    for t0 in (NOON, NOON + 1200):
-        c = tf._Clock(monkeypatch, t0)
-        assert ":burst" in _w(monkeypatch, c, st, c.post(BUSY_EDGE), mode="")
-        assert {n for _, n in c.sent} == {due(t0)}
-        st = json.loads(json.dumps(st))
-    # 502 mà chưa tới giờ chữ ký kế tiếp: gửi lại chữ ký cũ, không bỏ đợt.
-    c, ans = tf._Clock(monkeypatch, NOON + 2400), iter([(502, None, {})] + [BUSY_EDGE] * 20)
+    at = NOON - 60
+    st = {"watch": {"wallet": ADDR, "last_ok_ts": at - 100, "last_outcome": "spent"}}
+    c, ans = tf._Clock(monkeypatch, NOON), iter([(502, None, {})] + [BUSY_EDGE] * 20)
     assert ":burst" in _w(monkeypatch, c, st, c.post(lambda: next(ans)), mode="")
-    assert len(c.sent) > 5 and {n for _, n in c.sent} == {due(NOON + 2400)}
+    assert len(c.sent) > 5 and {n for _, n in c.sent} == {str(at * 1000)}
