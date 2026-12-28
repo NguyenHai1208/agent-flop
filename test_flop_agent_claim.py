@@ -1355,3 +1355,48 @@ def test_the_claim_held_by_the_shared_version_is_dropped_at_once(monkeypatch):
     c = _Clock(monkeypatch, SLOT0 + 10)
     fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(EDGE25), sleep=c.sleep, log=lambda m: None, http_status=_pending)
     assert c.sent and all(int(n) >= SLOT0 * 1000 for _, n in c.sent)
+
+
+def _limits(waiting, accepting=True, held=False):
+    agent = {**LIMITS["faucet"]["agent"], "queue": {"waiting": waiting, "capacity": 2800, "accepting": accepting}}
+    return {"faucet": {"status": "open", "agent": agent, "pendingGrants": 200}, "signingHeld": held}
+
+
+def test_the_queue_is_logged_when_a_claim_is_accepted_and_when_it_ends(monkeypatch):
+    """28/12: faucet ngừng ký là bỏ cả hàng chờ — cần biết đơn vào lúc nào thì ra tiền."""
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    took = (202, {"status": "pending", "receipt": "secret-r"}, {"Retry-After": "30"})
+    paid = (200, {"success": True, "status": "finalized", "amount": 13, "txHash": "0xabc"}, {})
+    for final, word in (((502, None, {fac.BODY_KEY: "<html>Bad gateway"}), "502 sau "), (paid, "ĐÃ TRẢ sau ")):
+        c, logs = _Clock(monkeypatch, SLOT0 + 10), []
+
+        def get(url):
+            if url.endswith("/chain"):
+                return 200, ACHAIN
+            if c.t < SLOT0 + 40:
+                return 200, _limits(0, accepting=False, held=True)
+            return 200, _limits(150) if c.t < SLOT0 + 90 else _limits(1900, accepting=False, held=True)
+        status = lambda u, r: (202, {"status": "pending"}, {"Retry-After": "30"}) if c.t < SLOT0 + 100 else final
+        fac.run_step({}, KEY, ADDR, c.t, get, c.post(took), sleep=c.sleep, log=logs.append, http_status=status)
+        got = [x for x in logs if "lúc được nhận" in x]
+        assert got and "(thấy cổng mở được" in got[0] and "150/2800 đơn chờ, cổng mở, 200 đơn đã giữ tiền" in got[0]
+        end = [x for x in logs if word in x]
+        assert end and "1900/2800 đơn chờ, cổng đóng" in end[0] and "NGỪNG KÝ" in end[0]
+        assert "secret-r" not in " ".join(logs)
+
+
+def test_an_unreadable_queue_never_stops_a_claim(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    c, logs, took = _Clock(monkeypatch, SLOT0 + 10), [], (202, {"status": "pending", "receipt": "r"}, {"Retry-After": "30"})
+
+    def get(url):
+        if url.endswith("/chain"):
+            return 200, ACHAIN
+        if c.sent:
+            raise TimeoutError()
+        return 200, LIMITS
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, get, c.post(took), sleep=c.sleep, log=logs.append,
+                               http_status=lambda u, r: (200, {"status": "finalized", "amount": 13, "txHash": "0x1"}, {}))
+    assert out == "claimed-async" and sum("không đọc được hàng chờ" in x for x in logs) == 2
+    for bad in (None, [], {}, {"faucet": []}, {"faucet": {"agent": {"queue": {"waiting": "x"}}}}):
+        assert fac.queue_state(200, bad) == "" == fac.queue_state(503, _limits(1))

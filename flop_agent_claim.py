@@ -179,6 +179,20 @@ def queue_open(status, limits):
     return v and fau.get("status") == "open"
 
 
+def queue_state(status, limits) -> str:
+    """Hàng chờ của faucet theo /limits, viết gọn cho nhật ký; "" = không đọc được."""
+    fau = limits.get("faucet") if status == 200 and isinstance(limits, dict) else None
+    agent = fau.get("agent") if isinstance(fau, dict) else None
+    q = agent.get("queue") if isinstance(agent, dict) else None
+    n = _num(q.get("waiting")) if isinstance(q, dict) else None
+    if n is None:
+        return ""
+    cap, held = _num(q.get("capacity")), _num(fau.get("pendingGrants"))
+    return (f"{n:.0f}" + (f"/{cap:.0f}" if cap is not None else "") + " đơn chờ, cổng "
+            + ("mở" if q.get("accepting") is True else "đóng") + (f", {held:.0f} đơn đã giữ tiền" if held is not None else "")
+            + (", NGỪNG KÝ" if limits.get("signingHeld") is True else ""))
+
+
 def busy_detail(body, wait) -> str:
     """Ai trả lời bận: queue="busy" = bị chặn ở cổng (chưa tới faucet, giữ nonce); không có = chính faucet từ chối."""
     b = body if isinstance(body, dict) else {}
@@ -487,6 +501,19 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         let_go()
         log("[claim] ví chưa có tiền — ký nonce mới, xin tiếp")
 
+    def note_queue(when):
+        """28/12 18:17Z: faucet ngừng ký là bỏ cả hàng chờ (≥3.075 đơn rời hàng, 2 đơn được trả). Ghi hàng chờ lúc đơn được
+        nhận và lúc có kết quả để biết vào lúc nào thì ra tiền. Chỉ GET /limits; đọc lỗi thì bỏ qua."""
+        try:
+            s = queue_state(*http_get(f"{base}/limits"))
+        except Exception:
+            s = ""
+        log(f"[claim] {when}: " + (s or "không đọc được hàng chờ"))
+
+    def waited():
+        at = _num(rec.get("receipt_at"))
+        return f"sau {max(0, now_i + time.monotonic() - t0 - at):.0f}s" if at else "lúc này"
+
     def second_502(where, body, hdr):
         """502 không kèm lý do. Lần đầu: False (hỏi lại sau BAD_GATEWAY_SEC, giữ nguyên). Lần thứ hai liền nhau: bỏ nonce và
         biên nhận -> True. Khoản cũ nếu về muộn vẫn được lượt sau ghi nhận qua kiểm on-chain; faucet tự chặn cấp quá mức."""
@@ -520,9 +547,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if st != 502:
             rec.pop("bad_gateway", None)
         if st == 200 and state_ in ("included", "finalized"):
+            note_queue(f"ĐÃ TRẢ {waited()}")
             return ok(_num(body.get("amount")), str(body.get("txHash") or "")[:80], "async", "claimed-async")
         if state_ in _TRANSFER_FAILED or str(body.get("reason") or "").lower() in _TRANSFER_FAILED:
             log(f"[claim] faucet báo chuyển tiền thất bại (HTTP {st}) — {error_detail(raw, hdr, rec.get('receipt'))}")
+            note_queue(f"hỏng {waited()}")
             rec["nonce"] = None                                    # kết quả cuối, chưa trả: nonce mới cao hơn
             rec.pop("receipt", None)
             return done("async-transfer-failed", retry=60)
@@ -536,6 +565,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             if r is not None:
                 rec.pop("bad_gateway", None)
                 return r
+            if not rec.get("bad_gateway"):
+                note_queue(f"502 {waited()}")
             if not second_502("hỏi trạng thái", raw, hdr):
                 return ("pending", BAD_GATEWAY_SEC)
             return ("lost", None)
@@ -673,6 +704,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         except Exception:
             qs, ql = 0, None
         q["open"] = queue_open(qs, ql)
+        if q["open"] is not True:
+            q["since"] = None
+        elif was is False:
+            q["since"] = clock()                       # vừa thấy cổng mở lại
         if qs == 429:
             rec["queue_off_ts"] = int(clock()) + QUEUE_OFF_SEC
         return was, qs
@@ -787,6 +822,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rec["receipt"] = str(body["receipt"])[:1024]
             rec["receipt_at"] = int(clock())
             rec["variant"] = "wrapped" if wrapped else "raw"
+            since = q.get("since")
+            note_queue("lúc được nhận" + (f" (thấy cổng mở được {max(0, int(clock() - since))}s)" if since is not None else ""))
             r = wait_receipt(wait if wait is not None else 30)
             if r is not None:
                 return r
