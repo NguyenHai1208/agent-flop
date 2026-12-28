@@ -654,7 +654,7 @@ jobs:
           # Faucet TESTNET làn agent (POST /v1/testnet/agent-claims, ký bằng khoá ví): on -> 10 FLOP/ngày.
           # GitHub và máy nhà (tools/send_presigned_claim.py) cùng xin, so le nhau. Chỉ để máy nhà xin: đặt biến repo FLOP_FAUCET_GITHUB_LANE=home.
           FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_GITHUB_LANE || 'on' }}
-          # Gửi yêu cầu thường, chờ trả lời tới 100 giây; "on" = quay lại xin bất đồng bộ (nhận biên nhận rồi hỏi trạng thái).
+          # Mặc định xin có biên nhận (faucet nhận đơn là trả lời ngay, rồi hỏi trạng thái tới kết quả cuối); "off" = gửi thường, chờ tới 100 giây.
           FLOP_FAUCET_ASYNC: ${{ vars.FLOP_FAUCET_ASYNC }}
           # Faucet bận: xin THEO ĐỢT — tối đa 15 lần, cách nhau đúng giờ faucet hẹn (tối thiểu 20 s), cùng nonce, chỉ gửi khi faucet báo đang nhận, chỉ bắt đầu ở :15-:20/:35-:40/:55-:00 UTC
           # (khung :05/:25/:45 là của máy nhà; FLOP_FAUCET_SLOT_OFFSET_MIN đổi phút lệch, "off" tắt). Vẫn bận: khung sau

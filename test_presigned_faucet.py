@@ -691,7 +691,7 @@ def test_default_mode_and_github_take_turns_15_tries_every_20_minutes(monkeypatc
     monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     monkeypatch.delenv("FLOP_FAUCET_SPREAD_SEC", raising=False)
-    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "off")
     start, runs = DAY0 + 12 * 3600, {}
     for lane in ("home", "github"):
         c, st, rec, free = tf._Clock(monkeypatch, start), {}, {}, 0
@@ -775,7 +775,7 @@ def test_both_lanes_send_the_same_claim_and_move_on_together(monkeypatch):
 
 def test_home_sends_the_old_signature_again_after_a_502_when_the_next_is_not_due(monkeypatch):
     monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
-    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "off")
     at = NOON - 60
     st = {"watch": {"wallet": ADDR, "last_ok_ts": at - 100, "last_outcome": "spent"}}
     c, ans = tf._Clock(monkeypatch, NOON), iter([(502, None, {})] + [BUSY_EDGE] * 20)

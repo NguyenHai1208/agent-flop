@@ -16,7 +16,7 @@ NOW = 1_795_600_000.0
 def _no_slot(monkeypatch):
     """Các test cũ dùng NOW bất kỳ: tắt lịch khung giờ; test khung giờ tự bật lại."""
     monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "off")
-    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "on")          # test xin bất đồng bộ; test cách gửi thường (mặc định 26/12) tự tắt
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "on")          # test xin bất đồng bộ; test cách gửi thường tự tắt
 CHAIN = {"network": "testnet", "genesisHash": GEN}
 LIMITS = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims", "grantFlop": 10}}}
 
@@ -1095,9 +1095,9 @@ def test_dropping_a_stuck_claim_outside_the_slot_is_saved(monkeypatch):
     assert out == "wait-slot"
 
 
-@pytest.mark.parametrize("late,status,least", [(310, 502, 6), (400, 502, 2), (310, 404, 8)])
+@pytest.mark.parametrize("late,status,least", [(310, 404, 8), (400, 404, 4)])
 def test_a_claim_dropped_after_the_start_minutes_is_sent_again_in_the_rest_of_the_window(monkeypatch, late, status, least):
-    """26/12 07:01Z: 502 hai lần ở phút thứ 6 của khung — xin lại NGAY, xong trước khung của máy nhà."""
+    """Faucet không còn biết biên nhận ở phút thứ 6 của khung — gửi lại NGAY cùng đơn, xong trước khung của máy nhà."""
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     slot = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
     c, logs = _Clock(monkeypatch, slot + late), []
@@ -1107,18 +1107,18 @@ def test_a_claim_dropped_after_the_start_minutes_is_sent_again_in_the_rest_of_th
                                http_status=lambda u, r: (status, None, {}))
     assert ":burst" in out and least <= len(c.sent) < 15 and "receipt" not in rec
     assert c.t <= slot + fac.SLOT_LEN_MIN * 60                                          # không lấn khung máy nhà
-    assert all((n == old) == (status == 404) for _, n in c.sent)                        # 502: chữ ký mới
+    assert all(n == old for _, n in c.sent)
     assert rec["next_ts"] >= slot + fac.SLOT_PERIOD_SEC and any("xin lại ngay" in x for x in logs)
 
 
 def test_a_claim_dropped_in_the_home_window_waits_for_the_next_slot(monkeypatch):
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     slot = 1_795_599_600 + fac.GITHUB_SLOT_OFFSET_MIN * 60
-    for late in (520, 700):                                    # hỏi lại sau 60 s thì khung đã hết / đang khung máy nhà
+    for late in (585, 700):                                    # khung còn quá ít / đang khung máy nhà
         c = _Clock(monkeypatch, slot + late)
         rec = {"wallet": ADDR, "nonce": str(slot * 1000), "receipt": "r", "receipt_at": slot}
         rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(BUSY), sleep=c.sleep, log=lambda m: None,
-                                   http_status=lambda u, r: (502, None, {}))
+                                   http_status=lambda u, r: (404, None, {}))
         assert out == "async-dropped" and not c.sent and "receipt" not in rec
 
 
@@ -1147,11 +1147,11 @@ EDGE25 = (503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 2
 
 @pytest.fixture
 def plain(monkeypatch):
-    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "off")
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
 
 
-def test_a_plain_claim_is_the_default_and_carries_no_async_flag(monkeypatch, plain):
+def test_a_plain_claim_carries_no_async_flag(monkeypatch, plain):
     c, sent = _Clock(monkeypatch, SLOT0 + 30), []
     ok = (200, {"success": True, "amount": 10, "txHash": "0xabc"}, None)
     _, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(chain=ACHAIN), _post([ok], sent), sleep=c.sleep, log=lambda m: None,
@@ -1345,3 +1345,54 @@ def test_github_waits_100_seconds_for_the_answer_to_a_claim(monkeypatch):
     monkeypatch.setattr(agent_cron.requests, "post", lambda url, **kw: seen.update(kw) or R())
     agent_cron._claim_http_post("https://faucet.example/x", {})
     assert seen["timeout"] == (15, 100)
+
+
+# --- xin có biên nhận, đơn chung (28/12) ------------------------------------------------------------------------------
+def test_claims_ask_for_a_receipt_unless_switched_off(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_ASYNC", raising=False)
+    assert fac.async_on()
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "")              # biến repo chưa đặt
+    assert fac.async_on()
+    monkeypatch.setenv("FLOP_FAUCET_ASYNC", "off")
+    assert not fac.async_on()
+
+
+def test_an_accepted_claim_survives_cloudflare_502_until_it_is_paid(monkeypatch):
+    """25-26/12: 4 đơn đã được nhận bị bỏ vì hai lần 502 lúc hỏi trạng thái, cả 4 đều không có tiền."""
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    logs, asked = [], []
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    took = (202, {"status": "pending", "receipt": "secret-r"}, {"Retry-After": "30"})
+    bad = (502, None, {fac.BODY_KEY: "<html>502: Bad gateway"})
+    paid = (200, {"status": "finalized", "amount": 11, "txHash": "0x1"}, {})
+
+    def status(u, r):
+        asked.append(c.t)
+        return paid if c.t >= SLOT0 + 900 else bad
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(took), sleep=c.sleep, log=logs.append, http_status=status)
+    nonce = rec["nonce"]
+    while out == "async-pending":                            # các lượt 5 phút kế tiếp, cả ngoài khung
+        assert rec["receipt"] == "secret-r" and rec["nonce"] == nonce and "bad_gateway" not in rec
+        c.t = max(c.t + 60, rec["next_ts"])
+        rec, out, _ = fac.run_step(json.loads(json.dumps(rec)), KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(took), sleep=c.sleep,
+                                   log=logs.append, http_status=status)
+    assert out == "claimed-async" and len(c.sent) == 1 and len(asked) > 3
+    assert all(b - a >= 30 for a, b in zip(asked, asked[1:])) and "secret-r" not in " ".join(logs)
+
+
+def test_a_claim_accepted_just_before_its_six_hours_end_is_followed_to_the_result(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    old = str((SLOT0 - 21700) * 1000)
+    rec = {"wallet": ADDR, "nonce": old, "last_nonce": old, "receipt": "r", "receipt_at": SLOT0 - 200}
+    c = _Clock(monkeypatch, SLOT0 + 10)
+    paid = (200, {"status": "included", "amount": 10, "txHash": "0x1"}, {})
+    _, out, _ = fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(EDGE25), sleep=c.sleep, log=lambda m: None, http_status=lambda u, r: paid)
+    assert out == "claimed-async" and not c.sent
+
+
+def test_the_log_names_the_shared_claim_once_per_burst(monkeypatch, plain):
+    c, logs = _Clock(monkeypatch, SLOT0 + 10), []
+    fac.run_step({}, KEY, ADDR, c.t, _get(), c.post(EDGE25), sleep=c.sleep, log=logs.append)
+    import time as _time
+    want = _time.strftime("%d/%m %H:%MZ", _time.gmtime(int(c.sent[0][1]) // 1000))
+    assert [x for x in logs if "gửi đơn mốc" in x] == [f"[claim] gửi đơn mốc {want}"] and len(c.sent) > 3

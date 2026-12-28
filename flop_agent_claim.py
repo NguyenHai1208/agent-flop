@@ -61,8 +61,8 @@ EDGE_MARGIN_SEC = 60
 # XIN BẤT ĐỒNG BỘ (llms.txt "Get Testnet FLOP", 10/12): /chain báo asyncClaims=true -> POST thêm "async": true, faucet
 # trả 202 {status: pending, receipt, Retry-After}; chờ Retry-After rồi GET STATUS_PATH với "Authorization: Bearer
 # <receipt>" tới 200 (included / finalized) hoặc 502 (transfer_failed). Biên nhận KHÔNG vào URL, log hay KV công khai.
-# 26/12: mặc định TẮT theo hướng dẫn xin faucet của người dùng — gửi thường (đồng bộ), chờ trả lời tới SYNC_WAIT_SEC vì faucet giữ
-# kết nối khi đơn đã lọt vào. FLOP_FAUCET_ASYNC=on: quay lại xin bất đồng bộ.
+# 28/12: BẬT lại. Gửi thường thì phải giữ kết nối tới khi trả tiền, mà hàng chờ của faucet dài ~9 phút (1155 đơn, 200 ví mỗi ~90 s): 7
+# lần hết giờ chờ từ 26/12, 1 lần có tiền ngay sau đó. FLOP_FAUCET_ASYNC=off: gửi thường, chờ trả lời tới SYNC_WAIT_SEC.
 SYNC_WAIT_SEC = 100
 SYNC_HOLD_SEC = 80                 # không gửi lượt mới khi khung còn ít hơn chừng này: đơn đang giữ kết nối không lấn khung bên kia
 STATUS_PATH = "/v1/testnet/agent-claims/status"
@@ -97,7 +97,7 @@ def enabled() -> bool:
 
 
 def async_on() -> bool:
-    return os.environ.get("FLOP_FAUCET_ASYNC", "").strip().lower() in ("1", "true", "on", "yes")
+    return os.environ.get("FLOP_FAUCET_ASYNC", "").strip().lower() not in ("0", "false", "off", "no")
 
 
 def home_lane() -> bool:
@@ -484,7 +484,8 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if r is not None:
             return r
         born = born_ts()
-        if born is not None and now_i - born > NONCE_MAX_AGE:
+        fresh = rec.get("receipt") and now_i - int(rec.get("receipt_at") or now_i) <= ASYNC_MAX_AGE
+        if born is not None and now_i - born > NONCE_MAX_AGE and not fresh:      # vừa được nhận: hỏi tới kết quả, không tính tuổi đơn
             let_go()                                   # quá lâu không có kết quả cuối: nonce mới (faucet chặn trả 2 lần)
 
     def ok(amt, tx, tier, how):
@@ -575,6 +576,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if st in (401, 403, 404, 410):
             rec.pop("receipt", None)
             return ("lost", None)
+        if st == 502 and share:
+            # Đơn chung đã được nhận: 502 (trang lỗi Cloudflare) lúc HỎI không nói gì về khoản đã giữ chỗ (SDK faucet.js) -> giữ biên
+            # nhận, hỏi tiếp. 25-26/12: bỏ đơn sau hai lần 502 như vậy, cả 4 đơn bị bỏ đều không có tiền.
+            log(f"[claim] 502 lúc hỏi trạng thái — {error_detail(raw, hdr, rec.get('receipt'))}; giữ đơn, hỏi lại sau {BAD_GATEWAY_SEC}s")
+            r = paid_onchain() if rec.get("nonce") else None
+            return r if r is not None else ("pending", BAD_GATEWAY_SEC)
         if st == 502:
             r = paid_onchain() if rec.get("bad_gateway") and rec.get("nonce") else None
             if r is not None:
@@ -671,6 +678,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         busy_wait = slot_next                          # đợt sau: đúng đầu khung kế tiếp của GitHub
     busy_n = slept = 0
     sig_tries = 0
+    named = None
     burst = sleep is not None and not spread and tries > 1
     q = {"open": queue_open(ls, lim) if (spread or burst) and now_i >= int(rec.get("queue_off_ts") or 0) else None}
     if spread and q["open"] is not None and run_sec is None:
@@ -800,6 +808,9 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             sig = sign(wallet_priv, message(gen, address, nonce), wrapped)
         rec["nonce"] = nonce
         rec["last_nonce"] = nonce
+        if share and nonce != named:
+            named = nonce                                      # hai làn phải ghi cùng một mốc
+            log(f"[claim] gửi đơn mốc {time.strftime('%d/%m %H:%MZ', time.gmtime(int(nonce) // 1000))}")
         try:
             req = {"address": address, "nonce": nonce, "signature": sig}
             if use_async:
