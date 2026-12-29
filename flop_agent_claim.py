@@ -74,7 +74,10 @@ STATUS_BUSY_SEC = 10                # hỏi trạng thái mà cổng nghẽn / l
 ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <= mức này; lâu hơn -> lượt sau
 # Faucet gián đoạn có thể nhận yêu cầu, không trả rồi loại nó mà vẫn báo "pending" mãi (gợi ý 25/12). Biên nhận treo quá mức
 # này -> bỏ, ký nonce mới. Các khoản đã trả có kết quả trong vài phút; khoản cũ về muộn vẫn được ghi nhận (rec["stuck_from"]).
-ASYNC_MAX_AGE = 1800
+ASYNC_MAX_AGE = 1800               # nonce KHÔNG RÕ đã tới faucet chưa (hết giờ chờ, 504): giữ để gửi lại cho an toàn
+# Đơn ĐÃ được nhận mà chưa trả: 25-28/12 đơn nào hỏng cũng hỏng ở ~120 giây, đơn ra tiền có kết quả trong vài phút. Treo quá 5 phút
+# là đã bị loại mà faucet không báo -> bỏ, ký đơn mới (trước 29/12 chờ 30 phút).
+RECEIPT_MAX_AGE = 300
 # LUẬT CẤP LẠI (faucet testnet 11/12): cấp lại = 2 x chi kênh compute đã settle (>= 10 FLOP), trần ví 1000 FLOP / 24 giờ,
 # KHÔNG còn chờ 24 giờ: đã chi >= minimumRefillSpendFlop (0.425) kể từ lần cấp trước là xin lại được ngay. Sau một lần
 # cấp chỉ chờ REFILL_POLL_SEC rồi xin lại khi sổ báo đã chi đủ; agent_spend_missing (explorer chưa finalized) -> thử
@@ -514,6 +517,22 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         at = _num(rec.get("receipt_at"))
         return f"sau {max(0, now_i + time.monotonic() - t0 - at):.0f}s" if at else "lúc này"
 
+    def stuck():
+        """Đơn đã nhận mà quá RECEIPT_MAX_AGE vẫn chưa trả: bỏ -> True. Máy nhà chưa tới giờ chữ ký kế tiếp -> gửi lại chữ ký cũ."""
+        at = _num(rec.get("receipt_at"))
+        age = now_i + time.monotonic() - t0 - at if at else 0
+        if age <= (ASYNC_MAX_AGE if spread else RECEIPT_MAX_AGE) or rec.get("bad_gateway"):
+            return False                               # vừa 502 lần đầu: theo luật 502, hỏi lại sau BAD_GATEWAY_SEC
+        note_queue(f"treo {waited()}")
+        if signer is not None and signer({**rec, "nonce": None}) is None:
+            for k in ("bad_gateway", "receipt", "receipt_at"):
+                rec.pop(k, None)
+            log(f"[claim] yêu cầu đã nhận nhưng treo {age // 60:.0f} phút chưa trả — chưa tới giờ của chữ ký ký sẵn kế tiếp, gửi lại chữ ký cũ")
+            return True
+        log(f"[claim] yêu cầu đã nhận nhưng treo {age // 60:.0f} phút chưa trả — bỏ, ký yêu cầu mới")
+        let_go()
+        return True
+
     def second_502(where, body, hdr):
         """502 không kèm lý do. Lần đầu: False (hỏi lại sau BAD_GATEWAY_SEC, giữ nguyên). Lần thứ hai liền nhau: bỏ nonce và
         biên nhận -> True. Khoản cũ nếu về muộn vẫn được lượt sau ghi nhận qua kiểm on-chain; faucet tự chặn cấp quá mức."""
@@ -590,21 +609,19 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 return None
             if r[0] != "pending":
                 return r
+            if stuck():
+                return None
             w = r[1]
         return done("async-pending", retry=max(15, w))
 
     had_receipt = bool(rec.get("receipt")) and http_status is not None
     if had_receipt:
-        age = now_i - int(rec.get("receipt_at") or now_i)
         r = poll()                                     # quá hạn vẫn hỏi lần cuối: có thể vừa có kết quả
-        if r[0] == "pending" and age > ASYNC_MAX_AGE:
-            log(f"[claim] yêu cầu đã nhận nhưng treo {age // 60} phút chưa trả — bỏ, ký yêu cầu mới")
-            let_go()
-        elif r[0] == "pending":
+        if r[0] == "pending" and not stuck():
             r = wait_receipt(r[1])
             if r is not None:
                 return r
-        elif r[0] != "lost":
+        elif r[0] not in ("lost", "pending"):
             return r
 
     slot_env = slot_env or ("FLOP_FAUCET_SLOT_OFFSET_MIN", GITHUB_SLOT_OFFSET_MIN)
@@ -655,7 +672,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         tries = slot_tries(tries, pause, slot_left - hold)     # đợt phải xong trước khung của máy nhà
         busy_wait = slot_next                          # đợt sau: đúng đầu khung kế tiếp của GitHub
     busy_n = slept = 0
-    sig_tries = 0
+    sig_tries = lost_n = 0
     named = None
     burst = sleep is not None and not spread and tries > 1
     q = {"open": queue_open(ls, lim) if (spread or burst) and now_i >= int(rec.get("queue_off_ts") or 0) else None}
@@ -835,8 +852,13 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 if ready():
                     continue
                 return done("retry:receipt-lost", retry=rest())
-            sig_tries += 1                                       # faucet quên biên nhận ngay: gửi lại cùng nonce MỘT lần
-            continue
+            # Đơn đã nhận rồi mất / hỏng (404, 502 hai lần, treo) KHÔNG phải lỗi chữ ký. Trước 29/12 hai đơn như vậy trong một đợt
+            # bị tính là "chữ ký không dùng được" và bot nghỉ xin 7 ngày. Lần đầu xin lại ngay; các lần sau theo nhịp của đợt.
+            lost_n += 1
+            busy_n += 1
+            if (lost_n == 1 and busy_n < tries) or (burst and again(pause)):
+                continue
+            return done("retry:receipt-lost", retry=max(60, busy_wait))
         if st == 200 and body.get("success") is True:
             amt = _num(body.get("amount"))
             tx = str(body.get("txHash") or "")[:80]

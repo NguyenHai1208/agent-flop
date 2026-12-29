@@ -245,7 +245,7 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
                 return "wait-spend"
     base = fac.base_url()
     if state.get("receipt") and state.get("pending"):
-        if now - int(state.get("receipt_at") or now) > fac.ASYNC_MAX_AGE:
+        if now - int(state.get("receipt_at") or now) > fac.RECEIPT_MAX_AGE:
             state.pop("receipt", None)
         else:
             kind, val = _poll(state, base, now, status)
