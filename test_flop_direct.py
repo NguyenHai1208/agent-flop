@@ -8810,6 +8810,20 @@ def test_fast_miner_gets_a_long_session_and_others_keep_ten_turns(monkeypatch):
         assert seen[0][:2] == ((1200, 0) if n == 10 else (fd.long_stop_sec(3000), n)) and 2995 <= times[0] <= 3000 and not any("phiên dài" in x for x in logs)
 
 
+def test_a_session_below_the_minimum_turns_is_not_opened(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "60")
+    r, s, seen, times, logs = _long_run(monkeypatch, share=14500)              # 0,46 FLOP chỉ trả 14 lượt
+    assert s is None and not seen and r["outcome"] != "opened"
+    assert any("chỉ chạy được 14 lượt, cần ít nhất 60" in x and "chưa mở kênh" in x for x in logs), logs
+    monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "30")
+    r, s, *_ = _long_run(monkeypatch)                                            # 36 lượt: đủ
+    assert r["outcome"] == "opened" and s["env"]["FLOP_MT_TURNS"] == "36"
+    import yaml
+    env = yaml.safe_load(open(".github/workflows/agent_cron.yml", encoding="utf-8"))["jobs"]
+    assert any("FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '60' }}" in l
+               for l in open(".github/workflows/agent_cron.yml", encoding="utf-8")) and env
+
+
 def _agent_run(tmp_path, delays, **cfg):
     """Chạy thật tools/mt_agent.mjs với proxy giả trả lời lượt i sau delays[i] giây -> (các dòng, giây chạy)."""
     import http.server

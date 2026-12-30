@@ -3726,6 +3726,16 @@ def fill_plan(st: dict, now: int, offers, deposit: Decimal, session_sec: int, g:
     return n if n > mt_turns() else 0
 
 
+MIN_SESSION_RECHECK_SEC = 180        # miner bị bỏ vì quá ít lượt: hỏi lại sau chừng này (phần chia đổi khi kênh khác đóng)
+
+
+def min_session_turns() -> int:
+    """FLOP_DIRECT_MIN_SESSION_TURNS (31/12, theo yêu cầu chủ ví; 0 = tắt): chỉ mở kênh khi phiên chạy được ít nhất chừng
+    này lượt, tính theo kế hoạch đã gồm cọc miner đòi và phần công suất chain chia cho kênh. 30/12: miner 5Ci8KZWN đòi cọc
+    4 FLOP nhưng chỉ quyết toán kịp 13 lượt."""
+    return _int_env("FLOP_DIRECT_MIN_SESSION_TURNS", 0, 0, 156) if multiturn_on() else 0
+
+
 def few_turns_block(st: dict, now: int) -> str:
     """Lý do bỏ qua miner vì không chạy đủ số lượt tối thiểu, hoặc ''. Chưa biết phần chia -> không chặn."""
     need = mt_min_turns()
@@ -7130,6 +7140,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                 log(f"[direct] miner {m['miner'][:8]}… cọc {_flop_str(max(need, Decimal(esc)))} FLOP trả được nhiều hơn "
                                     f"{mt_turns()} lượt: chạy tối đa {long_turns} lượt, không cọc thêm")
                     n_turns = long_turns or mt_turns()
+                    if n_turns < min_session_turns():
+                        st.update(wait_until=now + MIN_SESSION_RECHECK_SEC, wait_why="too few turns")
+                        last = ("no_offer", f"chỉ chạy được {n_turns} lượt, cần ít nhất {min_session_turns()}")
+                        log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]} (cọc {_flop_str(max(need, Decimal(esc)))} "
+                            f"FLOP); chưa mở kênh, kiểm lại miner này sau {MIN_SESSION_RECHECK_SEC // 60} phút")
+                        continue
                     if Decimal(esc) < need:
                         if need > Decimal(str(cfg["max_flop"])):
                             st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="cap below full session")
