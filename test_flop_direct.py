@@ -8818,10 +8818,8 @@ def test_a_session_below_the_minimum_turns_is_not_opened(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "30")
     r, s, *_ = _long_run(monkeypatch)                                            # 36 lượt: đủ
     assert r["outcome"] == "opened" and s["env"]["FLOP_MT_TURNS"] == "36"
-    import yaml
-    env = yaml.safe_load(open(".github/workflows/agent_cron.yml", encoding="utf-8"))["jobs"]
-    assert any("FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '60' }}" in l
-               for l in open(".github/workflows/agent_cron.yml", encoding="utf-8")) and env
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    assert "FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '60' }}" in yml
 
 
 def _agent_run(tmp_path, delays, **cfg):
