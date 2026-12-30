@@ -75,9 +75,9 @@ ASYNC_POLL_MAX_SEC = 90            # chỉ chờ trong lượt khi Retry-After <
 # Faucet gián đoạn có thể nhận yêu cầu, không trả rồi loại nó mà vẫn báo "pending" mãi (gợi ý 25/12). Biên nhận treo quá mức
 # này -> bỏ, ký nonce mới. Các khoản đã trả có kết quả trong vài phút; khoản cũ về muộn vẫn được ghi nhận (rec["stuck_from"]).
 ASYNC_MAX_AGE = 1800               # nonce KHÔNG RÕ đã tới faucet chưa (hết giờ chờ, 504): giữ để gửi lại cho an toàn
-# Đơn ĐÃ được nhận mà chưa trả: 25-28/12 đơn nào hỏng cũng hỏng ở ~120 giây, đơn ra tiền có kết quả trong vài phút. Treo quá 5 phút
-# là đã bị loại mà faucet không báo -> bỏ, ký đơn mới (trước 29/12 chờ 30 phút).
-RECEIPT_MAX_AGE = 300
+# Đơn ĐÃ được nhận mà vẫn báo pending quá mức này: coi như đã bị loại mà faucet không báo -> bỏ, ký đơn mới. Hai đơn ra tiền ngày 29/12
+# mất 271 và 297 giây nên mức 5 phút (29/12) quá sát -> 15 phút (30/12). Đơn trả 502 vẫn theo luật 502, không chờ tới mức này.
+RECEIPT_MAX_AGE = 900
 # LUẬT CẤP LẠI (faucet testnet 11/12): cấp lại = 2 x chi kênh compute đã settle (>= 10 FLOP), trần ví 1000 FLOP / 24 giờ,
 # KHÔNG còn chờ 24 giờ: đã chi >= minimumRefillSpendFlop (0.425) kể từ lần cấp trước là xin lại được ngay. Sau một lần
 # cấp chỉ chờ REFILL_POLL_SEC rồi xin lại khi sổ báo đã chi đủ; agent_spend_missing (explorer chưa finalized) -> thử

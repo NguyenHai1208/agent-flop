@@ -727,11 +727,11 @@ def _queue_get(c, is_open, seen=None, status=200):
     return g
 
 
-def _runs(c, get, post, n, rec=None, log=lambda *_: None):
+def _runs(c, get, post, n, rec=None, log=lambda *_: None, **kw):
     base, free, outs, rec = c.t, c.t, [], rec or {}
     for i in range(n):
         c.t = max(base + 300 * i, free)
-        rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, get, post, sleep=c.sleep, log=log)
+        rec, out, _ = fac.run_step(rec, KEY, ADDR, c.t, get, post, sleep=c.sleep, log=log, **kw)
         rec, free = json.loads(json.dumps(rec)), c.t + 5
         outs.append(out)
     return rec, outs
@@ -1066,28 +1066,28 @@ def _pending(u, r):
     return 202, {"status": "pending"}, {"Retry-After": "600"}
 
 
-def test_accepted_claim_stuck_for_5_minutes_is_replaced_by_a_new_one():
+def test_accepted_claim_stuck_for_15_minutes_is_replaced_by_a_new_one():
     """Faucet gián đoạn: yêu cầu đã nhận bị loại mà vẫn báo pending. Trước 25/12 bot chờ tới 6 giờ mới xin lại."""
     sent, logs = [], []
-    rec, out, _ = fac.run_step(_stuck(270), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
+    rec, out, _ = fac.run_step(_stuck(870), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
                                log=logs.append, http_status=_pending)
-    assert out == "async-pending" and rec["receipt"] == "r" and not sent                # chưa đủ 5 phút: vẫn chờ
-    old = _stuck(330)
+    assert out == "async-pending" and rec["receipt"] == "r" and not sent                # chưa đủ 15 phút: vẫn chờ
+    old = _stuck(930)
     new = (202, {"status": "pending", "receipt": "r2"}, {"Retry-After": "600"})
     rec, out, _ = fac.run_step(old, KEY, ADDR, NOW, _get(chain=ACHAIN), _post([new], sent), sleep=lambda s: None,
                                log=logs.append, http_status=_pending)
     assert out == "async-pending" and rec["receipt"] == "r2" and int(sent[0][1]["nonce"]) > int(old["nonce"])
-    assert any("treo 5 phút" in x for x in logs)
+    assert any("treo 15 phút" in x for x in logs)
     # Vừa có kết quả đúng lúc hết hạn: nhận, không xin thêm.
     paid = (200, {"status": "finalized", "amount": 10, "txHash": "0x1"}, {})
-    rec, out, _ = fac.run_step(_stuck(330), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
+    rec, out, _ = fac.run_step(_stuck(930), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], sent), sleep=lambda s: None,
                                log=logs.append, http_status=lambda u, r: paid)
     assert out == "claimed-async" and len(sent) == 1
 
 
 def test_dropping_a_stuck_claim_outside_the_slot_is_saved(monkeypatch):
     monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", str((int(NOW) // 60 - 12) % 20))
-    rec, out, _ = fac.run_step(_stuck(330), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], []), sleep=lambda s: None,
+    rec, out, _ = fac.run_step(_stuck(930), KEY, ADDR, NOW, _get(chain=ACHAIN), _post([], []), sleep=lambda s: None,
                                log=lambda m: None, http_status=_pending)
     assert out == "async-dropped" and "receipt" not in rec and rec["next_ts"] == int(NOW)
     rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW + 60, _get(), _post([], []), sleep=lambda s: None, log=lambda m: None,
@@ -1452,16 +1452,27 @@ def test_an_unreadable_queue_never_stops_a_claim(monkeypatch):
         assert fac.queue_state(200, bad) == "" == fac.queue_state(503, _limits(1))
 
 
-def test_a_claim_still_pending_after_5_minutes_is_replaced_in_the_same_run(monkeypatch):
-    """29/12: faucet bỏ đơn mà vẫn báo pending — đang hỏi dở mà quá 5 phút thì ký đơn mới ngay, không chờ 30 phút."""
+def test_a_claim_still_pending_after_15_minutes_is_replaced_in_the_same_run(monkeypatch):
+    """29/12: faucet bỏ đơn mà vẫn báo pending — đang hỏi dở mà quá 15 phút thì ký đơn mới ngay, không chờ 30 phút."""
     monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
     c, logs = _Clock(monkeypatch, SLOT0 + 10), []
-    old = str((SLOT0 - 200) * 1000)
-    rec = {"wallet": ADDR, "nonce": old, "last_nonce": old, "receipt": "secret-r", "receipt_at": SLOT0 - 200}
+    old = str((SLOT0 - 800) * 1000)
+    rec = {"wallet": ADDR, "nonce": old, "last_nonce": old, "receipt": "secret-r", "receipt_at": SLOT0 - 800}
     fac.run_step(rec, KEY, ADDR, c.t, _get(chain=ACHAIN), c.post(EDGE25), sleep=c.sleep, log=logs.append,
                  http_status=lambda u, r: (202, {"status": "pending"}, {"Retry-After": "30"}))
     assert c.sent and SLOT0 + 100 < c.sent[0][0] <= SLOT0 + 135 and all(int(n) > int(old) for _, n in c.sent)
-    assert any("treo 5 phút" in x for x in logs) and "secret-r" not in " ".join(logs)
+    assert any("treo 15 phút" in x for x in logs) and "secret-r" not in " ".join(logs)
+
+
+def test_a_claim_paid_ten_minutes_after_acceptance_is_kept_across_runs(monkeypatch):
+    """29/12 hai đơn ra tiền sau 271 và 297 giây: trả chậm hơn nữa thì vẫn phải giữ biên nhận, không xin đơn khác."""
+    monkeypatch.delenv("FLOP_FAUCET_SLOT_OFFSET_MIN", raising=False)
+    c, took = _Clock(monkeypatch, SLOT0 + 10), (202, {"status": "pending", "receipt": "r"}, {"Retry-After": "30"})
+    paid = (200, {"status": "finalized", "amount": 13, "txHash": "0x1"}, {})
+    status = lambda u, r: paid if c.t >= SLOT0 + 610 else (202, {"status": "pending"}, {"Retry-After": "30"})     # noqa: E731
+    rec, outs = _runs(c, _get(chain=ACHAIN), c.post(took), 3, http_status=status)
+    assert outs[-1] == "claimed-async" and set(outs[:-1]) == {"async-pending"} and len(c.sent) == 1
+    assert rec["claims"][-1]["amount"] == 13
 
 
 @pytest.mark.parametrize("status", [502, 404])
