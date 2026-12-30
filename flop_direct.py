@@ -3588,14 +3588,14 @@ def mt_min_turns() -> int:
     return min(_int_env("FLOP_DIRECT_MT_MIN_TURNS", 0, 0, 100), mt_turns()) if multiturn_on() else 0
 
 
-def turns_fit(st: dict, now: int, session_sec: int = 0):
+def turns_fit(st: dict, now: int, session_sec: int = 0, block_sec: float = FEW_TURNS_BLOCK_SEC):
     """Số lượt miner quyết toán kịp trong một phiên (dài `session_sec` giây; 0 = phiên thường), cùng cách tính với flop.tooLong
     của SDK vá; None = chưa biết phần chia.
     Hạn kênh lấy theo offer gần nhất của miner (offer_dur); chưa biết thì chỉ tính theo thời hạn phiên."""
     share = channel_share(st, now)
     if not share:
         return None
-    blocks = ((session_sec or mt_session_timeout(rpc_timeout_ms() // 1000)) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / FEW_TURNS_BLOCK_SEC
+    blocks = ((session_sec or mt_session_timeout(rpc_timeout_ms() // 1000)) - MT_CLOSE_MARGIN_SEC - FEW_TURNS_START_SEC) / block_sec
     od = st.get("offer_dur")
     if isinstance(od, list) and len(od) == 2 and int(od[0] or 0) > 0 and now - int(od[1] or 0) <= CHAIN_CAPS_KEEP_SEC:
         blocks = min(blocks, int(od[0]) - min(CLOSE_SPARE_BLOCKS, int(od[0]) * 3 // 10))
@@ -3626,19 +3626,36 @@ def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
 LONG_MIN_TURNS = 20                 # ước không tới chừng này lượt thì chạy phiên thường
 LONG_SESSION_SEC = 3400             # phiên dài chờ lâu hơn phiên thường (3000) khi lượt chạy của bot còn đủ giờ
 LONG_TURN_SEC = 55                  # giây/lượt giả định khi ví chưa từng chạy với miner này (25/12: 10 lượt đo 33-121 s)
+# 30/12 (chủ ví): cọc tới 5 FLOP, tìm miner chạy hơn 120 lượt. Kênh thật 24 giờ qua: 121-163 lượt với cọc 3,6-4,8 FLOP trong 62-81 phút.
+LONG_GATE_TURNS = 36                # chain kịp quyết toán chừng này lượt là được chạy phiên dài; số lượt thật tính riêng cho từng miner
+MANY_TURNS = 120                    # "rất nhiều lượt": đi trước trong nhóm khi trần lượt cho phép
+LONG_BLOCK_SEC = 2.3                # giây/block để ước số lượt vượt LONG_GATE_TURNS: đo 30/12 là 2,07, SDK vá tính chậm hơn 1,12 lần
+LONG_FAST_TURN_SEC = 30             # giây/lượt giả định cho miner rất nhiều lượt mà ví chưa đo (nhanh nhất trên chain: 25)
 LONG_LAST_TURN_SEC = 600            # chừa cho lượt cuối: chờ miner 300 s + gửi lại trong 240 s đầu + 30 s + chút dư
 
 
 def long_group_sec() -> int:
     """FLOP_DIRECT_LONG_GROUP_SEC: thời hạn phiên của miner trong FLOP_DIRECT_LONG_MINERS (0 = tắt, dùng LONG_SESSION_SEC như miner khác).
     Nửa sau của nhóm được chia ~20-25 nghìn Gn/block nên chain cần 65-75 phút mới cho quyết toán ~30 lượt."""
-    n = _int_env("FLOP_DIRECT_LONG_GROUP_SEC", 0, 0, 4800)
+    n = _int_env("FLOP_DIRECT_LONG_GROUP_SEC", 0, 0, 5200)
     return max(LONG_SESSION_SEC, n) if n else 0
 
 
 def mt_turns_max() -> int:
     """FLOP_DIRECT_MT_TURNS_MAX (0 = tắt): số lượt tối đa của phiên dài trên miner đủ nhanh."""
-    return _int_env("FLOP_DIRECT_MT_TURNS_MAX", 0, 0, 100)
+    return _int_env("FLOP_DIRECT_MT_TURNS_MAX", 0, 0, 200)          # 200 = trần của tools/mt_agent.mjs
+
+
+def long_fit(st: dict, now: int, session_sec: int) -> int:
+    """Số lượt chain kịp quyết toán trong phiên dài `session_sec` giây. Tới LONG_GATE_TURNS thì ước như turns_fit; nhiều hơn thì tính theo
+    tốc độ block thật, để không cọc cho những lượt SDK sẽ không nhận. 0 = chưa biết phần chia."""
+    n = turns_fit(st, now, session_sec) or 0
+    return n if n <= LONG_GATE_TURNS else max(LONG_GATE_TURNS, turns_fit(st, now, session_sec, LONG_BLOCK_SEC) or 0)
+
+
+def many_turns(st: dict, now: int, session_sec: int) -> bool:
+    """Miner chạy được từ MANY_TURNS lượt trong một phiên, khi FLOP_DIRECT_MT_TURNS_MAX cho phép nhiều như vậy."""
+    return mt_turns_max() >= MANY_TURNS and long_fit(st, now, session_sec) >= MANY_TURNS and not slow_why(st, now)
 
 
 def long_stop_sec(session_sec: int) -> int:
@@ -3661,15 +3678,15 @@ def long_plan(st: dict, now: int, offers, ask: Decimal, room: Decimal, session_s
     top = min(mt_turns_max(), offers_max_turns(offers))
     if not mt_min_turns() or top < max(LONG_MIN_TURNS, mt_turns() + 1):
         return None
-    # "Đủ nhanh" = chain kịp quyết toán ĐỦ số lượt tối đa trong một phiên dài. Miner vừa sức hơn cũng chạy được 20-24 lượt nhưng phải
+    # "Đủ nhanh" = chain kịp quyết toán LONG_GATE_TURNS lượt (hay trần lượt, nếu thấp hơn) trong một phiên dài. Miner vừa sức hơn cũng chạy được 20-24 lượt nhưng phải
     # giữ kênh mở ~45 phút để chờ hạn mức: để chúng chạy phiên thường.
     # `gate_sec`: miner của nhóm nhiều lượt được xét theo thời hạn dài hơn của nhóm.
-    if (turns_fit(st, now, gate_sec or LONG_SESSION_SEC) or 0) < mt_turns_max() or slow_why(st, now):
+    if (turns_fit(st, now, gate_sec or LONG_SESSION_SEC) or 0) < min(mt_turns_max(), LONG_GATE_TURNS) or slow_why(st, now):
         return None
-    top = min(top, turns_fit(st, now, session_sec))
+    top = min(top, long_fit(st, now, session_sec))
     # Chỉ tin tốc độ ví mình đo: số ước từ explorer (thời gian mở -> chốt) chấm oan đúng những miner hay chạy phiên dài.
     sec, src = turn_sec_est(st, None, now)
-    sec = sec if src == "đo" else LONG_TURN_SEC
+    sec = sec if src == "đo" else LONG_FAST_TURN_SEC if many_turns(st, now, gate_sec or LONG_SESSION_SEC) else LONG_TURN_SEC
     # Chỉ cọc thêm cho số lượt kịp chạy theo tốc độ đã biết; cọc miner đòi vốn đã trả được nhiều hơn thì cho chạy tới mức đó.
     n = min(top, int(mt_stop_sec(offers, long_stop_sec(session_sec)) / sec))
     while n >= LONG_MIN_TURNS and turns_deposit(g, model_hash, n) > room:
@@ -5454,6 +5471,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def _cheap_fast(m):
         return cheap_fast_cost(mstate(m), _stab_net(m), now, cfg.get("max_flop") or cfg.get("escrow_cap"))
 
+    def _few(m) -> int:
+        """0 = miner chạy được từ MANY_TURNS lượt mà ví đủ tiền cọc: đứng trước trong nhóm. 1 = miner khác."""
+        if not many_turns(mstate(m), now, _group_sec(m) or LONG_SESSION_SEC):
+            return 1
+        dep, av = deposit_est(mstate(m), _stab_net(m))[0], avail()
+        cap = cfg.get("max_flop") or cfg.get("escrow_cap")
+        return 1 if dep and (cap and dep > float(cap) or av is not None and dep > float(av)) else 0
+
     def _stab_sort():
         import miner_stability
         _stab_cache.clear()
@@ -5466,8 +5491,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             grp = grp if grp >= 0 else len(first)
             if (_stab_score(m).get("tier") or 0) >= len(miner_stability.TIERS):
                 grp += 0.5                                     # nấc E (ngưỡng riêng của nhóm nhiều lượt): sau miner nấc A-D cùng nhóm
-            if grp < len(first) and not no_tier and not k[0]:      # trong nhóm ưu tiên: cọc thấp + nhanh trước, rồi mới tới nấc
-                k = k[:1] + (_cheap_fast(m),) + k[1:]
+            if grp < len(first) and not no_tier and not k[0]:      # trong nhóm ưu tiên: >= 120 lượt, cọc thấp + nhanh, rồi mới tới nấc
+                k = k[:1] + ((_few(m), _cheap_fast(m)),) + k[1:]
                 return (k[0], no_tier, grp) + k[1:4] + (chain_load_rank(mstate(m), now),) + k[4:]
             return (k[0], no_tier, grp) + k[1:3] + (chain_load_rank(mstate(m), now),) + k[3:]   # cùng nấc: còn nhiều chỗ trước
         rr.sort(key=_key)
