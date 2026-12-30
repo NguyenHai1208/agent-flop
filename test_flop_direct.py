@@ -3051,12 +3051,27 @@ def test_recover_failures_alert_after_max_tries():
 def test_recover_waits_for_a_fresh_rpc_and_skips_local_cli(monkeypatch):
     st = _settle_unknown({})
     cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0xt"}})
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
     step(st, cli, explorer={CH2: _locked()}, now=NOW + fd.RECOVER_AFTER_SEC + 60, rpc_ready_fn=lambda: "lệch 40s")
     assert cli.recover_calls == []
     monkeypatch.setenv("FLOP_DIRECT_CLI", "node /x/cli.js")
     logs = []
     assert fd.recover_channels([CH2], wkey=None, addr=ADDR, network="testnet", runner=cli, log=logs.append) == {}
     assert cli.recover_calls == [] and logs
+
+
+def test_an_approved_refund_waits_out_a_slightly_late_block(monkeypatch):
+    """31/12: block chốt lệch 18 s, chưa tới 2 s quá ngưỡng, mà bỏ luôn việc lấy cọc của lượt."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    late = "block finalized của RPC lệch 18s so với giờ máy (SDK chỉ ký khi <= 16s)"
+    for only, sent in ((CH2, 1), ("", 0)):
+        monkeypatch.delenv("FLOP_DIRECT_RECOVER", raising=False)
+        monkeypatch.setenv("FLOP_DIRECT_RECOVER_ONLY", only)
+        st, whys = _settle_unknown({}), [late, late]
+        cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0xt"}})
+        step(st, cli, explorer={CH2: _locked()}, now=NOW + fd.RECOVER_AFTER_SEC + 60,
+             rpc_ready_fn=lambda: whys.pop(0) if whys else "")
+        assert len(cli.recover_calls) == sent, only
 
 
 def test_recover_script_is_shipped_and_only_calls_refund_extrinsics():
@@ -6138,7 +6153,7 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
         runs.append((env["FLOP_RECOVER_CHANNELS"], "FLOP_RECOVER_SECRET" in env, env.get("FLOP_RECOVER_DRY")))
         r = {"channel": env["FLOP_RECOVER_CHANNELS"], "state": "open", "action": "timeout"}
         if "FLOP_RECOVER_SECRET" in env:
-            r.update({"ok": False, "error": "x"} if fail else {"ok": True, "tx": "0x" + "1" * 64, "refunded": "4"})
+            r.update({"ok": False, "error": str(fail[0])} if fail else {"ok": True, "tx": "0x" + "1" * 64, "refunded": "4"})
         return 0, json.dumps(r) + "\n", ""
     g = {"pending": [{"channel": CH2, "ts": 1}, {"channel": CH, "ts": 1}]}
 
@@ -6150,13 +6165,32 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
         return list(runs)
     fail.append(1)
     assert go() == go() == [(CH2, False, "1"), (CH, True, None)]
-    assert go() == [(f"{CH2},{CH}", False, "1")]                                    # hỏng 2 lần: thôi, chỉ đọc
+    assert go() == [(f"{CH2},{CH}", False, "1")]                                    # chain từ chối 2 lần: thôi, chỉ đọc
+    g["pending"][1].pop("rec_rejects")
+    fail[0] = "Transaction outcome unconfirmed (Timeout, 0x1); reconcile finalized state"
+    assert all(go()[1][1] for _ in range(3)) and "rec_rejects" not in g["pending"][1]      # chưa vào block: không tốn phí, thử tiếp
     fail.clear()
-    g["pending"][1].pop("rec_tries")
     assert go()[1] == (CH, True, None) and g["pending"][1]["rec_tx"] and not g["pending"][0].get("rec_tx")
     assert fd.recover_only(g["pending"]) == set()                                   # đã gửi: không gửi lại
     ids = _wf("FLOP_DIRECT_RECOVER_ONLY").split()
     assert len(ids) == 2 and all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
+
+
+def test_the_two_approved_channels_go_in_one_batch_with_a_tip_and_a_fee_limit(monkeypatch):
+    """31/12: lệnh timeout phí ưu tiên 0 không vào nổi block; hai kênh gửi riêng tốn 2,78 FLOP, gửi chung 2,63."""
+    monkeypatch.delenv("FLOP_DIRECT_RECOVER", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER_ONLY", f"{CH} {CH2}")
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", "0.1")
+    st = _settle_unknown({})
+    now = NOW + fd.RECOVER_AFTER_SEC + 60
+    st[fd.KEY]["pending"].append({**st[fd.KEY]["pending"][0], "channel": CH, "rec_at": now - 60})    # vừa thử 1 phút trước
+    ok = {"state": "open", "action": "timeout", "ok": True, "tx": "0xt", "refunded": "1"}
+    cli = RecoverCLI(recover={CH: ok, CH2: ok})
+    step(st, cli, explorer={CH2: _locked(), CH: _locked()}, now=now)
+    env = cli.recover_calls[0]["env"]
+    assert len(cli.recover_calls) == 1 and set(env["FLOP_RECOVER_CHANNELS"].split(",")) == {CH, CH2}
+    assert env["FLOP_RECOVER_TIP_ATOMS"] == str(10 ** 17) and env["FLOP_RECOVER_MAX_FEE_ATOMS"] == str(29 * 10 ** 17)
+    assert "FLOP_RECOVER_TIP_ATOMS" in cli.recover_calls[0]["cmd"] and "FLOP_RECOVER_MAX_FEE_ATOMS" in cli.recover_calls[0]["cmd"]
 
 
 def test_operator_key_groups_nodes_of_one_operator():

@@ -307,7 +307,7 @@ MID_RECOVER_POLL_SEC = 15
 RECOVER_RPC = {"testnet": "wss://testnet.flop.network", "devnet": "wss://rpc.devnet.flop.network"}
 RECOVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_recover.mjs")
 RECOVER_ENV = ("FLOP_RECOVER_SECRET", "FLOP_RECOVER_RPC", "FLOP_RECOVER_CHANNELS", "FLOP_RECOVER_ADDR",
-               "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_DRY")
+               "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_DRY", "FLOP_RECOVER_TIP_ATOMS", "FLOP_RECOVER_MAX_FEE_ATOMS")
 # CHỐT LƯỢT ĐÃ XONG (19/12): kênh nhiều lượt hỏng giữa chừng (miner quá hạn ở lượt 3...) bị SDK bỏ dở -> các lượt đã xác
 # minh không được trả, không tính voucher, cọc chờ hoàn. flop_settle.mjs gửi force_settle bằng biên nhận SDK đã lưu trong
 # journal cho đúng các lượt đó (đọc journal TRONG container, biên nhận không ra log); luồng finalize sẵn có lo phần còn lại.
@@ -2793,14 +2793,18 @@ def recover_send_on() -> bool:
     return _env("FLOP_DIRECT_RECOVER", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
-RECOVER_ONLY_TRIES = 2      # kênh duyệt riêng: tối đa chừng này lần gửi (lệnh bị chain từ chối vẫn tốn ~1,4 FLOP phí)
+RECOVER_ONLY_REJECTS = 2    # kênh duyệt riêng: chain từ chối lệnh chừng này lần thì thôi (lệnh bị từ chối trong block vẫn tốn phí)
+RECOVER_ONLY_TRIES = 12     # ... và tối đa chừng này lần gửi tính cả lệnh không vào được block (không tốn phí)
+# Lỗi chắc chắn không tốn phí hoặc chỉ là chưa thấy kết quả (lần sau script đọc lại kênh trên chain trước khi gửi).
+_RECOVER_FREE_RE = re.compile(r"outcome unconfirmed|^not sent:|not connected|disconnected|ENOTFOUND|ECONN|finalized head", re.I)
 
 
 def recover_only(pending) -> set:
     """FLOP_DIRECT_RECOVER_ONLY: id đầy đủ các kênh chủ ví duyệt cho lấy lại cọc dù FLOP_DIRECT_RECOVER tắt -> các kênh còn được gửi."""
     ok = {x.lower() for x in re.split(r"[\s,;]+", _env("FLOP_DIRECT_RECOVER_ONLY")) if _CHANNEL_RE.match(x)}
     return {str(p.get("channel")).lower() for p in pending or [] if str(p.get("channel")).lower() in ok
-            and not p.get("rec_tx") and int(p.get("rec_tries") or 0) < RECOVER_ONLY_TRIES}
+            and not p.get("rec_tx") and int(p.get("rec_tries") or 0) < RECOVER_ONLY_TRIES
+            and int(p.get("rec_rejects") or 0) < RECOVER_ONLY_REJECTS}
 
 
 def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=print, only=()) -> dict:
@@ -2838,6 +2842,10 @@ def _recover_run(channels, send: bool, *, wkey, addr: str, network: str, runner,
            "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms)}
     if send:
         env["FLOP_RECOVER_SECRET"] = "0x" + fg._raw_priv(wkey).hex()
+        if open_priority_flop() > 0:
+            # Trần phí cả lô: batchTimeout ~1,40 FLOP cho 1 kênh, ~1,23 mỗi kênh thêm (hệ số phí 100x) + phí ưu tiên.
+            env["FLOP_RECOVER_TIP_ATOMS"] = str(int(open_priority_flop() * 10 ** 18))
+            env["FLOP_RECOVER_MAX_FEE_ATOMS"] = str(int((Decimal("1.3") * len(channels) + Decimal("0.3")) * 10 ** 18))
     else:
         env["FLOP_RECOVER_DRY"] = "1"
     rc, so, se = runner(base + ["--input-type=module", "-e", script], env, 120 + 90 * len(channels) + rpc_ms // 1000)
@@ -4886,6 +4894,8 @@ def _apply_pending_recover(g: dict, ms: dict, results: dict, now: int, log, aler
                 f"{p['channel'][:12]}… (tx {p['rec_tx'][:12]}…) — escrow về ví, chờ explorer ghi nhận")
         elif r.get("ok") is False:
             p["rec_tries"] = int(p.get("rec_tries") or 0) + 1
+            if not _RECOVER_FREE_RE.search(str(r.get("error") or "")):
+                p["rec_rejects"] = int(p.get("rec_rejects") or 0) + 1
             log(f"[direct] lấy lại escrow kênh {p['channel'][:12]}… lỗi ({act}): {str(r.get('error'))[:400]}")
             if p["rec_tries"] >= RECOVER_MAX_TRIES:
                 alert(f"⚠️ FLOP direct: lấy lại escrow kênh {p['channel'][:18]}… thất bại {p['rec_tries']} lần "
@@ -5401,6 +5411,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # lại các kênh cũ nhất, kênh chưa từng mở được không bao giờ tới lượt nên không được bỏ theo dõi.
     rec_at = {str(p.get("channel")): int(p.get("rec_at") or 0) for p in g["pending"]}
     only = recover_only(g["pending"])
+    if any(str(c).lower() in only for c in to_recover):          # một kênh duyệt riêng tới lượt gửi: gửi chung cả các kênh kia (rẻ hơn)
+        to_recover += [p["channel"] for p in g["pending"] if str(p["channel"]).lower() in only and p["channel"] not in to_recover]
     to_recover.sort(key=lambda c: (str(c).lower() not in only, c not in extra, rec_at.get(c, 0)))
     # Lấy lại escrow theo lô VỪA thời gian còn lại của lượt (mỗi kênh ~90 s + 150 s khởi động), không phải cả lô hoặc
     # không gì: trước đây điều kiện tính cho cả 8 kênh (870 s) mà bước này chạy khi lượt đã đi ~380/1020 s -> 7 kênh
@@ -5415,7 +5427,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         why = ""
         if rpc_ready_fn is not None:
             try:
-                why = rpc_ready_fn()
+                # Có kênh sẽ GỬI thật: block chốt hơi cũ thì chờ block mới như lúc mở phiên (31/12: lệch 18 s là bỏ cả lượt).
+                room = rpc_lag_wait_sec() if only or recover_send_on() else 0
+                if deadline is not None:
+                    room = min(room, deadline - clock() - 150 - 90 * min(8, len(to_recover)))
+                why = wait_rpc_fresh(rpc_ready_fn, room, clock=clock, log=log)
             except Exception as e:
                 why = f"không kiểm được RPC ({type(e).__name__})"
         if why:
