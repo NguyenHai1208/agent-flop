@@ -27,6 +27,10 @@ on:
         description: 'Chạy thử tay: cọc tới mức này (FLOP) cho phiên của lần chạy này, thêm tối đa 1 FLOP ngoài mức cần (để trống = như cấu hình).'
         required: false
         default: ''
+      test_claim_min:
+        description: 'Chạy thử tay: xin faucet liên tục theo giờ faucet hẹn (~20-36 s/lần) trong chừng này phút (tối đa 60), bỏ khung giờ (để trống = như cấu hình).'
+        required: false
+        default: ''
       test_miners:
         description: 'Chạy thử tay: chỉ dùng các miner này (8+ ký tự đầu, cách nhau dấu cách) cho lần chạy này (để trống = như cấu hình).'
         required: false
@@ -680,7 +684,8 @@ jobs:
           # RẢI ĐỀU (mặc định 0 = tắt; bật thì không dưới 60): thay lịch khung ở trên — mỗi lần xin cách nhau chừng này giây, cả giờ, kể cả khung máy nhà;
           # ~20 lần / 20 phút.
           # Khi bật mà đọc được cờ hàng đợi của faucet thì bỏ nhịp này: chỉ xin khi faucet mở, gửi lại đúng số giây faucet hẹn.
-          FLOP_FAUCET_SPREAD_SEC: ${{ vars.FLOP_FAUCET_SPREAD_SEC || '0' }}
+          FLOP_FAUCET_SPREAD_SEC: ${{ github.event.inputs.test_claim_min && '60' || vars.FLOP_FAUCET_SPREAD_SEC || '0' }}
+          FLOP_FAUCET_TEST_RUN_MIN: ${{ github.event.inputs.test_claim_min }}
           FLOP_FAUCET_BURST_TRIES: ${{ vars.FLOP_FAUCET_BURST_TRIES }}
           FLOP_FAUCET_BURST_PAUSE_SEC: ${{ vars.FLOP_FAUCET_BURST_PAUSE_SEC }}
           FLOP_FAUCET_SLOT_OFFSET_MIN: ${{ vars.FLOP_FAUCET_SLOT_OFFSET_MIN }}

@@ -519,7 +519,10 @@ def test_home_lane_means_github_asks_no_faucet_at_all(monkeypatch, tmp_path):
     assert ac.faucet_step(st, KEY, "did:key:x") == "home-lane" and st == {}
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     assert re.findall(r"FLOP_FAUCET_AGENT_CLAIM: (.*)", yml) == ["${{ vars.FLOP_FAUCET_GITHUB_LANE || 'on' }}"]
-    assert re.findall(r"FLOP_FAUCET_SPREAD_SEC: (.*)", yml) == ["${{ vars.FLOP_FAUCET_SPREAD_SEC || '0' }}"]   # xin theo đợt
+    # xin theo đợt; chỉ lần chạy tay có test_claim_min mới xin liên tục
+    assert re.findall(r"FLOP_FAUCET_SPREAD_SEC: (.*)", yml) == [
+        "${{ github.event.inputs.test_claim_min && '60' || vars.FLOP_FAUCET_SPREAD_SEC || '0' }}"]
+    assert re.findall(r"FLOP_FAUCET_TEST_RUN_MIN: (.*)", yml) == ["${{ github.event.inputs.test_claim_min }}"]
 
 
 def test_old_24h_schedule_is_skipped_once_the_grant_was_spent():
@@ -794,6 +797,47 @@ def test_an_open_queue_is_asked_continuously_without_a_cap(monkeypatch, hint, pa
     gaps = [b - a for a, b in zip(ts, ts[1:])]
     assert min(gaps) >= pace and max(gaps) <= pace + 12, (min(gaps), max(gaps))              # kể cả qua ranh giới hai lượt
     assert ts[-1] - ts[0] > 2200
+
+
+@pytest.fixture
+def _test_run(monkeypatch):
+    _spread(monkeypatch)
+    monkeypatch.setenv("FLOP_FAUCET_TEST_RUN_MIN", "45")
+    monkeypatch.setattr(fac, "_test_used", [])
+
+
+def test_a_test_run_asks_for_45_minutes_at_the_hinted_times_then_only_once(monkeypatch, _test_run):
+    c = _Clock(monkeypatch, NOW, cost=0.3)
+    own = {"wallet": ADDR, "last_outcome": "retry:503:faucet_busy:burst15", "next_ts": NOW + 900, "last_post": NOW - 60}
+    rec, out, _ = fac.run_step(own, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(_busy(22)), sleep=c.sleep,
+                               log=lambda *_: None)
+    ts = [t for t, _ in c.sent]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    assert ts[0] - NOW < 5 and min(gaps) >= 22 and 45 * 60 - 60 <= ts[-1] - ts[0] <= 45 * 60, (ts[0] - NOW, min(gaps))
+    assert 110 <= len(ts) <= 123 and out.startswith("retry:503")
+    assert fac.test_run_sec() == 0                                          # lần chạy này đã dùng đợt chạy thử
+    c2 = _Clock(monkeypatch, c.t)
+    fac.run_step(rec, KEY, ADDR, c.t, _queue_get(c2, lambda t: True), c2.post(_busy(22)), sleep=c2.sleep, log=lambda *_: None)
+    assert c2.t - c.t <= fac.QUEUE_RUN_SEC + 30                             # đợt sau: nhịp thường
+
+
+def test_a_test_run_keeps_the_faucets_own_waits_and_stops_at_an_ip_block(monkeypatch, _test_run):
+    c = _Clock(monkeypatch, NOW)
+    blocked = {"wallet": ADDR, "last_outcome": "edge-rate-limited:429", "next_ts": NOW + 900}
+    _, out, _ = fac.run_step(blocked, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(_busy(22)), sleep=c.sleep,
+                             log=lambda *_: None)
+    assert out == "wait" and not c.sent
+    c, ans = _Clock(monkeypatch, NOW), iter([_busy(22), _busy(22), (429, None, {"Retry-After": "60"})])
+    rec, out, _ = fac.run_step({"wallet": ADDR}, KEY, ADDR, NOW, _queue_get(c, lambda t: True), c.post(lambda: next(ans)),
+                               sleep=c.sleep, log=lambda *_: None)
+    assert out == "edge-rate-limited:429" and len(c.sent) == 3 and rec["next_ts"] >= NOW + fac.EDGE_LIMIT_WAIT
+
+
+def test_test_run_setting(monkeypatch):
+    monkeypatch.setattr(fac, "_test_used", [])
+    for v, want in (("", 0), ("0", 0), ("x", 0), ("45", 2700), ("999", 3600), ("0.5", 0)):
+        monkeypatch.setenv("FLOP_FAUCET_TEST_RUN_MIN", v)
+        assert fac.test_run_sec() == want, v
 
 
 def test_a_long_hint_ends_the_run_and_is_kept_by_the_next(monkeypatch):

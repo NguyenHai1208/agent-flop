@@ -170,6 +170,24 @@ QUEUE_OFF_SEC = 900
 SPREAD_ERROR_RETRY = 120           # lỗi mạng khi rải đều: thử lại sớm (faucet nghẽn đúng lúc mở), vẫn giữ nonce
 
 
+# CHẠY THỬ TAY (30/12, theo yêu cầu): FLOP_FAUCET_TEST_RUN_MIN phút xin liên tục theo đúng giờ faucet hẹn (Retry-After, ~20-36 s),
+# bỏ khung giờ, trong MỘT đợt của một lần chạy tay. Dừng ngay khi Cloudflare chặn IP (429). Chỉ một đợt mỗi lần chạy.
+TEST_RUN_MAX_MIN = 60
+_OWN_SCHEDULE = ("retry:503", "queue-closed", "faucet-closed")   # hẹn do khung giờ của bot đặt, không phải faucet hẹn
+_test_used = []
+
+
+def test_run_sec() -> int:
+    """Giây của đợt chạy thử (0 = tắt, hoặc đợt chạy thử của lần chạy này đã dùng)."""
+    if _test_used:
+        return 0
+    try:
+        v = int(float(os.environ.get("FLOP_FAUCET_TEST_RUN_MIN", "").strip() or 0))
+    except (ValueError, OverflowError):
+        return 0
+    return max(1, min(TEST_RUN_MAX_MIN, v)) * 60 if v > 0 else 0
+
+
 def spread_sec() -> int:
     """FLOP_FAUCET_SPREAD_SEC: giây giữa hai lần xin khi rải đều (60..240); rỗng / 0 / sai = tắt (xin theo khung)."""
     try:
@@ -419,6 +437,13 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         return rec, "wait", None                       # chưa chi đủ phần cấp trước: faucet sẽ từ chối, khỏi gửi
     if spread is None:
         spread = spread_sec() if sleep is not None else 0
+    test_sec = test_run_sec() if spread and sleep is not None and run_sec is None else 0
+    if test_sec:
+        _test_used.append(now_i)
+        run_sec = test_sec
+        log(f"[claim] chạy thử: xin liên tục {test_sec // 60} phút theo giờ faucet hẹn, bỏ khung giờ")
+        if str(rec.get("last_outcome") or "").startswith(_OWN_SCHEDULE):
+            rec["next_ts"] = 0                         # giờ hẹn của khung GitHub; giờ faucet hẹn vẫn giữ (last_post + hint)
     due_in = int(rec.get("next_ts") or 0) - now_i
     run_left = SPREAD_RUN_SEC if run_sec is None else run_sec
     if due_in > 0 and not (after_grant and spent_ok):
