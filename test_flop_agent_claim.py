@@ -1190,6 +1190,26 @@ def test_a_rate_limited_watch_pauses_then_polls_slower_and_never_sends_while_blo
     assert sum("429" in m for m in logs) == 1
 
 
+@pytest.mark.parametrize("err", ["timeout", 502])
+def test_one_failed_read_of_a_closed_gate_does_not_send_into_it(monkeypatch, plain, err):
+    c, seen, logs = _Clock(monkeypatch, SLOT0 + 10), [], []
+    inner, bad = _queue_get(c, lambda t: t >= SLOT0 + 200, seen), {4, 5, 9}
+
+    def get(url):
+        ans = inner(url)
+        if url.endswith("/limits") and len(seen) in bad:
+            if err == "timeout":
+                raise TimeoutError()
+            return err, None
+        return ans
+    fac.run_step({}, KEY, ADDR, c.t, get, c.post(EDGE25), sleep=c.sleep, log=logs.append)
+    assert SLOT0 + 200 <= c.sent[0][0] <= SLOT0 + 203 and not any("không đọc được" in m for m in logs)
+    c, seen, bad = _Clock(monkeypatch, SLOT0 + 10), [], set(range(4, 999))                  # lỗi mãi: xin theo giờ hẹn như cũ
+    inner = _queue_get(c, lambda t: t >= SLOT0 + 200, seen)
+    fac.run_step({}, KEY, ADDR, c.t, get, c.post(EDGE25), sleep=c.sleep, log=logs.append)
+    assert c.sent and len(seen) == 3 + fac.QUEUE_MISSES and any("không đọc được" in m for m in logs)
+
+
 @pytest.mark.parametrize("opens,bad", [(9_999, {3, 6}), (0, {2, 3})])
 def test_a_second_429_from_limits_ends_the_burst_without_another_request(monkeypatch, plain, opens, bad):
     """Lần 2: cổng đang mở, bị 429 khi đọc lại giữa hai lần gửi -> cũng không gửi thêm."""

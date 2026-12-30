@@ -159,6 +159,9 @@ SPREAD_RUN_SEC = 240
 QUEUE_POLL_SEC = 2
 QUEUE_SLOW_POLL_SEC = 6
 QUEUE_LIMITED_SEC = 60
+# Xin theo đợt mà đọc /limits lỗi (mạng, 5xx): giữ trạng thái cổng vừa biết và đọc lại; lỗi liền chừng này lần mới coi là không biết.
+# Trước 30/12 lỗi một lần là thôi canh tới hết đợt: cổng đóng vẫn gửi, mất tới 11/15 lượt.
+QUEUE_MISSES = 3
 QUEUE_NO_HINT_SEC = 30
 QUEUE_MIN_PAUSE_SEC = 10
 # Canh dài hơn một nhịp cron (5 phút) một chút: lượt sau đã xếp hàng sẵn khi lượt này xong, khoảng trống giữa hai lượt ~60 -> ~25 s.
@@ -726,6 +729,10 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         except Exception:
             qs, ql = 0, None
         q["open"] = queue_open(qs, ql)
+        q["miss"] = q.get("miss", 0) + 1 if qs not in (200, 429) else 0
+        if burst and 0 < q["miss"] < QUEUE_MISSES:
+            q["open"] = was
+            return was, qs
         if q["open"] is not True:
             q["since"] = None
         elif was is False:
@@ -766,7 +773,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             rest_burst(nap)
             read_queue()
             if q["open"] is not False:
-                log("[claim] faucet đã mở — xin ngay")
+                log("[claim] faucet đã mở — xin ngay" if q["open"] else "[claim] không đọc được cổng faucet — xin theo giờ hẹn")
         return True
 
     def again(nap):
