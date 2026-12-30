@@ -2251,6 +2251,14 @@ if (TRIES > 0) {
         if (!init?.signal?.aborted) { await res?.body?.cancel().catch(() => {}); continue; }
       }
       if (err) throw err;
+      if (what === "close" && [502, 503, 504].includes(res.status)) {
+        // 30/12: miner 5Ci8KZWN trả 502 ở /session/close 3 lần, SDK coi là từ chối và bỏ kênh ngay (13 lượt, cọc 4 FLOP).
+        // 502/503/504 là cổng của miner trả, không phải miner từ chối: miner có thể đã nhận claim và đang settle (settle
+        // chạy cả phút khi chain nghẽn). Báo SDK là "hết giờ" -> SDK chờ kênh đóng trên chain (tới 600 s) rồi mới bỏ kênh.
+        await res.body?.cancel().catch(() => {});
+        say("miner vẫn lỗi ở /session/close (HTTP " + res.status + ") — chờ miner quyết toán trên chain trước khi bỏ kênh");
+        throw Object.assign(new Error("miner /session/close → HTTP " + res.status + " (gateway)"), { name: "TimeoutError" });
+      }
       return res;
     }
   };

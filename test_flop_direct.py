@@ -7448,12 +7448,15 @@ const srv = http.createServer((q, s) => {
   if (q.url === "/a/session/close" && n === 1) return q.socket.destroy();       // có thể đang settle: không gửi lại
   if (q.url === "/b/session/offer") return s.writeHead(503).end();              // hết chỗ: không phải lỗi chớp nhoáng
   if (q.url === "/a/session/open" && n === 1) return q.socket.destroy();
+  if (q.url === "/c/session/close") return s.writeHead(502).end("<html>bad gateway</html>");   // cổng của miner lỗi mãi
   s.writeHead(n < 3 && !q.url.endsWith("open") ? 502 : 200).end("{}");
 });
 await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-for (const p of ["/a/session/info-proof", "/a/session/open", "/a/session/close", "/b/session/close", "/b/session/offer", "/rpc"]) {
+for (const p of ["/a/session/info-proof", "/a/session/open", "/a/session/close", "/b/session/close", "/b/session/offer", "/rpc",
+                 "/c/session/close"]) {
   let st;
-  try { st = (await fetch(`http://127.0.0.1:${srv.address().port}${p}`, { method: "POST", body: "{}" })).status; } catch { st = "ERR"; }
+  try { st = (await fetch(`http://127.0.0.1:${srv.address().port}${p}`, { method: "POST", body: "{}" })).status; }
+  catch (e) { st = e?.name === "TimeoutError" ? "WAIT" : "ERR"; }
   out[p] = [st, hits[p]];
 }
 srv.closeAllConnections(); srv.close();
@@ -7531,6 +7534,8 @@ def test_sdk_hook_reconnects_to_a_failing_miner(tmp_path):
     assert out["/a/session/info-proof"] == [200, 3] and out["/a/session/open"] == [200, 2]
     assert out["/a/session/close"] == ["ERR", 1] and out["/b/session/close"] == [200, 3]
     assert out["/b/session/offer"] == [503, 1] and out["/rpc"] == [502, 1]
+    assert out["/c/session/close"] == ["WAIT", 4]      # 502 mãi ở close: SDK chờ kết quả trên chain, không bỏ kênh ngay
+    assert "chờ miner quyết toán trên chain" in err
     assert "[miner-retry] bật trong" in err and "kết nối lại 3/3" in err
 
 
