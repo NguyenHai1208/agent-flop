@@ -5491,10 +5491,10 @@ def test_five_sessions_still_leave_the_fee_reserve(monkeypatch, three_miners, ba
     assert len(who) == opened, (who, [p["max_flop"] for p in rows], logs)
 
 
-def test_workflow_runs_one_big_session_at_a_time():
-    """30/12: cọc tới 5 FLOP thì mỗi lượt một phiên; PARALLEL > 1 giữ đường chạy nền để vẫn xin faucet trong lúc chờ phiên."""
+def test_workflow_runs_five_sessions_at_a_time():
+    """31/12 (chủ ví): lại 5 phiên một lần (30/12 từng hạ xuống 1); PARALLEL > 1 giữ đường chạy nền để vẫn xin faucet."""
     wf = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    for name, n in (("MAX_PER_RUN", 1), ("PARALLEL", 5)):
+    for name, n in (("MAX_PER_RUN", 5), ("PARALLEL", 5)):
         assert f"vars.FLOP_DIRECT_{name} || '{n}' }}}}" in wf
 
 
@@ -9019,7 +9019,7 @@ def test_five_flop_sessions_run_more_than_120_turns_only_where_the_chain_allows(
     for k in ("MT_TURNS_MAX", "MT_MIN_TURNS", "LONG_GROUP_SEC", "MAX_FLOP", "LONG_PROMPT_BYTES"):
         monkeypatch.setenv(f"FLOP_DIRECT_{k}", _wf(f"FLOP_DIRECT_{k}"))
     D, cap, sec = fd.Decimal, fd.Decimal(_wf("FLOP_DIRECT_MAX_FLOP")), fd.long_group_sec()
-    assert (cap, sec, fd.mt_turns_max()) == (5, 5200, 156) and _wf("FLOP_DIRECT_MAX_PER_RUN") == "1"
+    assert (cap, sec, fd.mt_turns_max()) == (5, 5200, 156) and _wf("FLOP_DIRECT_MAX_PER_RUN") == "5"
     assert fd.turns_deposit({}, MH, 156) <= cap < fd.turns_deposit({}, MH, 157)
 
     def plan(share, room=cap, ask="3", sec=sec, **kw):
