@@ -23,6 +23,14 @@ on:
         description: 'Chạy thử tay: mức chừa phí (FLOP) chỉ cho lần chạy này (để trống = như cấu hình).'
         required: false
         default: ''
+      test_deposit:
+        description: 'Chạy thử tay: cọc tới mức này (FLOP) cho phiên của lần chạy này, thêm tối đa 1 FLOP ngoài mức cần (để trống = như cấu hình).'
+        required: false
+        default: ''
+      test_miners:
+        description: 'Chạy thử tay: chỉ dùng các miner này (8+ ký tự đầu, cách nhau dấu cách) cho lần chạy này (để trống = như cấu hình).'
+        required: false
+        default: ''
 
 # Không cho 2 lần chạy chồng nhau (tránh trả lời trùng)
 concurrency:
@@ -434,12 +442,12 @@ jobs:
           # 11/12: nâng trần mỗi phiên lên 5 FLOP theo yêu cầu (dồn số dư: phiên cuối lấy phần lẻ).
           # 30/12 (chủ ví): 1.25 -> 5. Miner nhận trọn cọc (7.357/7.357 kênh đã chốt của 50 miner), faucet cấp lại 2 lần số cọc đã trả, còn phí mở
           # ~1,27 FLOP/kênh thì không được tính: ít phiên lớn lợi hơn nhiều phiên nhỏ. Cọc vẫn chỉ theo số lượt dự kiến chạy được.
-          FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP || '5' }}
+          FLOP_DIRECT_MAX_FLOP: ${{ github.event.inputs.test_deposit || vars.FLOP_DIRECT_MAX_FLOP || '5' }}
           # 22/12: cọc mỗi phiên = đúng mức miner đòi trong offer; MAX_FLOP ở trên chỉ còn là TRẦN (miner đòi hơn thì bỏ qua).
           FLOP_DIRECT_ESCROW_BY_OFFER: ${{ vars.FLOP_DIRECT_ESCROW_BY_OFFER || 'on' }}
           # Tip mỗi phiên cho miner (FLOP), cọc thêm trên mức miner đòi; miner nhận ~85% khi đóng kênh. 0 = tắt, tối đa 1,
           # không vượt FLOP_DIRECT_MAX_FLOP.
-          FLOP_DIRECT_TIP_FLOP: ${{ vars.FLOP_DIRECT_TIP_FLOP || '0' }}
+          FLOP_DIRECT_TIP_FLOP: ${{ github.event.inputs.test_deposit || vars.FLOP_DIRECT_TIP_FLOP || '0' }}
           # 24/12: phí ưu tiên trả cho chain mỗi giao dịch mở kênh (FLOP). Chain nghẽn: để 0 thì giao dịch không vào block. Tối đa 1.
           FLOP_DIRECT_OPEN_PRIORITY_FLOP: ${{ vars.FLOP_DIRECT_OPEN_PRIORITY_FLOP || '0.1' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
@@ -475,7 +483,7 @@ jobs:
           FLOP_DIRECT_LONG_MIN_PAID: ${{ vars.FLOP_DIRECT_LONG_MIN_PAID || '70' }}
           # 30/12 (chủ ví nhờ tìm miner hơn 120 lượt): thêm 9 miner latent-financial.com (đòi 3 FLOP) và 1 miner tensormesh.app, phần chia 95-132 nghìn
           # Gn/block, >= 80% kênh gần đây được trả. Bỏ 4 endpoint chết khỏi danh sách để đủ chỗ. tensornet.app mạnh hơn nhưng đòi từ 6 FLOP.
-          FLOP_DIRECT_LONG_MINERS: ${{ vars.FLOP_DIRECT_LONG_MINERS || '5E7dXHWN 5CMBruXS 5C4xZQPc 5FRXQa8p 5HmUC88G 5C5jmaUn 5D51RcKg 5HpfwAa7 5F6TTfpV 5F9XDSgB 5H8u1EGE 5GKuMoQb 5HorqUuJ 5EKz9dHu 5Deo2yG1 5EfLZzLx 5FF8tCmM 5Ci8KZWN 5F1orjob 5Fq8bavJ 5Da1DmSG 5Hh5PyHB 5FYxaLeE 5CFMHMQ1 5GNudGDL 5G6m5T9Q 5Dnc5WcP 5Exw3V7e 5GCXvHBw 5DZeN15z 5Fhi3fj1 5GVwBzPw 5EtZRdLh 5CUYynHn 5EEe2NZ7 5DM6qp56 5FYiJP4B 5Hg1hNrG 5FWZzVE4 5DaDUHPv 5CAtn4aH 5HU4zQrk 5DMLUie7 5H46dHG6 5CA6LAXu 5C8bRfMf 5G16iKKi 5CaNZhyq 5Fj8rM47 5EvoKKox 5GNefLSS 5FTwz1yk 5HYF6JzW 5Gpozb3b 5HT4Nv1M 5CcT3fe7 5D2Qy1Gs 5GBfoL6x 5GjS96Bs 5GdzEoLZ 5CZybJgU 5CvxCY1J 5DSNWyz6 5EjhJJSv 5FvBakfz 5CXjZWqH 5F23sPc3 5Ef1L6t6 5FYyyERB 5H9RjF4B' }}
+          FLOP_DIRECT_LONG_MINERS: ${{ github.event.inputs.test_miners || vars.FLOP_DIRECT_LONG_MINERS || '5E7dXHWN 5CMBruXS 5C4xZQPc 5FRXQa8p 5HmUC88G 5C5jmaUn 5D51RcKg 5HpfwAa7 5F6TTfpV 5F9XDSgB 5H8u1EGE 5GKuMoQb 5HorqUuJ 5EKz9dHu 5Deo2yG1 5EfLZzLx 5FF8tCmM 5Ci8KZWN 5F1orjob 5Fq8bavJ 5Da1DmSG 5Hh5PyHB 5FYxaLeE 5CFMHMQ1 5GNudGDL 5G6m5T9Q 5Dnc5WcP 5Exw3V7e 5GCXvHBw 5DZeN15z 5Fhi3fj1 5GVwBzPw 5EtZRdLh 5CUYynHn 5EEe2NZ7 5DM6qp56 5FYiJP4B 5Hg1hNrG 5FWZzVE4 5DaDUHPv 5CAtn4aH 5HU4zQrk 5DMLUie7 5H46dHG6 5CA6LAXu 5C8bRfMf 5G16iKKi 5CaNZhyq 5Fj8rM47 5EvoKKox 5GNefLSS 5FTwz1yk 5HYF6JzW 5Gpozb3b 5HT4Nv1M 5CcT3fe7 5D2Qy1Gs 5GBfoL6x 5GjS96Bs 5GdzEoLZ 5CZybJgU 5CvxCY1J 5DSNWyz6 5EjhJJSv 5FvBakfz 5CXjZWqH 5F23sPc3 5Ef1L6t6 5FYyyERB 5H9RjF4B' }}
           FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS || '5HK1uwwn 5H9i6TCF 5H8wr9qC 5HJxdxY2 5CAJvf32 5CAzKH7i 5EjU4gBo 5DSYHtud 5G3Ua7EG 5HMgivFH 5H8mFno7 5DUbRZfn 5C9yUZQW 5EoCfs2L 5CyBfeAD 5Dyua4jK 5CXjCC5S 5D32a3WA 5F9TXJdJ 5H1SzfwD 5FRyMB7L 5EP2V3Tt 5GTV5UR9 5EsVj1ey 5G4QEPmv 5DhdGc1z 5H1nQVNx 5HHU6WYV 5Da2G4Rf 5EcftwcU 5DARhbRc 5CwoGzQs 5CVb3qPL 5ENstjhG 5GeDps1r 5FstPs2G 5CLjNwfd 5EPiMUaF 5CWwEZW5 5CCqGZAk 5CqiLh7E 5DZQanzo 5FF8tCmM 5EJDfAMP 5DCWpAi9 5GuJqfgt 5HYBC4y8 5CwBiuQt 5E9RAhbZ 5GBSuDV9 5Cg6hcf8 5CUxTgnk 5FqdsYTx 5H5ozpqX 5Gv54jVV 5C5CwbdA 5D8CHrs2 5C5oCYf4 5CAcLaYx 5HbcKhSi 5HSoeMnA 5DhHcy1Q 5GKuMoQb 5FRXQa8p 5EKz9dHu 5DFzhHGo 5Gpozb3b 5Enqh87G 5CcavRqX 5CXqB68v 5EUSknVn 5HmUC88G 5GCTTyZ8 5EoLhxgb 5EAATo2U 5H1PYmej 5ELuRaR9 5ExezpM4 5CXKxVea | 5Eeo7nKc 5Hh4nv6Z 5FgWgg1j 5GWQdnoL 5GE9fHKN 5GFDCKnc 5HNNYYvY 5Ge5Tsqb | 5H1HqHo3 5CMV6XE1 5GcDw7J1 5D23D1wq 5GmYG1wN 5FRi2U7S 5FcTTpD8 5GecUN7f 5HEW99y1' }}
           # 18/12: 20 miner ổn định + nhanh (silknodes: Gₙ/giờ, phiên 24h; explorer: tỉ lệ PAID) — mở phiên với nhóm này trước, theo thứ tự
           FLOP_DIRECT_FOCUS_MINERS: ${{ vars.FLOP_DIRECT_FOCUS_MINERS || 'auto' }}

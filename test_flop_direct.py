@@ -7082,7 +7082,7 @@ def test_workflow_groups_name_configured_miners():
         yml = f.read()
 
     def val(k):
-        return re.search(rf"^ +{k}: (\$\{{\{{ vars\.{k} \|\| '([^']*)' \}}\}})", yml, re.M).groups()
+        return re.search(rf"^ +{k}: (\$\{{\{{ (?:github\.event\.inputs\.\w+ \|\| )?vars\.{k} \|\| '([^']*)' \}}\}})", yml, re.M).groups()
     assert all(len(x) < 21000 for x, _ in map(val, ("FLOP_DIRECT_MINERS", "FLOP_DIRECT_LONG_MINERS", "FLOP_DIRECT_PREFER_MINERS")))
     addr = [x.split()[0] for x in val("FLOP_DIRECT_MINERS")[1].split(";") if x.strip()]
     assert len(addr) == len(set(addr))
