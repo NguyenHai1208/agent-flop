@@ -6193,6 +6193,63 @@ def test_the_two_approved_channels_go_in_one_batch_with_a_tip_and_a_fee_limit(mo
     assert "FLOP_RECOVER_TIP_ATOMS" in cli.recover_calls[0]["cmd"] and "FLOP_RECOVER_MAX_FEE_ATOMS" in cli.recover_calls[0]["cmd"]
 
 
+_FAKE_CHAIN = """
+const S = JSON.parse(process.env.SCENE); let block = 1000, reads = 0; const nonce0 = 611; const chain = {}; const sent = [];
+const num = (n) => ({ toNumber: () => n, toString: () => String(n) });
+const landed = (upto) => Object.values(chain).filter((x) => x.at <= upto).length;
+const mk = (ids) => ({ method: { section: "computeChannel", method: "batchTimeout" }, paymentInfo: async () => ({ partialFee: S.fee ?? "2634000000000000000" }),
+  async signAsync(p, o) { return { ...this, ids, o, isSigned: true, signer: p.address, nonce: num(Number(o.nonce)), hash: { toHex: () => "0x" + String(sent.length + 1).repeat(64) } }; } });
+const at = (n) => ({ query: { system: { account: async () => ({ nonce: num(nonce0 + landed(n)) }),
+    events: async () => chain[n] ? (S.reject ? [["system", "ExtrinsicFailed", ["NotOpen"]]] : chain[n].tx.ids.map((c) => ["computeChannel", "TimedOutRefunded", [{ toHex: () => c }, "7"]]))
+      .map(([section, method, data]) => ({ phase: { isApplyExtrinsic: true, asApplyExtrinsic: num(0) }, event: { section, method, data } })) : [] },
+  computeChannel: { channels: async () => ({ isSome: true, unwrap: () => ({ toJSON: () => ({ agent: process.env.FLOP_RECOVER_ADDR, state: { open: null }, openedAt: 1, sla: { maxDuration: 10 } }) }) }) } } });
+const id = (h) => Number(String(h).slice(1));
+export const connectFlopApi = async () => ({ ...at(9e9), at: async (h) => at(id(h)), disconnect: async () => {}, tx: { computeChannel: { batchTimeout: mk } },
+  registry: { createType: (_, o) => ({ ...o, asMortalEra: { death: (b) => b + o.period } }) },
+  rpc: { system: { accountNextIndex: async () => num(nonce0 + (S.pending ? 1 : 0)) },
+    author: { pendingExtrinsics: async () => S.pending ? [{ isSigned: true, signer: process.env.FLOP_RECOVER_ADDR, nonce: num(nonce0), method: { section: "computeChannel", method: S.pending } }] : [],
+      submitExtrinsic: async (tx) => { sent.push(tx); console.error(JSON.stringify({ nonce: tx.o.nonce, tip: String(tx.o.tip), period: tx.o.era.period, birth: tx.o.era.current }));
+        if (sent.length === S.land) { const n = tx.o.era.current + tx.o.era.period - 1; chain[n] = { at: n, tx }; } } },
+    chain: { getFinalizedHead: async () => { block += 3; if (S.drop && ++reads % 4 === 0) throw new Error("WebSocket is not connected"); return "#" + (block - 2); },
+      getHeader: async (h) => ({ number: num(h ? id(h) : block) }), getBlockHash: async (n) => "#" + n,
+      getBlock: async (h) => ({ block: { extrinsics: chain[id(h)] ? [chain[id(h)].tx] : [] } }) } } });
+export const computeChannel = { FlopChainSubmitter: class {}, ComputeChannelChainClient: class {} };
+"""
+
+
+@pytest.mark.parametrize("scene,tries,want", [
+    ({"land": 1}, 1, "ok"), ({"land": 4}, 4, "ok"), ({"land": 3, "drop": True}, 3, "ok"), ({"land": 2, "pending": "timeout"}, 2, "ok"),
+    ({"land": 0, "budget": 300}, None, "no fee was paid"), ({"land": 2, "reject": True}, 2, "Tx failed: NotOpen"),
+    ({"land": 1, "pending": "openChannel"}, 0, "not sent: another transaction"), ({"land": 1, "fee": "2700000000000000000"}, 0, "not sent: fee")])
+def test_refund_is_resent_with_one_nonce_until_a_block_takes_it(tmp_path, scene, tries, want):
+    """31/12: chain nghẽn chỉ lấy ~20-35% lệnh đủ phí, ở block cuối trước hạn. Thử lại không bao giờ được thành hai lệnh."""
+    import subprocess
+    node = _node()
+    for name, src in {"@flop-labs/sdk": _FAKE_CHAIN, "@polkadot/keyring": "export class Keyring { addFromSeed() { return { address: process.env.FLOP_RECOVER_ADDR }; } }",
+                      "@polkadot/util-crypto": "export const cryptoWaitReady = async () => {}; export const decodeAddress = (a) => Buffer.from(String(a));"}.items():
+        d = tmp_path / "node_modules" / name
+        d.mkdir(parents=True)
+        (d / "package.json").write_text('{"type":"module","main":"index.js"}')
+        (d / "index.js").write_text(src, encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "SCENE": json.dumps(scene), "FLOP_RECOVER_ADDR": ADDR, "FLOP_RECOVER_SECRET": "0x" + "1" * 64,
+           "FLOP_RECOVER_CHANNELS": f"{CH},{CH2}", "FLOP_RECOVER_TIP_ATOMS": "125000000000000000", "FLOP_RECOVER_MAX_FEE_ATOMS": "2900000000000000000",
+           "FLOP_RECOVER_POLL_MS": "1", "FLOP_RECOVER_BUDGET_MS": str(scene.get("budget", 20000))}
+    p = subprocess.run([node, "--input-type=module", "-e", open(fd.RECOVER_SCRIPT, encoding="utf-8").read()], cwd=tmp_path, capture_output=True,
+                       text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    rows = [json.loads(x) for x in p.stdout.splitlines()][:-1]
+    sent = [json.loads(x) for x in p.stderr.splitlines() if x.startswith("{")]
+    assert {r["channel"] for r in rows} == {CH, CH2} and {s["nonce"] for s in sent} <= {"611"}      # luôn một nonce: tối đa một lệnh được nhận
+    assert all(s["tip"] == str(25 * 10 ** 16) and s["period"] == 16 for s in sent)
+    assert all(b["birth"] >= a["birth"] + a["period"] for a, b in zip(sent, sent[1:]))               # chỉ ký lại khi lệnh trước đã hết hạn
+    assert len(sent) == tries if tries is not None else len(sent) > 2
+    if want == "ok":
+        assert all(r["ok"] is True and r["refunded"] == "7" and r["tries"] == tries for r in rows)
+    else:
+        assert all(r["ok"] is False and want in r["error"] for r in rows)
+        assert bool(fd._RECOVER_FREE_RE.search(rows[0]["error"])) is ("Tx failed" not in want)       # chỉ lệnh bị từ chối trong block mới tính phí
+
+
 def test_operator_key_groups_nodes_of_one_operator():
     assert fd.operator_key("https://m51.flopmesh.com") == "flopmesh.com"
     assert fd.operator_key("https://m01-flop.quantnode.xyz:8443/x") == "quantnode.xyz"

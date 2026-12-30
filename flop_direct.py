@@ -2797,7 +2797,7 @@ RECOVER_TIP_SCALE = Decimal("1.25")     # phí ưu tiên mỗi kênh hoàn cọc
 RECOVER_ONLY_REJECTS = 2    # kênh duyệt riêng: chain từ chối lệnh chừng này lần thì thôi (lệnh bị từ chối trong block vẫn tốn phí)
 RECOVER_ONLY_TRIES = 12     # ... và tối đa chừng này lần gửi tính cả lệnh không vào được block (không tốn phí)
 # Lỗi chắc chắn không tốn phí hoặc chỉ là chưa thấy kết quả (lần sau script đọc lại kênh trên chain trước khi gửi).
-_RECOVER_FREE_RE = re.compile(r"outcome unconfirmed|^not sent:|not connected|disconnected|ENOTFOUND|ECONN|finalized head", re.I)
+_RECOVER_FREE_RE = re.compile(r"outcome unconfirmed|no fee was paid|^not sent:|not connected|disconnected|ENOTFOUND|ECONN|finalized head", re.I)
 
 
 def recover_only(pending) -> set:
@@ -4895,11 +4895,12 @@ def _apply_pending_recover(g: dict, ms: dict, results: dict, now: int, log, aler
             log(f"[direct] đã gửi {'timeout' if act == 'timeout' else 'expireForceOpen'} cho kênh "
                 f"{p['channel'][:12]}… (tx {p['rec_tx'][:12]}…) — escrow về ví, chờ explorer ghi nhận")
         elif r.get("ok") is False:
-            p["rec_tries"] = int(p.get("rec_tries") or 0) + 1
+            if "no fee was paid" not in str(r.get("error") or ""):      # hết giờ mà chưa vào block: lượt sau thử tiếp, không tính lần
+                p["rec_tries"] = int(p.get("rec_tries") or 0) + 1
             if not _RECOVER_FREE_RE.search(str(r.get("error") or "")):
                 p["rec_rejects"] = int(p.get("rec_rejects") or 0) + 1
             log(f"[direct] lấy lại escrow kênh {p['channel'][:12]}… lỗi ({act}): {str(r.get('error'))[:400]}")
-            if p["rec_tries"] >= RECOVER_MAX_TRIES:
+            if int(p.get("rec_tries") or 0) >= RECOVER_MAX_TRIES:
                 alert(f"⚠️ FLOP direct: lấy lại escrow kênh {p['channel'][:18]}… thất bại {p['rec_tries']} lần "
                       f"({str(r.get('error'))[:100]}) — FLOP còn khoá; kiểm tay.")
         elif act == "none" and p.get("error") and now - int(p.get("ts") or now) >= RECOVER_AFTER_SEC:
