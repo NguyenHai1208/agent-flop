@@ -6125,6 +6125,40 @@ def test_recover_off_by_default_reads_chain_without_seed(monkeypatch):
     assert fd.recover_send_on() is True
 
 
+def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypatch):
+    """31/12: chủ ví duyệt lấy lại cọc đúng hai kênh; kênh khác vẫn chỉ đọc, và lệnh bị chain từ chối không gửi mãi."""
+    monkeypatch.delenv("FLOP_DIRECT_RECOVER", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_RECOVER_ONLY", f"{CH.upper().replace('0X', '0x')}, 0xabc")
+    monkeypatch.setattr(fd, "recover_rpc", lambda n: "wss://x")
+    monkeypatch.setattr(fd, "recover_command", lambda e: ["node"])
+    monkeypatch.setattr(fd.fg, "_raw_priv", lambda k: b"\x01" * 32)
+    runs, fail = [], []
+
+    def runner(cmd, env, timeout):
+        runs.append((env["FLOP_RECOVER_CHANNELS"], "FLOP_RECOVER_SECRET" in env, env.get("FLOP_RECOVER_DRY")))
+        r = {"channel": env["FLOP_RECOVER_CHANNELS"], "state": "open", "action": "timeout"}
+        if "FLOP_RECOVER_SECRET" in env:
+            r.update({"ok": False, "error": "x"} if fail else {"ok": True, "tx": "0x" + "1" * 64, "refunded": "4"})
+        return 0, json.dumps(r) + "\n", ""
+    g = {"pending": [{"channel": CH2, "ts": 1}, {"channel": CH, "ts": 1}]}
+
+    def go():
+        runs.clear()
+        res = fd.recover_channels([CH2, CH], wkey=None, addr=ADDR, network="testnet", runner=runner, log=lambda m: None,
+                                  only=fd.recover_only(g["pending"]))
+        fd._apply_pending_recover(g, {}, res, 100, lambda m: None, lambda m: None)
+        return list(runs)
+    fail.append(1)
+    assert go() == go() == [(CH2, False, "1"), (CH, True, None)]
+    assert go() == [(f"{CH2},{CH}", False, "1")]                                    # hỏng 2 lần: thôi, chỉ đọc
+    fail.clear()
+    g["pending"][1].pop("rec_tries")
+    assert go()[1] == (CH, True, None) and g["pending"][1]["rec_tx"] and not g["pending"][0].get("rec_tx")
+    assert fd.recover_only(g["pending"]) == set()                                   # đã gửi: không gửi lại
+    ids = _wf("FLOP_DIRECT_RECOVER_ONLY").split()
+    assert len(ids) == 2 and all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
+
+
 def test_operator_key_groups_nodes_of_one_operator():
     assert fd.operator_key("https://m51.flopmesh.com") == "flopmesh.com"
     assert fd.operator_key("https://m01-flop.quantnode.xyz:8443/x") == "quantnode.xyz"

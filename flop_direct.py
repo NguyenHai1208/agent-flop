@@ -2793,10 +2793,32 @@ def recover_send_on() -> bool:
     return _env("FLOP_DIRECT_RECOVER", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
-def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=print) -> dict:
+RECOVER_ONLY_TRIES = 2      # kênh duyệt riêng: tối đa chừng này lần gửi (lệnh bị chain từ chối vẫn tốn ~1,4 FLOP phí)
+
+
+def recover_only(pending) -> set:
+    """FLOP_DIRECT_RECOVER_ONLY: id đầy đủ các kênh chủ ví duyệt cho lấy lại cọc dù FLOP_DIRECT_RECOVER tắt -> các kênh còn được gửi."""
+    ok = {x.lower() for x in re.split(r"[\s,;]+", _env("FLOP_DIRECT_RECOVER_ONLY")) if _CHANNEL_RE.match(x)}
+    return {str(p.get("channel")).lower() for p in pending or [] if str(p.get("channel")).lower() in ok
+            and not p.get("rec_tx") and int(p.get("rec_tries") or 0) < RECOVER_ONLY_TRIES}
+
+
+def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=print, only=()) -> dict:
     """Chạy flop_recover.mjs cho các kênh của ví -> {channel: dòng JSON của script} (state, action, ok, tx, error).
     Seed chỉ đi qua biến môi trường của container (như `keys import`), không nằm trên dòng lệnh.
-    recover_send_on() tắt -> chỉ đọc (FLOP_RECOVER_DRY=1, không truyền seed)."""
+    recover_send_on() tắt -> chỉ đọc (FLOP_RECOVER_DRY=1, không truyền seed), trừ các kênh trong `only`."""
+    if not recover_send_on():
+        send = [c for c in channels if str(c).lower() in only]
+        rest = [c for c in channels if c not in send]
+        res = _recover_run(rest, False, wkey=wkey, addr=addr, network=network, runner=runner, log=log) if rest else {}
+        if send:
+            log("[direct] lấy lại cọc các kênh chủ ví duyệt riêng: " + ", ".join(f"{c[:12]}…" for c in send))
+            res.update(_recover_run(send, True, wkey=wkey, addr=addr, network=network, runner=runner, log=log))
+        return res
+    return _recover_run(channels, True, wkey=wkey, addr=addr, network=network, runner=runner, log=log)
+
+
+def _recover_run(channels, send: bool, *, wkey, addr: str, network: str, runner, log) -> dict:
     res = {}
     rpc = recover_rpc(network)
     if not channels or not rpc:
@@ -2814,7 +2836,7 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
     rpc_ms = rpc_timeout_ms()
     env = {"FLOP_RECOVER_RPC": rpc, "FLOP_RECOVER_CHANNELS": ",".join(channels), "FLOP_RECOVER_ADDR": addr,
            "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms)}
-    if recover_send_on():
+    if send:
         env["FLOP_RECOVER_SECRET"] = "0x" + fg._raw_priv(wkey).hex()
     else:
         env["FLOP_RECOVER_DRY"] = "1"
@@ -5378,7 +5400,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # Mỗi lượt chỉ hỏi được 8 kênh: kênh lâu chưa hỏi đi trước. 24/12: 38 kênh theo thứ tự cố định, hơn 20 lượt liền chỉ hỏi
     # lại các kênh cũ nhất, kênh chưa từng mở được không bao giờ tới lượt nên không được bỏ theo dõi.
     rec_at = {str(p.get("channel")): int(p.get("rec_at") or 0) for p in g["pending"]}
-    to_recover.sort(key=lambda c: (c not in extra, rec_at.get(c, 0)))
+    only = recover_only(g["pending"])
+    to_recover.sort(key=lambda c: (str(c).lower() not in only, c not in extra, rec_at.get(c, 0)))
     # Lấy lại escrow theo lô VỪA thời gian còn lại của lượt (mỗi kênh ~90 s + 150 s khởi động), không phải cả lô hoặc
     # không gì: trước đây điều kiện tính cho cả 8 kênh (870 s) mà bước này chạy khi lượt đã đi ~380/1020 s -> 7 kênh
     # PendingAck quá hạn bị bỏ qua MỖI lượt, không một dòng log (30/11).
@@ -5398,7 +5421,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if why:
             log(f"[direct] chưa lấy lại escrow {len(to_recover)} kênh — RPC chưa sẵn sàng để ký ({why})")
         else:
-            results = recover_channels(to_recover[:8], wkey=wkey, addr=addr, network=network, runner=runner, log=log)
+            results = recover_channels(to_recover[:8], wkey=wkey, addr=addr, network=network, runner=runner, log=log, only=only)
             _apply_pending_recover(g, ms, results, now, log, alert)
             for cid, row in extra.items():
                 r = results.get(cid)
