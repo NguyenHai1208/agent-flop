@@ -2793,6 +2793,7 @@ def recover_send_on() -> bool:
     return _env("FLOP_DIRECT_RECOVER", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+RECOVER_TIP_SCALE = Decimal("1.25")     # phí ưu tiên mỗi kênh hoàn cọc = chừng này lần mức của lệnh mở kênh
 RECOVER_ONLY_REJECTS = 2    # kênh duyệt riêng: chain từ chối lệnh chừng này lần thì thôi (lệnh bị từ chối trong block vẫn tốn phí)
 RECOVER_ONLY_TRIES = 12     # ... và tối đa chừng này lần gửi tính cả lệnh không vào được block (không tốn phí)
 # Lỗi chắc chắn không tốn phí hoặc chỉ là chưa thấy kết quả (lần sau script đọc lại kênh trên chain trước khi gửi).
@@ -2843,8 +2844,9 @@ def _recover_run(channels, send: bool, *, wkey, addr: str, network: str, runner,
     if send:
         env["FLOP_RECOVER_SECRET"] = "0x" + fg._raw_priv(wkey).hex()
         if open_priority_flop() > 0:
-            # Trần phí cả lô: batchTimeout ~1,40 FLOP cho 1 kênh, ~1,23 mỗi kênh thêm (hệ số phí 100x) + phí ưu tiên.
-            env["FLOP_RECOVER_TIP_ATOMS"] = str(int(open_priority_flop() * 10 ** 18))
+            # Phí ưu tiên MỖI kênh. 31/12, 338 block: lệnh hoàn một kênh vào block từ 0,07 FLOP, lô 4-24 kênh từ ~0,1 mỗi kênh (lô 2
+            # kênh với 0,1 cho cả lô không vào được). Trần phí cả lô: batchTimeout ~1,40 FLOP cho 1 kênh, ~1,23 mỗi kênh thêm.
+            env["FLOP_RECOVER_TIP_ATOMS"] = str(int(open_priority_flop() * RECOVER_TIP_SCALE * 10 ** 18))
             env["FLOP_RECOVER_MAX_FEE_ATOMS"] = str(int((Decimal("1.3") * len(channels) + Decimal("0.3")) * 10 ** 18))
     else:
         env["FLOP_RECOVER_DRY"] = "1"
@@ -5428,7 +5430,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if rpc_ready_fn is not None:
             try:
                 # Có kênh sẽ GỬI thật: block chốt hơi cũ thì chờ block mới như lúc mở phiên (31/12: lệch 18 s là bỏ cả lượt).
-                room = rpc_lag_wait_sec() if only or recover_send_on() else 0
+                room = rpc_lag_wait_sec() if recover_send_on() or any(str(c).lower() in only for c in to_recover) else 0
                 if deadline is not None:
                     room = min(room, deadline - clock() - 150 - 90 * min(8, len(to_recover)))
                 why = wait_rpc_fresh(rpc_ready_fn, room, clock=clock, log=log)

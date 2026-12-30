@@ -24,7 +24,7 @@ const ids = [...new Set((env.FLOP_RECOVER_CHANNELS || "").split(",").map((s) => 
   .filter((s) => /^0x[0-9a-f]{64}$/.test(s)))].slice(0, 8);
 const dry = env.FLOP_RECOVER_DRY === "1";
 const want = env.FLOP_RECOVER_ADDR || "";
-// Phí ưu tiên (atoms): chain nghẽn không lấy giao dịch phí ưu tiên 0 (31/12: lệnh timeout chờ hết giờ, block lấy từ ~0,011 FLOP). Có đặt thì
+// Phí ưu tiên (atoms, cho MỖI kênh trong lệnh: chain xếp theo phí chia độ nặng nên lô 2 kênh phải trả gấp đôi): chain nghẽn không lấy giao dịch phí ưu tiên 0 (31/12: lệnh timeout chờ hết giờ, block lấy từ ~0,011 FLOP). Có đặt thì
 // các kênh Open quá hạn đi CHUNG một batchTimeout (rẻ hơn, kênh nào không đủ điều kiện chain chỉ bỏ kênh đó) và phải dưới trần phí.
 const atoms = (v) => (/^[0-9]{1,24}$/.test(v || "") ? BigInt(v) : 0n);
 const tip = atoms(env.FLOP_RECOVER_TIP_ATOMS), maxFee = atoms(env.FLOP_RECOVER_MAX_FEE_ATOMS);
@@ -44,7 +44,7 @@ try {
   const at = await api.at(head);
   const block = BigInt((await api.rpc.chain.getHeader(head)).number.toString());
   const ERA = 64;                                             // ~100 s: SDK chờ 120 s nên hết giờ chờ là lệnh đã hết hiệu lực
-  const sign = async (tx) => {
+  const signWith = (n) => async (tx) => {
     const [h, next, acc] = await Promise.all([api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead()),
       api.rpc.system.accountNextIndex(pair.address), api.query.system.account(pair.address)]);
     let nonce = BigInt(next.toString());
@@ -56,10 +56,10 @@ try {
       if (old && old.method.section === "computeChannel" && ["timeout", "batchTimeout"].includes(old.method.method)) nonce = used;
     }
     const era = api.registry.createType("ExtrinsicEra", { current: h.number.toNumber(), period: ERA });
-    return tx.signAsync(pair, { nonce: nonce.toString(), blockHash: h.hash, era, tip });
+    return tx.signAsync(pair, { nonce: nonce.toString(), blockHash: h.hash, era, tip: tip * BigInt(n) });
   };
   const late = [];
-  const client = pair ? new computeChannel.ComputeChannelChainClient(new computeChannel.FlopChainSubmitter(api, pair)) : null;
+  const client = pair ? new computeChannel.ComputeChannelChainClient(new computeChannel.FlopChainSubmitter(api, pair, false, tip > 0n ? signWith(1) : undefined)) : null;
   for (const id of ids) {
     const r = { channel: id, block: block.toString() };
     try {
@@ -94,9 +94,10 @@ try {
   if (late.length) {
     try {
       const args = [late.map((r) => r.channel)];
-      const fee = BigInt((await api.tx.computeChannel.batchTimeout(...args).paymentInfo(pair.address)).partialFee.toString()) + tip;
+      const fee = BigInt((await api.tx.computeChannel.batchTimeout(...args).paymentInfo(pair.address)).partialFee.toString()) + tip * BigInt(late.length);
       if (fee > maxFee) throw new Error(`not sent: fee ${Number(fee) / 1e18} FLOP is above the limit ${Number(maxFee) / 1e18}`);
-      const res = await new computeChannel.FlopChainSubmitter(api, pair, false, sign).submit("computeChannel", "batchTimeout", args);
+      // Chờ block CHỐT: block thường còn có thể bị thay, ghi "đã hoàn" sớm thì kênh không bao giờ được thử lại.
+      const res = await new computeChannel.FlopChainSubmitter(api, pair, true, signWith(late.length)).submit("computeChannel", "batchTimeout", args);
       const back = new Map(res.events.filter((e) => /TimedOutRefunded$/.test(String(e.name ?? e.method)))
         .map((e) => [String(e.data.channelId).toLowerCase(), String(e.data.refunded)]));
       for (const r of late) out(back.has(r.channel) ? { ...r, ok: true, tx: res.txHash, refunded: back.get(r.channel), fee: fee.toString() }

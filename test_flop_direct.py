@@ -6189,7 +6189,7 @@ def test_the_two_approved_channels_go_in_one_batch_with_a_tip_and_a_fee_limit(mo
     step(st, cli, explorer={CH2: _locked(), CH: _locked()}, now=now)
     env = cli.recover_calls[0]["env"]
     assert len(cli.recover_calls) == 1 and set(env["FLOP_RECOVER_CHANNELS"].split(",")) == {CH, CH2}
-    assert env["FLOP_RECOVER_TIP_ATOMS"] == str(10 ** 17) and env["FLOP_RECOVER_MAX_FEE_ATOMS"] == str(29 * 10 ** 17)
+    assert env["FLOP_RECOVER_TIP_ATOMS"] == str(125 * 10 ** 15) and env["FLOP_RECOVER_MAX_FEE_ATOMS"] == str(29 * 10 ** 17)
     assert "FLOP_RECOVER_TIP_ATOMS" in cli.recover_calls[0]["cmd"] and "FLOP_RECOVER_MAX_FEE_ATOMS" in cli.recover_calls[0]["cmd"]
 
 
