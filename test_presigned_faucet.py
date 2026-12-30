@@ -606,6 +606,14 @@ def test_watch_sends_the_presigned_signature_when_the_queue_opens_and_retries_at
     assert c.t - NOON <= 275 and st["watch"]["nonce"] == want["nonce"]                 # xong trước lần gọi 5 phút sau
 
 
+def test_the_home_burst_sends_within_three_seconds_of_the_opening(monkeypatch):
+    """Cách chạy mặc định của máy nhà (theo đợt) canh cổng cùng nhịp 2 giây với agent GitHub."""
+    monkeypatch.delenv("FAUCET_SLOT_OFFSET_MIN", raising=False)
+    c = tf._Clock(monkeypatch, NOON)
+    _w(monkeypatch, c, {}, c.post(BUSY_EDGE), lambda t: t >= NOON + 100, mode="")
+    assert 0 <= c.sent[0][0] - (NOON + 100) <= 3
+
+
 def test_watch_follows_the_receipt_to_the_grant_then_waits_until_it_is_spent(monkeypatch):
     c, st, logs, seen = tf._Clock(monkeypatch, NOON), {}, [], []
     answers = iter([(202, {"status": "pending", "retryAfterSeconds": 10}, {}),

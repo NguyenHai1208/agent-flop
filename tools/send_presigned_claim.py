@@ -1,11 +1,11 @@
 """Gửi yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) — chạy theo lịch trên máy nhà. Không cần seed.
 
 THEO ĐỢT (mặc định, hàm run_watch với spread=0): mỗi 20 phút một đợt tới 15 lượt, bắt đầu trong :05-:10, :25-:30, :45-:50 UTC —
-so le với agent GitHub (:15/:35/:55). Chỉ gửi khi faucet báo đang nhận (xem lại mỗi 6 giây); bận thì chờ đúng giờ faucet hẹn, tối
+so le với agent GitHub (:15/:35/:55). Chỉ gửi khi faucet báo đang nhận (xem lại mỗi 2 giây); bận thì chờ đúng giờ faucet hẹn, tối
 thiểu 20 giây; được nhận thì giữ biên nhận và hỏi tới kết quả cuối; 502 thì xem ví sau 60 giây, chưa có tiền thì dùng chữ ký mới hơn.
 
 CANH HÀNG ĐỢI (FAUCET_WATCH=on): Task Scheduler gọi mỗi 5 phút, mỗi lần chạy ~4,5 phút nên gần như liên tục.
-Ví đã chi đủ kể từ lần nhận trước thì đọc cờ hàng đợi của faucet mỗi 6 giây, mở là gửi ngay, bận thì gửi lại đúng số giây
+Ví đã chi đủ kể từ lần nhận trước thì đọc cờ hàng đợi của faucet mỗi 2 giây, mở là gửi ngay, bận thì gửi lại đúng số giây
 faucet hẹn với cùng chữ ký; được nhận thì hỏi biên nhận tới kết quả cuối (cùng mã với agent: flop_agent_claim.run_step).
 Chữ ký mới chỉ có mỗi 20 phút (theo khung đã ký sẵn).
 

@@ -153,7 +153,12 @@ SPREAD_RUN_SEC = 240
 #     Không kèm hẹn -> QUEUE_NO_HINT_SEC. Hẹn ngắn hơn QUEUE_MIN_PAUSE_SEC -> dùng mức đó (nhịp ~1 s từng bị Cloudflare chặn).
 #   - Cờ đóng: không gửi gì, chỉ canh.
 #   - Không đọc được cờ: nhịp rải đều như cũ. /limits trả 429: thôi canh QUEUE_OFF_SEC.
-QUEUE_POLL_SEC = 6
+# 30/12: 6 -> 2 s để gửi sớm hơn sau khi cổng mở (đơn gửi trong 30 s đầu được nhận 5/386, sau đó 3/824). Cloudflare giữ /limits 5 s nên
+# dày hơn 2 s hầu như không thấy cổng sớm hơn. Xin theo đợt mà /limits trả 429: nghỉ QUEUE_LIMITED_SEC rồi canh chậm lại mỗi QUEUE_SLOW_POLL_SEC;
+# bị 429 lần nữa thì thôi đợt này. Không gửi đơn khi đang bị 429: đơn cũng bị chặn rồi phải nghỉ EDGE_LIMIT_WAIT.
+QUEUE_POLL_SEC = 2
+QUEUE_SLOW_POLL_SEC = 6
+QUEUE_LIMITED_SEC = 60
 QUEUE_NO_HINT_SEC = 30
 QUEUE_MIN_PAUSE_SEC = 10
 # Canh dài hơn một nhịp cron (5 phút) một chút: lượt sau đã xếp hàng sẵn khi lượt này xong, khoảng trống giữa hai lượt ~60 -> ~25 s.
@@ -725,7 +730,11 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             q["since"] = None
         elif was is False:
             q["since"] = clock()                       # vừa thấy cổng mở lại
-        if qs == 429:
+        if qs == 429 and burst:
+            q["open"] = False                          # không rõ cổng mở hay đóng, nhưng đang bị chặn thì không gửi
+            q["limited"] = q.get("limited", 0) + 1
+            q["nap"] = QUEUE_LIMITED_SEC
+        elif qs == 429:
             rec["queue_off_ts"] = int(clock()) + QUEUE_OFF_SEC
         return was, qs
 
@@ -739,14 +748,22 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         slept += nap
 
     def wait_open():
-        """Xin theo đợt: faucet đang đóng thì xem lại mỗi QUEUE_POLL_SEC tới khi mở. False = hết khung mà vẫn đóng."""
+        """Xin theo đợt: faucet đang đóng thì xem lại mỗi QUEUE_POLL_SEC tới khi mở. False = hết khung mà vẫn đóng,
+        hoặc /limits trả 429 hai lần trong đợt."""
         began = slept
-        if q["open"] is False:
+        if q["open"] is False and not q.get("limited"):
             log(f"[claim] faucet chưa nhận yêu cầu — xem lại mỗi {QUEUE_POLL_SEC}s")
         while q["open"] is False:
-            if not fits(QUEUE_POLL_SEC) or slept - began > SLOT_LEN_MIN * 60:
+            n = q.get("limited", 0)
+            if n > 1:
+                log("[claim] /limits lại trả 429 — dừng đợt này, không gửi")
                 return False
-            rest_burst(QUEUE_POLL_SEC)
+            if n and "nap" in q:
+                log(f"[claim] /limits trả 429 (hỏi quá dày) — nghỉ {QUEUE_LIMITED_SEC}s rồi xem lại mỗi {QUEUE_SLOW_POLL_SEC}s")
+            nap = q.pop("nap", QUEUE_SLOW_POLL_SEC if n else QUEUE_POLL_SEC)
+            if not fits(nap) or slept - began > SLOT_LEN_MIN * 60:
+                return False
+            rest_burst(nap)
             read_queue()
             if q["open"] is not False:
                 log("[claim] faucet đã mở — xin ngay")

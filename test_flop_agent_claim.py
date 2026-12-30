@@ -1163,11 +1163,41 @@ def test_a_closed_faucet_is_watched_inside_the_window_and_asked_when_it_opens(mo
     c, seen = _Clock(monkeypatch, SLOT0 + 30), []
     get = _queue_get(c, lambda t: t >= SLOT0 + 200, seen)
     _, out, _ = fac.run_step({}, KEY, ADDR, c.t, get, c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
-    assert SLOT0 + 200 <= c.sent[0][0] <= SLOT0 + 207 and out.endswith("burst%d" % len(c.sent))
-    assert all(5 <= b - a <= 10 for a, b in zip(seen, seen[1:]) if b < SLOT0 + 200)
+    assert SLOT0 + 200 <= c.sent[0][0] <= SLOT0 + 203 and out.endswith("burst%d" % len(c.sent))      # 30/12: xem lại mỗi 2 s
+    assert all(2 <= b - a <= 3 for a, b in zip(seen, seen[1:]) if b < SLOT0 + 200)
     c, seen = _Clock(monkeypatch, SLOT0 + 30), []
     rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _queue_get(c, lambda t: False, seen), c.post(EDGE25), sleep=c.sleep, log=lambda m: None)
     assert out == "queue-closed" and not c.sent and c.t < SLOT0 + 600 and rec["next_ts"] == SLOT0 + 1200
+
+
+def _limited_get(c, is_open, bad, seen):
+    """/limits trả 429 ở những lần đọc có số thứ tự nằm trong `bad` (lần đầu là 1)."""
+    inner = _queue_get(c, is_open, seen)
+
+    def get(url):
+        ans = inner(url)
+        return (429, None) if url.endswith("/limits") and len(seen) in bad else ans
+    return get
+
+
+def test_a_rate_limited_watch_pauses_then_polls_slower_and_never_sends_while_blocked(monkeypatch, plain):
+    c, seen, logs = _Clock(monkeypatch, SLOT0 + 10), [], []
+    get = _limited_get(c, lambda t: t >= SLOT0 + 150, {5}, seen)
+    rec, _, _ = fac.run_step({}, KEY, ADDR, c.t, get, c.post(EDGE25), sleep=c.sleep, log=logs.append)
+    gaps = [b - a for a, b in zip(seen, seen[1:]) if b < SLOT0 + 150]
+    assert gaps[4] >= fac.QUEUE_LIMITED_SEC and all(6 <= g <= 7 for g in gaps[5:]) and len(gaps) > 8
+    assert SLOT0 + 150 <= c.sent[0][0] <= SLOT0 + 157 and "queue_off_ts" not in rec
+    assert sum("429" in m for m in logs) == 1
+
+
+@pytest.mark.parametrize("opens,bad", [(9_999, {3, 6}), (0, {2, 3})])
+def test_a_second_429_from_limits_ends_the_burst_without_another_request(monkeypatch, plain, opens, bad):
+    """Lần 2: cổng đang mở, bị 429 khi đọc lại giữa hai lần gửi -> cũng không gửi thêm."""
+    c, seen = _Clock(monkeypatch, SLOT0 + 10), []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, c.t, _limited_get(c, lambda t: t >= SLOT0 + opens, bad, seen), c.post(EDGE25),
+                               sleep=c.sleep, log=lambda m: None)
+    assert out == "queue-closed" and len(seen) == max(bad) and len(c.sent) == (0 if opens else 1)
+    assert rec["next_ts"] == SLOT0 + 1200
 
 
 def test_a_faucet_that_closes_during_the_burst_gets_no_request_until_it_reopens(monkeypatch, plain):
