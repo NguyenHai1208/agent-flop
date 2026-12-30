@@ -8563,6 +8563,27 @@ console.log(JSON.stringify([await ask(7, 1200n, 10n), await ask(8, 1200n, 10n), 
     assert json.loads(r.stdout) == [False, True, False, False, True, False, False], r.stderr
 
 
+def test_turn_limit_uses_the_size_of_the_last_turn_after_a_short_warmup(tmp_path):
+    """Hai lượt đầu gửi đề ngắn: tính theo trung bình thì lượt chót (cỡ đủ) được nhận dù không kịp quyết toán."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "main.mjs").write_text("""
+const size = [50n, 350n, ...Array(20).fill(1000n)], sum = (n) => size.slice(0, n).reduce((a, b) => a + b, 0n);
+const ask = (id, n) => globalThis[Symbol.for("flop.tooLong")]({ channelId: id, session: { turnsVerified: () => n, aggregateGn: () => sum(n) } },
+  { channel: async () => ({ block: 200n, channel: { snapshotCap: 10n, currentCap: 10n, maxDuration: 1200n, authoredOpenedAt: 100n } }) });
+const out = [];
+for (let n = 0; n < 12; n++) out.push(await ask("0xa", n));
+out.push(await ask("0xa", 11), await ask("0xb", 0));          // hỏi lại cùng số lượt: không quên cỡ lượt; kênh mới: tính lại từ đầu
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+           "FLOP_SETTLE_UNTIL_MS": str(int((time.time() + 9000) * 1000))}
+    r = subprocess.run([node, str(tmp_path / "main.mjs")], env=env, capture_output=True, text=True, timeout=30)
+    # Dùng được 900 block x 10 = 9000. Sau 9 lượt đã 7400: thêm 1050 = 8450 (nhận). Sau 10 lượt 8400: thêm 1050 = 9450 (thôi).
+    assert json.loads(r.stdout) == [False] * 10 + [True, True, True, False], r.stderr
+
+
 def test_long_session_survives_a_chain_that_slows_down(tmp_path):
     """27/12: 25 lượt nhận lúc chain 2,13 s/block, sau đó chain chậm tới 2,56 -> hụt 118 block, cả phiên không được trả."""
     import subprocess
@@ -8832,6 +8853,31 @@ def test_agent_slow_rule_ignores_the_first_turn_and_can_be_off(tmp_path):
     assert L[-1]["turns"] == 2 and L[-1]["error"] is None
     L, _ = _agent_run(tmp_path, [0, 1.2, 1.2, 0])
     assert L[-1]["turns"] == 4
+
+
+def test_first_turns_send_a_short_prompt_then_the_whole_one(tmp_path):
+    # 30/12: đề 120 KB ngay lượt 1 -> miner quá giờ, 0 lượt, kẹt cọc.
+    big = "Q? " + "x" * 119000
+    (tmp_path / "p.json").write_text(json.dumps([big, "follow"]))
+    run = lambda delays, **kw: [d.get("in_chars") for d in _agent_run(
+        tmp_path, delays, prompts=str(tmp_path / "p.json"), ctx_chars=130000, **kw)[0] if d["ev"] == "turn"]
+    n = run([0, 0, 0, 0], warmup=[4000, 40000])
+    assert 4000 <= n[0] < 4400 and 40000 <= n[1] < 41500 and all(x > 119000 for x in n[2:]), n
+    # Lượt 2 chậm (quá nửa slow_max_sec): giữ cỡ đề đó, nhanh lại mới tăng. Lượt 1 gồm cả mở kênh nên không xét.
+    n = run([1.5, 1.5, 0, 0], warmup=[4000, 40000], slow_sec=2, slow_max_sec=2)
+    assert n[0] < 4400 and n[1] < 41500 and n[2] < 42500 and n[3] > 119000, n
+    assert run([0, 0]) == [len(big), run([0, 0])[1]]                              # không cấu hình: cả đề từ lượt 1
+
+
+def test_warmup_setting_reaches_the_agent(monkeypatch, tmp_path):
+    big, cfg = "x" * 120000, lambda n: json.loads((tmp_path / "home" / n / "mt.json").read_text())["warmup"]
+    fd.mt_prepare(str(tmp_path), "/work", "a", [big], 256, turns=36)
+    fd.mt_prepare(str(tmp_path), "/work", "b", ["q"], 256, turns=36)               # đề vốn đã ngắn
+    fd.mt_prepare(str(tmp_path), "/work", "c", [big], 256, turns=3)                # phiên ngắn
+    assert (cfg("a"), cfg("b"), cfg("c")) == ([4000, 40000], [], [])
+    for v, want in (("off", []), ("8000", [8000]), ("30000,3000", [3000, 30000]), ("abc", [4000, 40000])):
+        monkeypatch.setenv("FLOP_DIRECT_MT_WARMUP", v)
+        assert fd.mt_warmup(big, 36) == want
 
 
 def test_a_session_closed_early_rests_the_slow_miner(monkeypatch):

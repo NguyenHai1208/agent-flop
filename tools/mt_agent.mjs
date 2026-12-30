@@ -36,6 +36,10 @@ const minSec = Math.min(maxSec, Math.max(0, parseInt(pick("min_sec", "FLOP_MT_MI
 // phần đã chạy. Thôi khi một lượt quá slowMax giây, hoặc lượt thứ HAI quá slowSec. Lượt 1 gồm cả lúc mở kênh nên không xét.
 const slowSec = Math.max(0, parseInt(pick("slow_sec", "FLOP_MT_SLOW_SEC", "0"), 10) || 0);
 const slowMax = Math.max(slowSec, parseInt(pick("slow_max_sec", "FLOP_MT_SLOW_MAX_SEC", "0"), 10) || 0);
+// Khởi động dần: vài lượt đầu chỉ gửi phần đầu của đề (cỡ ký tự tăng dần), rồi mới gửi cả đề. 30/12: miner đang đông quá giờ
+// ngay lượt 1 với đề 120 KB -> 0 lượt, kẹt 4,97 FLOP. Có một lượt xong thì kênh mới đóng và quyết toán được. Lượt vừa rồi quá
+// slowMax/2 giây thì giữ nguyên cỡ đề, chưa tăng (lượt 1 gồm cả lúc mở kênh nên không xét).
+const warmup = (Array.isArray(cfg.warmup) ? cfg.warmup : []).map(Number).filter((n) => n >= 1000);
 const started = Date.now();
 const until = (sec) => new Promise((r) => setTimeout(r, Math.max(0, started + sec * 1000 - Date.now())));
 
@@ -116,6 +120,13 @@ function post(url, payload) {
   });
 }
 
+const PART = "\n\n[Only the first part of the material is included in this message.] Answer the main question briefly, using only what is shown above.";
+function shorten(msgs, level) {
+  const n = warmup[level];
+  if (!n || msgs[0].content.length <= n) return msgs;
+  return [{ role: msgs[0].role, content: msgs[0].content.slice(0, n) + PART }, ...msgs.slice(1)];
+}
+
 async function main() {
   if (!base || !token) {
     out({ ev: "done", turns: 0, error: "missing proxy env" });
@@ -126,6 +137,7 @@ async function main() {
   let error = null;
   let slow = 0;
   let early = false;
+  let level = 0;                                    // cỡ đề đang dùng: warmup[level], hết danh sách = cả đề
   for (let i = 0; i < turns; i++) {
     if (i > 0) await until((minSec * i) / turns);
     if (i > 0 && (Date.now() - started) / 1000 > maxSec) {
@@ -136,7 +148,7 @@ async function main() {
       const extra = prompts.length > i ? `\n\nAlso address: ${prompts[i].slice(0, 600)}` : "";
       history.push({ role: "user", content: FOLLOW[(i - 1) % FOLLOW.length] + extra });
     }
-    const msgs = trim(history);
+    const msgs = shorten(trim(history), level);
     const inChars = msgs.reduce((n, m) => n + m.content.length, 0);
     const t0 = Date.now();
     let res, body;
@@ -171,6 +183,7 @@ async function main() {
     ok += 1;
     out({ ev: "turn", i: i + 1, in_chars: inChars, out_chars: text.length, secs,
           prompt_tokens: usage?.prompt_tokens ?? null, completion_tokens: usage?.completion_tokens ?? null });
+    if (level < warmup.length && (i === 0 || slowMax === 0 || secs <= slowMax / 2)) level += 1;
     if (slowSec > 0 && i > 0 && secs > slowSec) slow += 1;
     if (slowSec > 0 && i > 0 && i + 1 < turns && (secs > slowMax || slow >= 2)) {
       out({ ev: "stop", reason: `slow miner: turn ${i + 1} took ${secs}s, closing to get the finished work paid` });

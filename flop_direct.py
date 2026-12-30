@@ -1984,8 +1984,14 @@ if (UNTIL > 0) {
   };
   // Trước mỗi lượt: SDK chỉ xét hạn của offer (3600 block ở phần lớn miner cọc rẻ), nhưng phiên này chỉ chờ được tới UNTIL.
   // Thêm một lượt (cỡ trung bình các lượt trước, dư 1/20) mà không kịp quyết toán thì thôi nhận lượt.
+  // Lượt vừa rồi lớn hơn trung bình thì tính theo nó: các lượt khởi động dần (đề ngắn) kéo trung bình xuống.
+  let seen = ["", 0n, 0n, 0n];                                                 // [kênh, số lượt, Gn, Gn lượt vừa rồi] ở lần xét trước
   globalThis[Symbol.for("flop.tooLong")] = async (live, rt) => {
     const turns = BigInt(live.session.turnsVerified()), gn = live.session.aggregateGn();
+    const id = String(live.channelId);
+    if (seen[0] !== id) seen = [id, 0n, 0n, 0n];
+    if (turns > seen[1]) seen = [id, turns, gn, (gn - seen[2]) / (turns - seen[1])];
+    const last = seen[3];
     const { block, channel: c } = await globalThis[Symbol.for("flop.settleRead")](() => rt.channel(live.channelId));
     // 27/12: 5DZeN15z chạy 25 lượt lúc chain 2,13 s/block, trong lúc chờ chain chậm dần tới 2,56 -> hụt ~118 block, miner không
     // được trả. Tính chain chậm hơn mức vừa đo SLOW lần: bớt 2-3 lượt, đổi lại phiên dài không mất trắng.
@@ -2002,7 +2008,8 @@ if (UNTIL > 0) {
     // ví: chốt trễ sau khi đủ điều kiện p50 63, p80 190, p90 330 block; riêng 5CcavRqX p50 305.
     const spare = c.maxDuration * 3n / 10n < 300n ? c.maxDuration * 3n / 10n : 300n;
     if (open > c.maxDuration - spare) open = c.maxDuration - spare;
-    return gn + (gn * 21n) / (turns * 20n) > cap * open;
+    const next = last > gn / turns ? last : gn / turns;
+    return gn + (next * 21n) / 20n > cap * open;
   };
   globalThis[Symbol.for("flop.settleNote")] = async (gn, cap, elapsed, blockMs) => {
     const short = cap > 0n && gn > cap * elapsed;
@@ -4347,6 +4354,23 @@ def mt_slow_sec() -> int:
     return _int_env("FLOP_DIRECT_MT_SLOW_SEC", 150, 0, 900)
 
 
+MT_WARMUP_CHARS = (4000, 40000)    # cỡ đề của lượt 1, lượt 2; từ lượt 3 gửi cả đề
+MT_WARMUP_MIN_TURNS = 8            # phiên ngắn hơn chừng này thì không khởi động dần (mất quá nhiều việc)
+
+
+def mt_warmup(prompt: str, turns: int) -> list:
+    """FLOP_DIRECT_MT_WARMUP ("4000,40000" mặc định; off = tắt): cỡ đề (ký tự) của các lượt đầu. 30/12: đề 120 KB ngay lượt 1 làm
+    miner đang đông quá giờ -> 0 lượt, không có gì để quyết toán, kẹt 4,97 FLOP. [] = gửi cả đề từ lượt 1."""
+    v = _env("FLOP_DIRECT_MT_WARMUP").lower()
+    if v in ("off", "0", "false", "no") or turns < MT_WARMUP_MIN_TURNS:
+        return []
+    try:
+        sizes = [int(x) for x in v.split(",")] if v else list(MT_WARMUP_CHARS)
+    except ValueError:
+        sizes = list(MT_WARMUP_CHARS)
+    return [n for n in sorted(sizes) if 1000 <= n < len(prompt)][:4]
+
+
 def mt_turn_ms() -> int:
     """Agent giả chờ một lượt tối đa chừng này: SDK chờ miner + 30 s + kết nối lại miner + chờ block chốt trước khi ký
     + xin lại offer hết hạn (tổng <= 900 s, trần của agent giả). Bỏ lượt đầu sớm hơn SDK là bỏ kênh vừa cọc."""
@@ -4429,6 +4453,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
               "min_sec": mt_min_sec(stop_sec),
               "ctx_chars": int(_env("FLOP_DIRECT_MT_CTX_CHARS") or 16000), "prompts": f"{cli_dir}/{pf}",
               "keep_turns": mt_keep_turns(), "slow_sec": mt_slow_sec(),
+              "warmup": mt_warmup(str(prompts[0]) if prompts else "", turns or mt_turns()),
               "slow_max_sec": max(MT_SLOW_MAX_SEC, mt_slow_sec()) if mt_slow_sec() else 0,
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
               # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
