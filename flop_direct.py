@@ -1917,6 +1917,11 @@ if (UNTIL > 0) {
   const GRACE = 300000, SLOW = 1.12;
   let near = false;
   globalThis[Symbol.for("flop.settleLimit")] = (sdk) => (Date.now() < UNTIL + (near ? GRACE : 0) ? Infinity : sdk - Math.floor(slept / 1000));
+  // Chờ miner quyết toán sau lệnh đóng: SDK chờ 600 vòng (mỗi vòng 1 s + một lần đọc chain) nên có thể quá giờ của phiên, CLI bị ngắt và
+  // bot ghi "không rõ kết quả" (giữ miner lại, báo động) dù biết rõ kênh. Phiên bị ngắt ở UNTIL + 600 s: thôi chờ trước đó 2 phút.
+  globalThis[Symbol.for("flop.closeLate")] = (attempt) => {
+    if (attempt > 0 && Date.now() >= UNTIL + 480000) throw new Error("the miner's settlement did not finalize before the session limit");
+  };
   globalThis[Symbol.for("flop.settleRead")] = async (read, extra = 0) => {
     for (let bad = 0; ; bad++) {
       let timer;
@@ -2400,7 +2405,7 @@ export async function load(url, context, nextLoad) {
     src = src.replace(HS, (_, a, limit, body, test) => a + 'globalThis[Symbol.for("flop.settleLimit")](' + limit + ")"
       + body.replace(read, () => 'await globalThis[Symbol.for("flop.settleView")](() => this.rt.channel(live.channelId), gn)') + 'await globalThis[Symbol.for("flop.settleNote")](gn, cap, elapsed, this.rt.blockMs);\\n            ' + test);
     // Sau khi miner nhận lệnh đóng: đọc chain lỗi thì đọc lại (tối đa 9 phút nữa) chứ không ghi "kết quả không rõ".
-    src = src.replace(/(async closedAtFinality\\([\\s\\S]{0,200}?)await this\\.rt\\.channel\\(live\\.channelId\\)/, (_, a) => a + safe(540000));
+    src = src.replace(/(async closedAtFinality\\([\\s\\S]{0,200}?)await this\\.rt\\.channel\\(live\\.channelId\\)/, (_, a) => a + '(globalThis[Symbol.for("flop.closeLate")](attempt), ' + safe(540000) + ")");
     // Kênh không nhận thêm lượt được nữa: SDK đóng kênh ngay trong lượt hỏi rồi đòi mở kênh MỚI (vượt ngân sách một kênh).
     // Báo cho agent con dừng, để CLI đóng kênh này như bình thường.
     if (HP.test(src) && HN.test(src)) {
@@ -5693,6 +5698,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return (escrow_by_offer() and not cfg.get("escrow_all") and avail() is not None
                 and over_cap(st, now, max(avail(), Decimal("0.000001"))))
 
+    def below_min_turns(m) -> bool:
+        """Miner chắc chắn không chạy nổi FLOP_DIRECT_MIN_SESSION_TURNS lượt trong giờ còn lại (chưa biết phần chia -> False)."""
+        need = min_session_turns()
+        n = turns_fit({k: v for k, v in mstate(m).items() if k != "offer_dur"}, now, _long_session_sec(m)) if need else None
+        return n is not None and n < need
+
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
         st = mstate(m)
@@ -5736,6 +5747,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 _slow_logged.add(_mkey(m["miner"]))
                 if _is_preferred(m["miner"], prefer_miners()):         # chỉ in miner nhóm ưu tiên, khỏi ngập log
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}…: {ft}")
+            return "few_turns"
+        # Không cách nào tới mức lượt tối thiểu của phiên: loại TRƯỚC khi xin offer (offer đã ký mà bỏ vẫn chiếm chỗ của miner). Bỏ
+        # hạn offer cũ ra ngoài: miner đổi hạn offer giữa các lần ký (5Ci8KZWN: 1200 rồi 3600 block).
+        if below_min_turns(m):
             return "few_turns"
         if stable_select_on():
             ex = _stab_score(m)["excl"]
@@ -5948,7 +5963,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if escrow_by_offer():
         mins = [mstate(m)["offer_min"] for m in miners if offer_min_known(mstate(m), now)]     # chỉ giá trong 24 giờ
         if any(now - int(om[1] or 0) <= OVER_CAP_SEC for om in mins):
-            low = max(min(Decimal(str(om[0])) for om in mins), turns_deposit(g))
+            low = max(min(Decimal(str(om[0])) for om in mins), turns_deposit(g, None, max(mt_turns(), min_session_turns())))
             if avail() is not None and avail() < low:
                 return done("low_balance", reason=low_reason(low))
     own_on = own_select_on()
@@ -6792,6 +6807,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 + ("" if room else " (sắp hết giờ của lượt)"))
         return ok
 
+    if min_session_turns():
+        pool = [m for m in rr if in_long(m)] if long_only() else rr
+        log(f"[direct] chỉ mở phiên từ {min_session_turns()} lượt: {sum(not below_min_turns(m) for m in pool)}/{len(pool)} miner đủ sức")
     try:
         while out["opened"] + len(flights) < cfg["per_run"] and (
                 tried < len(miners) * cfg["per_run"] + watch["extra"] or can_watch()):

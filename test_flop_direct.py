@@ -8812,14 +8812,83 @@ def test_fast_miner_gets_a_long_session_and_others_keep_ten_turns(monkeypatch):
 
 def test_a_session_below_the_minimum_turns_is_not_opened(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "60")
-    r, s, seen, times, logs = _long_run(monkeypatch, share=14500)              # 0,46 FLOP chỉ trả 14 lượt
+    r, s, seen, times, logs = _long_run(monkeypatch, share=110000, turn_s=100)  # đủ công suất nhưng chậm: chỉ kịp 21 lượt
     assert s is None and not seen and r["outcome"] != "opened"
-    assert any("chỉ chạy được 14 lượt, cần ít nhất 60" in x and "chưa mở kênh" in x for x in logs), logs
+    assert any("chỉ chạy được 21 lượt, cần ít nhất 60" in x and "chưa mở kênh" in x for x in logs), logs
     monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "30")
     r, s, *_ = _long_run(monkeypatch)                                            # 36 lượt: đủ
     assert r["outcome"] == "opened" and s["env"]["FLOP_MT_TURNS"] == "36"
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     assert "FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '60' }}" in yml
+
+
+def test_miners_that_never_reach_the_minimum_are_not_asked_for_an_offer(monkeypatch):
+    """31/12: 30/70 miner của nhóm không đủ sức 60 lượt mà bot vẫn xin offer rồi bỏ: offer đã ký vẫn chiếm chỗ của miner."""
+    monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", "60")
+    asked = []
+    def run(share, offer_dur=3600, on="156"):
+        asked.clear()
+        _live_turn_env(monkeypatch)
+        for k, v in {"MT_MIN_TURNS": "10", "ESCROW_BY_OFFER": "on", "MAX_FLOP": "5", "MT_TURNS_MAX": on}.items():
+            monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+        logs, st = [], {fd.KEY: {"miners": {fd._mkey(MINER): {**_long_st(share), "offer_dur": [offer_dur, NOW]}}}}
+        r = step(st, LaunchCLI(channels=(CH,), turns=60), prompts=["Q?"], log=logs.append,
+                 request_offer_fn=lambda *a, **k: asked.append(a) or [_long_offer(turns=1024, dur=3600)])
+        return r, logs
+    r, logs = run(20000)
+    assert not asked and r["outcome"] != "opened" and any("0/1 miner đủ sức" in x for x in logs), logs
+    r, logs = run(110000, offer_dur=1200)                                         # hạn offer cũ ngắn không loại oan
+    assert asked and any("1/1 miner đủ sức" in x for x in logs), (r, logs)
+
+
+def test_a_wallet_that_cannot_fund_the_minimum_stops_at_once(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "1")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
+    asked = []
+    for turns, want in (("0", True), ("60", False)):                              # khả dụng 1,5 FLOP; 60 lượt cần 1,92
+        asked.clear()
+        monkeypatch.setenv("FLOP_DIRECT_MIN_SESSION_TURNS", turns)
+        g = {"miners": {fd._mkey(MINER): {"offer_min": [0.1, NOW - 60]}}}
+        r, _, s, _ = _fund_run(monkeypatch, 10 ** 17, g, balance_fn=lambda a: 3.5, request_offer_fn=lambda *a: asked.append(a))
+        assert bool(asked) is want, (turns, r)
+        assert want or (r["outcome"] == "low_balance" and s is None and "1.92" in r["reason"]), r
+
+
+@pytest.mark.parametrize("left_ms,want", [(None, 600), (600_000, 600), (-480_000, 0), (-479_000, None)])
+def test_waiting_for_the_miner_to_settle_ends_before_the_session_is_killed(tmp_path, left_ms, want):
+    """Mã SDK thật của closedAtFinality: phiên bị ngắt ở UNTIL + 600 s thì mất cả kết quả; phải thôi chờ trước đó."""
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text(_FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """    async closedAtFinality(live, pauses, windowCapped = false) {
+        for (let attempt = 0; attempt <= pauses; attempt++) {
+            const { channel } = await this.rt.channel(live.channelId);
+            if (channel?.state === "Closed")
+                return true;
+            await this.rt.pause();
+        }
+        return false;
+    }
+    async settleAllowed(live) {""", 1), encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { LongSession } from "./long-session.js";
+const real = Date.now; let add = 0, n = 0; Date.now = () => real() + add;
+const s = new LongSession();
+s.cfg = { turnTimeoutSeconds: 60 };
+s.rt = { channel: async () => ({ block: 1n, channel: { state: "Open" } }), pause: async () => { n += 1; add += 1000; } };
+const ok = await s.closedAtFinality({}, 599).catch((e) => e.message);
+console.log(JSON.stringify([ok, n]));
+""", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}", "FLOP_TURN_TIMEOUT_MS": "300000"}
+    if left_ms is not None:
+        env["FLOP_SETTLE_UNTIL_MS"] = str(int(time.time() * 1000) + left_ms)
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert p.returncode == 0, p.stderr
+    ok, n = json.loads(p.stdout)
+    if want == 600:
+        assert ok is False and n == 600
+    else:
+        assert "did not finalize before the session limit" in ok and 1 <= n <= 3        # luôn đọc chain ít nhất một lần
 
 
 def _agent_run(tmp_path, delays, **cfg):
