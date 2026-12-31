@@ -821,9 +821,10 @@ def min_miner_fee_ceiling() -> float:
 # giữ chỗ cho ví (miner đếm offer chưa dùng vào số chỗ) -> không gửi giao dịch nào khi chỗ đã bị lấy.
 # Hỏi song song từng nhóm SLOT_WATCH_BATCH miner theo thứ tự ưu tiên, dừng khi đủ offer cho số phiên còn mở được (offer
 # đã ký mà không dùng vẫn chiếm chỗ của miner tới khi hết hạn).
-# 24/12: nhiều ví cùng tranh chỗ trống, và miner hết chỗ tự hẹn "retry_after_seconds": 3 -> hỏi mỗi 5 s thay vì 15 s.
+# 24/12: nhiều ví cùng tranh chỗ trống, và miner hết chỗ tự hẹn "retry_after_seconds": 3 -> hỏi dày hơn 15 s.
 # Miner TẠM DỪNG thì vẫn 15 s: hỏi dày hơn vô ích.
-SLOT_WATCH_EVERY = 5
+# 31/12: chỗ vừa trống bị ví khác lấy sau 13-22 giây (trung vị) -> hỏi mỗi 3 giây (đúng nhịp miner tự hẹn).
+SLOT_WATCH_EVERY = 3
 SLOT_WATCH_PAUSED_EVERY = 15
 SLOT_WATCH_UNREADY_EVERY = 30       # miner nhóm nhiều lượt báo chưa ready, trong giờ chờ nhóm
 # 31/12: miner chỉ cần rớt mạng / trả lời lạ MỘT lần lúc canh là bị nghỉ 15 phút; cả nhóm rụng dần, canh dừng ở 171-304/480 giây.
@@ -833,6 +834,7 @@ SLOT_WATCH_MISS_EVERY = 15
 UNREAD_WHY = "không đọc được session-offers"
 SLOT_WATCH_N = 12
 SLOT_WATCH_BATCH = 4
+WARM_CHECK_SEC = 60                 # lúc canh: kiểm RPC + phí chain lại mỗi chừng này giây, mở phiên khỏi kiểm lại
 SLOT_WATCH_TIMEOUT = 8
 BUSY_WHY = "miner hết chỗ nhận phiên"
 PAUSED_WHY = "miner đang tạm dừng"
@@ -3754,9 +3756,19 @@ def cheap_fast_cost(st: dict, net, now: int, limit) -> float:
 
 
 GN_PER_PROMPT_BYTE = 12.1           # Gn chain tính cho mỗi byte đề (22/12: ~1,45 triệu Gn cho lượt 120 KB)
+# Model nhỏ tốn ít việc hơn mỗi lượt. Tính bằng measuredGn của SDK 0.20.0 (đề 120 KB ~ 33 400 token): 14B 1,46 triệu Gn (đo thật
+# 1,45), 4B 0,61 triệu. Trước 31/12 mọi miner đều tính như 14B nên miner 4B bị ước thiếu hơn một nửa số lượt.
+MODEL_GN_PER_BYTE = {"qwen/qwen3-4b": 5.1}
+HASH_GN_PER_BYTE = {"0xf2a08aee12ffc0695999ece482a09fc85dd3d6abed479ea7445533f42cc4da21": 5.1}      # qwen3-4b trên chain
 BLOCK_SEC_EST = 1.7                 # giây/block đo thật 22/12 (chain ghi 1 giây)
 CLOSE_UNKNOWN_SEC = 2400            # chưa biết phần chia: coi như phải chờ hết mức một phiên chờ được
 CLOSE_BUCKET_SEC = 120              # chênh dưới chừng này coi như bằng nhau -> giữ thứ tự nhanh / nấc ổn định
+
+
+def gn_per_byte(st: dict) -> float:
+    """Gn chain tính cho mỗi byte đề ở miner này (`gnb`, đặt đầu lượt theo model); mặc định như 14B."""
+    v = (st or {}).get("gnb")
+    return float(v) if isinstance(v, (int, float)) and v > 0 else GN_PER_PROMPT_BYTE
 
 
 def channel_share(st: dict, now: int) -> int:
@@ -3772,7 +3784,7 @@ def close_sec_est(st: dict, net, now: int) -> float:
     quyết toán (tổng Gn / phần chia mỗi kênh)."""
     n, share = mt_turns(), channel_share(st, now)
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
-    settle = n * size * GN_PER_PROMPT_BYTE / share * BLOCK_SEC_EST if share else CLOSE_UNKNOWN_SEC
+    settle = n * size * gn_per_byte(st) / share * BLOCK_SEC_EST if share else CLOSE_UNKNOWN_SEC
     t, _ = turn_sec_est(st, net, now)
     return max(settle, n * (120.0 if t is None else t))
 
@@ -3802,7 +3814,7 @@ def turns_fit(st: dict, now: int, session_sec: int = 0, block_sec: float = FEW_T
     if isinstance(od, list) and len(od) == 2 and int(od[0] or 0) > 0 and now - int(od[1] or 0) <= CHAIN_CAPS_KEEP_SEC:
         blocks = min(blocks, int(od[0]) - min(CLOSE_SPARE_BLOCKS, int(od[0]) * 3 // 10))
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
-    return max(0, int(share * blocks / (size * GN_PER_PROMPT_BYTE) - 0.05))
+    return max(0, int(share * blocks / (size * gn_per_byte(st)) - 0.05))
 
 
 def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
@@ -3819,7 +3831,8 @@ def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
     if not (price.is_finite() and price > 0):
         price = TURN_GN_PRICE
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
-    need = (turns or mt_turns()) * size * Decimal(str(GN_PER_PROMPT_BYTE)) * price * FUND_MARGIN
+    gnb = HASH_GN_PER_BYTE.get(str(model_hash or "").lower(), GN_PER_PROMPT_BYTE)
+    need = (turns or mt_turns()) * size * Decimal(str(gnb)) * price * FUND_MARGIN
     return need.quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
@@ -5102,7 +5115,7 @@ def _apply_pending_recover(g: dict, ms: dict, results: dict, now: int, log, aler
 def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, prompt: str = None,
              prompts=None, book_fn=None, deny=(), deadline=None, runner=None, alert=None, log=print,
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
-             indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
+             indexer_url=None, own_channels_fn=None, checkpoint=None, checkpoint_disk=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, rpc_pick_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
              tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
@@ -5660,6 +5673,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     def mstate(m):
         return ms.setdefault(_mkey(m["miner"]), {})
+
+    for m in miners:                                 # model khác cỡ tốn việc khác nhau mỗi lượt (turns_fit)
+        gnb = MODEL_GN_PER_BYTE.get(str(m.get("model") or "").lower())
+        if gnb:
+            mstate(m)["gnb"] = gnb
 
 
     if forget_channels(g, ms, now=now, fetch_channel=fetch_channel, log=log):
@@ -6370,14 +6388,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         for m in rr[:10]))
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
-    def save():
+    def save(fn=None):
         """Đẩy trạng thái hiện tại cho caller lưu (checkpoint). Lỗi lưu không được làm hỏng lượt."""
         g["miners"] = ms
         state[KEY] = g
-        if checkpoint is None:
+        fn = fn or checkpoint
+        if fn is None:
             return
         try:
-            checkpoint()
+            fn()
         except Exception as e:
             log(f"[direct] ⚠️ không lưu được mốc phiên ({type(e).__name__}: {str(e)[:80]})")
 
@@ -6656,6 +6675,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "break"
         if refused and not has_ch and rpc_moves < 1 and any(x in low for x in _RPC_DOWN_MARKERS) and repick_rpc(True):
             rpc_moves += 1
+            warm["ok_at"] = None
             release_fee()
             st.update(wait_until=now + 180, wait_why=BUSY_WHY)      # miner không lỗi: để vòng canh hỏi lại ngay trong lượt
             last = ("rpc_down", msg)
@@ -6692,6 +6712,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     "không tính lỗi cho miner")
             if stale_opens < 2:
                 rpc_checked = rpc_ready_fn is None
+                warm["ok_at"] = None
                 log(head + ", kiểm lại RPC rồi thử tiếp")
                 return "continue"
             g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc finalized head stale")
@@ -6846,6 +6867,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
     watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}, "miss": {}}
+    warm = {"keys": False, "at": None, "ok_at": None}                  # các bước làm trước trong lúc canh (warm_up)
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
     def fit(x) -> bool:
@@ -6951,11 +6973,57 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 got.append(x)
         return got
 
+    def load_keystore():
+        """Nạp khoá ví vào keystore tạm của lượt -> ("", "") | ("error" | "mismatch", chi tiết). Hỏng thì xoá sạch, lần sau nạp lại."""
+        nonlocal work, password, ks
+        work = tempfile.mkdtemp(prefix="flop-direct-")
+        try:
+            password = secrets.token_hex(24)
+            actions_mask(password)
+            base, ks = cli_command(work, [SECRET_ENV, PASSWORD_ENV], name=f"flop-direct-{secrets.token_hex(6)}")
+            rc, so, se = runner(base + ["--output", "agent", "keys", "import", "--secret-env", SECRET_ENV,
+                                        "--out", ks, "--password-env", PASSWORD_ENV, "--type", "ed25519"],
+                                {SECRET_ENV: "0x" + fg._raw_priv(wkey).hex(), PASSWORD_ENV: password}, 120)
+            imported = last_json(so) or {}
+            if rc == 0 and imported.get("address"):
+                if fg.same_account(imported["address"], addr):
+                    return "", ""
+                bad = ("mismatch", "")
+            else:
+                bad = ("error", str((last_json(se) or {}).get("code") or rc))
+        except BaseException:
+            shutil.rmtree(work, ignore_errors=True)
+            work = password = ks = None
+            raise
+        shutil.rmtree(work, ignore_errors=True)
+        work = password = ks = None
+        return bad
+
+    def warm_up():
+        """Trong lúc canh: làm trước các bước không phụ thuộc miner (nạp keystore, kiểm RPC + phí chain) để có chỗ là mở ngay. Hỏng
+        thì không kết luận gì ở đây: lúc mở phiên sẽ làm lại từ đầu và báo lỗi như thường."""
+        if work is None and not warm["keys"]:
+            warm["keys"] = True
+            try:
+                load_keystore()
+            except Exception as e:
+                log(f"[direct] nạp khoá sẵn lỗi ({type(e).__name__}) — sẽ nạp lại lúc mở phiên")
+        if rpc_checked or (warm["at"] is not None and clock() - warm["at"] < WARM_CHECK_SEC):
+            return
+        warm.update(at=clock(), ok_at=None)
+        try:
+            fm = fee_mult_fn() if fee_mult_fn is not None else None
+            if not rpc_ready_fn() and (fm is None or fm <= (max_fee_multiplier() or 50)):
+                warm["ok_at"] = clock()
+        except Exception:
+            pass
+
     def watch_round(busy):
         """Một vòng canh: chờ rồi hỏi lại các miner `busy` (và miner full_long()); miner ký thì thả ra cho vòng chính mở phiên."""
         full = {_mkey(x["miner"]) for x in full_long()}
         busy = busy + full_long()
         t0 = clock()
+        warm_up()
         _sleep(SLOT_WATCH_EVERY)
         # Mốc theo watch["spent"]: vòng này rơi vào giây spent + SLOT_WATCH_EVERY của đợt canh.
         eps = {str(x["endpoint"]).rstrip("/"): x for x in busy
@@ -7513,7 +7581,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if not multiturn_on() and sess_timeout > cfg["timeout"]:
                     continue                          # offer thời hạn dài: miner khác có thể vừa
                 break
-            repick_rpc()                              # RPC chọn đầu lượt có thể đã hỏng trong lúc chờ miner có chỗ
+            if repick_rpc():                          # RPC chọn đầu lượt có thể đã hỏng trong lúc chờ miner có chỗ
+                warm["ok_at"] = None                  # sang RPC khác: kết quả kiểm lúc canh không còn dùng được
+            if not rpc_checked and warm["ok_at"] is not None and clock() - warm["ok_at"] <= WARM_CHECK_SEC + SLOT_WATCH_EVERY * 5:
+                rpc_checked = True                    # vừa kiểm xong trong lúc canh
             if not rpc_checked:
                 rpc_checked = True
                 room = rpc_lag_wait_sec()
@@ -7544,21 +7615,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             last = ("fee_high", f"hệ số phí chain {fm:.1f}x > trần {ceil}x — chờ phí hạ")
                             log(f"[direct] {last[1]}; nghỉ chung {FEE_HIGH_BACKOFF_SEC // 60} phút")
                             break
-            # Keystore tạm: nạp MỘT lần cho cả lượt.
+            # Keystore tạm: nạp MỘT lần cho cả lượt (thường đã nạp sẵn trong lúc canh chỗ).
             if work is None:
-                work = tempfile.mkdtemp(prefix="flop-direct-")
-                password = secrets.token_hex(24)
-                actions_mask(password)
-                base, ks = cli_command(work, [SECRET_ENV, PASSWORD_ENV], name=f"flop-direct-{secrets.token_hex(6)}")
-                rc, so, se = runner(base + ["--output", "agent", "keys", "import", "--secret-env", SECRET_ENV,
-                                            "--out", ks, "--password-env", PASSWORD_ENV, "--type", "ed25519"],
-                                    {SECRET_ENV: "0x" + fg._raw_priv(wkey).hex(), PASSWORD_ENV: password}, 120)
-                imported = last_json(so) or {}
-                if rc != 0 or not imported.get("address"):
+                bad, detail = load_keystore()
+                if bad == "error":
                     g.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="keys import")
-                    last = ("error", f"keys import thất bại ({(last_json(se) or {}).get('code') or rc})")
+                    last = ("error", f"keys import thất bại ({detail})")
                     break
-                if not fg.same_account(imported["address"], addr):
+                if bad == "mismatch":
                     g.update(wait_until=now + UNSUPPORTED_BACKOFF_SEC, wait_why="keystore address mismatch")
                     alert("⛔ FLOP direct: CLI nạp khoá ra địa chỉ KHÁC ví agent — dừng mua trực tiếp 24h, kiểm phiên bản CLI.")
                     last = ("refused", "keystore không ra đúng địa chỉ ví agent")
@@ -7671,9 +7735,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 ctx["prompt_done"] = True
                 fl = _Flight(sess_runner, cmd, env_run, sess_timeout, ctx, g["attempt"])
                 g["attempt"] = [f.att for f in flights] + [fl.att]
-                save()
+                # Xuống ĐĨA trước khi CLI chạy; bản KV (~1 giây qua mạng) ghi ngay sau đó, vẫn trước lúc CLI kịp ký mở kênh.
+                save(checkpoint_disk)
                 fl.start()
                 flights.append(fl)
+                if checkpoint_disk is not None:
+                    save()
                 log(f"[direct] mở song song phiên {len(flights)}/{n_par} với miner {m['miner'][:8]}… (escrow {max_flop})")
                 if len(flights) < n_par and out["opened"] + len(flights) < cfg["per_run"]:
                     _stagger(nonce_fn, addr, pre_nonce, clock)      # tx mở kênh kế tiếp dùng nonce mới

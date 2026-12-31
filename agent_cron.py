@@ -6460,6 +6460,9 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             # Trước MỖI phiên (mốc phiên đang chạy + trần ngày) và sau mỗi phiên (kênh mới): xuống state.json VÀ KV.
             # Job bị giết giữa phiên thì cache có thể không kịp lưu — bản KV vẫn còn mốc để lượt sau đối soát.
             direct_kv_persist(state, private_key)            # trước: bước này tăng `rev` của bản sẽ lưu
+            checkpoint_disk()
+
+        def checkpoint_disk():
             save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
 
         _mid_claim = {"at": time.time()}
@@ -6518,7 +6521,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             price_fn=price, miner_cap_fn=miner_cap, balance_fn=balance,
             indexer_url=explorer, own_channels_fn=own_channels,
             deny=direct_deny_list(PROACTIVE_DENY_DIDS),
-            deadline=direct_deadline(), alert=_telegram_send, checkpoint=checkpoint,
+            deadline=direct_deadline(), alert=_telegram_send, checkpoint=checkpoint, checkpoint_disk=checkpoint_disk,
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, rpc_pick_fn=rpc_repick if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
