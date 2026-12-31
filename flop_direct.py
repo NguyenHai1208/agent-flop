@@ -2353,9 +2353,15 @@ if (TRIES > 0) {
   // fetch của Node tự cắt khi chờ header quá 300 s: im lặng 10 phút thì phải nới, hạn thật vẫn là turnTimeoutMs của SDK.
   if (SILENT > 300000) {
     try {
-      const key = Symbol.for("undici.globalDispatcher.1");
-      if (!globalThis[key]) await realFetch("data:,");
-      globalThis[key] = new globalThis[key].constructor({ headersTimeout: SILENT + 60000, bodyTimeout: SILENT + 60000 });
+      // Node 26 (image CLI): fetch dùng dispatcher .2, còn .1 chỉ là lớp bọc quanh nó cho bản undici cũ (31/12: bản đầu dựng nhầm lớp bọc nên lỗi).
+      const [k1, k2] = [1, 2].map((n) => Symbol.for("undici.globalDispatcher." + n));
+      if (!globalThis[k1] && !globalThis[k2]) await realFetch("data:,");
+      const old = globalThis[k2] ?? globalThis[k1], Wrap = globalThis[k1]?.constructor;
+      const next = new old.constructor({ headersTimeout: SILENT + 60000, bodyTimeout: SILENT + 60000 });
+      const first = !Wrap || Wrap === old.constructor ? next : new Wrap(next);
+      if (globalThis[k2]) globalThis[k2] = next;
+      if (globalThis[k1]) globalThis[k1] = first;
+      say("fetch chờ im lặng tới " + SILENT / 1000 + " s");
     } catch (e) { say("không nới được hạn chờ của fetch (" + (e?.message ?? e) + ")"); }
   }
 }

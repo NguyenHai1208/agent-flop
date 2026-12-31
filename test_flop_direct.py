@@ -7669,6 +7669,26 @@ def test_retry_table_agreed_with_the_owner(tmp_path, exported):
     assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported and "miner đã cho vào kênh sau 5 lần" in p.stderr
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_the_hook_lets_fetch_wait_through_ten_silent_minutes(tmp_path, wrapped):
+    """31/12: Node 26 của image CLI bọc dispatcher .1 quanh .2; bản đầu dựng nhầm lớp bọc nên không nới được, lượt vẫn đứt ở 300 s."""
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "pre.mjs").write_text("""const k = (n) => Symbol.for("undici.globalDispatcher." + n);
+globalThis.Agent = class { constructor(o) { this.o = o; } dispatch() {} };
+globalThis.Wrap = class { constructor(d) { if (typeof d?.dispatch !== "function") throw new Error("must implement dispatch"); this.d = d; } };
+const a = new Agent({});
+if (process.env.WRAPPED === "1") { globalThis[k(2)] = a; globalThis[k(1)] = new Wrap(a); } else globalThis[k(1)] = a;""")
+    (tmp_path / "main.mjs").write_text("""const [a, b] = [1, 2].map((n) => globalThis[Symbol.for("undici.globalDispatcher." + n)]);
+console.log(JSON.stringify([a.constructor === Wrap, (a.d ?? a).o.headersTimeout, b?.o.headersTimeout ?? null, b ? a.d === b : null]));""")
+    p = subprocess.run([n, f"--import={tmp_path / 'pre.mjs'}", f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.mjs"], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": "6", "FLOP_TURN_SILENT_MS": "600000", "WRAPPED": str(int(wrapped))})
+    assert p.returncode == 0 and "không nới được" not in p.stderr and "fetch chờ im lặng tới 600 s" in p.stderr, p.stderr
+    assert json.loads(p.stdout) == ([True, 660000, 660000, True] if wrapped else [False, 660000, None, None])
+
+
 def test_the_hook_asks_the_miner_again_to_admit_an_open_channel(tmp_path):
     import subprocess
     n = _node()
