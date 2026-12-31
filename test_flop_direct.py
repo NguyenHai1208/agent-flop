@@ -6603,6 +6603,23 @@ def test_chain_caps_skip_uncalibrated_and_full_miners(monkeypatch, three_miners)
     assert any("kín chỗ trên chain (12 kênh" in x and M2[:8] in x for x in logs)
 
 
+def test_opening_time_is_not_counted_as_miner_speed(monkeypatch):
+    """31/12: lượt 1 gồm cả mở kênh và chờ block chốt; phiên một lượt ghi 221 s/lượt làm miner bị coi là chậm và bị loại 3 ngày."""
+    _mt_env(monkeypatch)
+    for secs, want in (([221], None), ([246, 40, 50], 45.0), ([60, 200, 210], 205.0)):
+        cli = LaunchCLI(turns=len(secs))
+
+        def runner(cmd, env, t):
+            rc, so, se = cli(cmd, env, t)
+            if "launch" not in cmd:
+                return rc, so, se
+            L = [{"mt": 1, "ev": "turn", "i": i + 1, "completion_tokens": 9, "secs": x} for i, x in enumerate(secs)]
+            return rc, "\n".join(map(json.dumps, L + [{"mt": 1, "ev": "done", "turns": len(secs), "error": None}])), se
+        st = {}
+        assert step(st, runner, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"])["outcome"] == "opened"
+        assert mst(st).get("turn_s") == want and bool(fd.slow_why(mst(st), NOW)) is (want == 205.0)
+
+
 def test_slow_block_rules(monkeypatch):
     s = {}
     fd.note_turn_speed(s, [40], NOW, failed=True)
@@ -7628,7 +7645,7 @@ for (const [k, done, answers, step, blocks] of [["later", 7, many(busy), 1000], 
   ["mixed", 7, ["502 x", ...many(busy)], 1000], ["other429", 7, many("429 {}"), 1000], ["free", 7, [busy, busy, "ok"], 1000],
   ["temp", 0, many("502 x"), 1000], ["backend", 0, [...Array(6).fill('500 {"error":"backend down"}'), "ok"], 1000],
   ["late", 0, [late, "ok"], 250000], ["late2", 0, [late, late, "ok"], 250000], ["late7", 7, [late, "ok"], 250000],
-  ["late7x2", 7, [late, late, "ok"], 250000], ["cf7x2", 7, ["524 <html>", late], 100000], ["busylate", 7, [busy, late, late], 1000],
+  ["late7x2", 7, [late, late, "ok"], 250000], ["cf7x2", 7, ["524 <html>", late], 100000], ["busylate", 7, [busy, late, late], 1000], ["latebusy", 7, [late, ...many(busy)], 1000],
   ["latetemp", 7, [late, ...many("502 x")], 1000], ["cf", 0, ["524 <html>", "ok"], 100000], ["cf2", 0, ["524 <html>", "524 <html>", "ok"], 100000],
   ["ending", 7, [late, "ok"], 250000, 640], ["endbusy", 7, many(busy), 1000, 700]]) {
   const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done; t.turnTimeoutMs = 300000;
@@ -7680,7 +7697,9 @@ def test_retry_table_agreed_with_the_owner(tmp_path, exported):
     assert r["cf"][:3] == ["q", 2, 1] and r["cf2"][:2] == ["Error ", 2]
     assert all(r[k][4] == 600 and r[k][5] == 300000 for k in ("late", "temp", "first"))          # im lặng: 10 phút; trả lại mức của SDK
     # Kênh sắp hết hạn: không gửi lại, không chờ thêm; bận thì đóng kênh lấy tiền các lượt đã xong.
-    assert r["ending"][:2] == ["Error ", 1] and r["ending"][4] == 300 and r["endbusy"][0] == r["later"][0] and r["endbusy"][3] < 380
+    # Quá giờ một lần rồi bận mãi, hay hết giờ phiên nên không gửi lại được: vẫn quyết toán các lượt đã xong.
+    assert r["latebusy"][0] == r["later"][0] and r["latebusy"][1] >= 18 and ("miner timed out" in r["latebusy"][6]) == exported
+    assert r["ending"][:2] == [keep if exported else "Error ", 1] and r["ending"][4] == 300 and r["endbusy"][0] == r["later"][0] and r["endbusy"][3] < 380
     assert r["in"] == ["vào", 6, 75] and r["never"][0] == "ERR" and r["never"][1] == 33 and r["never"][2] == 480 and r["wrong"][:2] == ["ERR", 1]
     assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported and "miner đã cho vào kênh sau 5 lần" in p.stderr
 
@@ -9192,7 +9211,7 @@ def test_warmup_setting_reaches_the_agent(monkeypatch, tmp_path):
 def test_a_session_closed_early_rests_the_slow_miner(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
-    secs, reasons = [30, 40, 218.4], ["slow miner: turn 3 took 218.4s, closing to get the finished work paid", "time 1200s"]
+    secs, reasons = [400, 20, 218.4], ["slow miner: turn 3 took 218.4s, closing to get the finished work paid", "time 1200s"]
     for why in reasons:
         cli = LaunchCLI(turns=3)
 

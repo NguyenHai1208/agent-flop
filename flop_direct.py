@@ -2315,8 +2315,9 @@ if (TRIES > 0) {
               || now - t0 > TURN_MAX || now + 60000 > until();
             if (!again || frames > 0 || opts.signal?.aborted || spent) {
               // 31/12 (chủ ví chốt): quá giờ HAI lần mà đã có lượt xong thì cũng đóng kênh trả miner: mất cọc nhưng faucet tính là đã chi; trước đây
-              // cọc khoá ~2 giờ, lấy lại tốn ~1,5 FLOP phí. Miner từ chối đóng thì SDK bỏ kênh như cũ.
-              if (!clean || lates === 1 || served === 0 || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
+              // cọc khoá ~2 giờ, lấy lại tốn ~1,5 FLOP phí. Miner từ chối đóng thì SDK bỏ kênh như cũ. Quá giờ một lần rồi báo bận tới hết hạn,
+              // hay phiên không còn giờ để gửi lại, cũng đóng: trước đây bỏ kênh, mất cả các lượt đã xong.
+              if (!clean || served === 0 || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
               this.servedTurns = served;
               say("miner " + (lates ? "quá giờ " + lates + " lần" : "bận GPU") + ", " + Math.round((now - t0) / 1000) + " s ở lượt " + (served + 1)
                 + " — đóng kênh, quyết toán " + served + " lượt đã xong");
@@ -5520,7 +5521,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             except Exception as e:
                 why = f"không kiểm được RPC ({type(e).__name__})"
         if why:
-            log(f"[direct] chưa lấy lại escrow {len(to_recover)} kênh — RPC chưa sẵn sàng để ký ({why})")
+            sends = recover_send_on() or any(str(c).lower() in only for c in to_recover)
+            log(f"[direct] chưa {'lấy lại escrow' if sends else 'kiểm được hạn lấy cọc của'} {len(to_recover)} kênh — RPC chưa sẵn sàng"
+                f"{' để ký' if sends else '; tự lấy cọc đang tắt, không gửi gì'} ({why})")
         else:
             results = recover_channels(to_recover[:8], wkey=wkey, addr=addr, network=network, runner=runner, log=log, only=only)
             _apply_pending_recover(g, ms, results, now, log, alert)
@@ -6406,7 +6409,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     own_note(ms, m["miner"], False, now)
                     rec["own_noted"] = True
             if res.get("multiturn"):
-                note_turn_speed(st, res.get("turn_secs") or [], now,
+                # Lượt 1 gồm cả mở kênh và chờ block chốt (31/12: phiên một lượt ghi 221 s/lượt làm miner bị loại 3 ngày): không tính vào tốc độ.
+                note_turn_speed(st, (res.get("turn_secs") or [])[1:], now,
                                 failed=bool(res.get("late_stop")) or bool(res.get("turn_error")) and any(x in str(res.get("turn_error")).lower()
                                                                            for x in SLOW_FAIL_ERRORS))
             g["pending"] = g["pending"] + [rec]
@@ -6429,7 +6433,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     # Trung bình cả phiên có thể vẫn dưới mức "chậm" (nhiều lượt nhanh, một lượt 218 s) nên phải cho nghỉ riêng. Giờ
                     # THỰC lúc dừng, không phải `now` (giờ bắt đầu lượt).
                     st.update(wait_until=now + max(0, int(clock() - t0)) + SLOW_STOP_REST_SEC, wait_why="slow turns")
-                    log(f"[direct] đóng kênh sớm vì miner {m['miner'][:8]}… chậm ({max(res.get('turn_secs') or [0])} s/lượt lâu nhất) — "
+                    log(f"[direct] đóng kênh sớm vì miner {m['miner'][:8]}… chậm ({max((res.get('turn_secs') or [])[1:] or [0])} s/lượt lâu nhất) — "
                         f"nghỉ miner này {SLOW_STOP_REST_SEC // 3600}h")
                 if res.get("late_stop"):
                     # Đã đóng kênh để trả các lượt xong, nhưng miner quá giờ hai lần liền: vẫn nghỉ miner và cả cụm như khi bỏ kênh.
