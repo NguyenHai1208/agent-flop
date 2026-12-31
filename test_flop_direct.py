@@ -604,6 +604,7 @@ def test_fixed_escrow_at_or_above_the_offer_minimum_is_used(monkeypatch):
 
 
 def test_offer_lookup_failure_backs_off_briefly():
+    fd.OFFER_STATUS.clear()                # trạng thái chung của tiến trình: test chạy trước có thể để lại lý do khác
     def boom(miner, mh):
         raise RuntimeError("explorer down")
     cli, st = CLI(), {}
@@ -7664,6 +7665,76 @@ for (const [k, bad, msg] of [["in", 5, "https://m/session/open \\u2192 503 {}"],
 }
 console.log(JSON.stringify(out));
 """
+
+
+_FAKE_PEER = """import { fetchMinerSessionInfo, u8aEq, modelIdentityHash } from "./info.js";
+let nonce = 0;
+export async function channelSessionAuth(endpoint, channelId, expected, fetchImpl) {
+    const probe = await fetchImpl(`${endpoint}/session/info`, {});
+    const challenge = probe.headers.get("x-flop-session-challenge");
+    const headers = (method, path, body) => ({ "x-flop-channel": channelId, "x-flop-nonce": String(++nonce), "x-flop-challenge": challenge, "x-sig": path + body });
+    const info = await fetchMinerSessionInfo(endpoint, headers("GET", "/session/info", ""), undefined, fetchImpl);
+    if (info.minerAddress !== expected.minerAddress)
+        throw new Error("channel info no longer matches the proven miner identity");
+    return headers;
+}
+"""
+
+_REAUTH_MAIN = """import http from "node:http";
+import { channelSessionAuth } from "./peer-info.js";
+const real = setTimeout; globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 1000 && ms <= 90000 ? 1 : ms, ...a);
+let m, log; const srv = http.createServer((q, s) => { let b = ""; q.on("data", (x) => b += x); q.on("end", () => {
+  const h = q.headers, info = q.url === "/session/info", no = () => { if (!info) log.push(401); s.writeHead(401, { "x-flop-session-challenge": m.code }).end("{}"); };
+  if (!info && m.down > 0) { m.down--; log.push(502); return s.writeHead(502).end(); }
+  if (h["x-flop-challenge"] !== m.code || m.seen.has(h["x-flop-nonce"]) || m.forgot || h["x-sig"] !== q.url + b) return no();
+  m.seen.add(h["x-flop-nonce"]);
+  if (info) return s.end(JSON.stringify({ minerAddress: m.name, enclaveKey: "k", modelIdentity: "i" }));
+  if (m.drop > 0) { m.drop--; log.push("drop"); return q.socket.destroy(); }
+  log.push(200); s.end("{}"); }); });
+await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+const url = `http://127.0.0.1:${srv.address().port}`, out = {};
+for (const [k, change] of Object.entries({ same: {}, code: { code: "b".repeat(64) }, restart: { code: "c".repeat(64), down: 4 }, lost: { drop: 1 },
+  forgot: { code: "d".repeat(64), forgot: true }, other: { code: "e".repeat(64), name: "X" } })) for (const op of ["ack", "turn", "checkpoint", "close"]) {
+  m = { code: "a".repeat(64), seen: new Set(), name: "M", down: 0, drop: 0 }; log = [];
+  const sign = await channelSessionAuth(url, "0x" + k + op, { minerAddress: "M", enclaveKey: "k", modelIdentity: "i" }, (u, i) => fetch(u, i));
+  Object.assign(m, change); let r;
+  try { r = (await fetch(`${url}/session/${op}`, { method: "POST", body: "{}", headers: sign("POST", "/session/" + op, "{}") })).status; } catch { r = "ERR"; }
+  out[k + "/" + op] = [r, log];
+}
+srv.closeAllConnections(); srv.close();
+console.log(JSON.stringify(out));
+"""
+
+
+def test_a_session_survives_a_miner_that_changes_its_session_code(tmp_path):
+    """31/12: kênh 0x5c696269 chạy tốt 15 lượt rồi /session/ack trả 401 và SDK bỏ cả kênh (cọc 3,87)."""
+    import subprocess
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "peer-info.js").write_text(_FAKE_PEER)
+    (tmp_path / "info.js").write_text("""export const u8aEq = (a, b) => a === b, modelIdentityHash = (x) => x;
+export async function fetchMinerSessionInfo(url, headers, signal, fetchImpl) {
+  const r = await fetchImpl(url + "/session/info", { headers, signal });
+  if (!r.ok) throw new Error("miner /session/info \\u2192 " + r.status);
+  return r.json();
+}""")
+    (tmp_path / "main.js").write_text(_REAUTH_MAIN)
+
+    def run(tries):
+        p = subprocess.run([_node(), f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": tries, "FLOP_TURN_TIMEOUT_MS": "300000"})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout), p.stderr
+    r, err = run("6")
+    for op in ("ack", "turn", "checkpoint", "close"):
+        assert r["same/" + op] == [200, [200]] and r["code/" + op] == [200, [401, 200]]
+        assert r["forgot/" + op] == [401, [401]] and r["other/" + op] == [401, [401]]            # quên kênh / đổi danh tính: dừng như cũ
+    for op in ("ack", "checkpoint"):
+        assert r["restart/" + op] == [200, [502] * 4 + [401, 200]] and r["lost/" + op] == [200, ["drop", 200]]
+    assert r["lost/close"] == ["ERR", ["drop"]]                                                   # có thể đang settle: không gửi lại
+    assert "đã ký lại, phiên chạy tiếp" in err
+    r, err = run("0")
+    assert r["code/ack"] == [401, [401]] and "xin lại mã phiên" not in err                        # tắt gửi lại: SDK nguyên bản
 
 
 @pytest.mark.parametrize("exported", [True, False])

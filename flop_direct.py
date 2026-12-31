@@ -2250,22 +2250,62 @@ if (TRIES > 0) {
   const codeOf = (e) => String(e?.cause?.code || e?.code || "");
   const NOT_SENT = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/;   // chưa gửi được byte nào
   const DROPPED = /^(ECONNRESET|EPIPE|UND_ERR_SOCKET)$/;
-  const PATHS = /\\/session\\/(info-proof|info|open|ack|checkpoint|close)$/;
+  const PATHS = /\\/session\\/(info-proof|info|open|ack|checkpoint|close|turn)$/;
   const realFetch = globalThis.fetch;
+  // Yêu cầu tới miner ký kèm mã (challenge) của tiến trình miner và số dùng một lần. SDK chỉ lấy mã lúc vào kênh: 31/12 kênh 0x5c696269
+  // chạy tốt 15 lượt thì /session/ack trả 401 (miner đổi mã, vd. khởi động lại) và SDK bỏ cả kênh. 401 = bị chặn ở cổng, chưa xử lý gì: lấy
+  // mã mới, đối chiếu lại danh tính miner, ký lại rồi gửi đúng yêu cầu đó. Gửi lại vì lỗi khác cũng ký mới (số cũ có thể đã bị dùng).
+  const AUTH = new Map(), AUTH_WAIT = [0, 3000, 10000, 20000, 40000];
+  globalThis[Symbol.for("flop.auth")] = (sign, renew) => {
+    AUTH.set(sign("GET", "/session/info", "")["x-flop-channel"], { sign, renew, busy: null });
+    return sign;
+  };
+  const resign = (auth, path, init) => {
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(auth.sign(init.method ?? "GET", path, init.body ?? ""))) headers.set(k, v);
+    return { ...init, headers };
+  };
+  const send = async (input, init, what, path, auth) => {
+    let res = await realFetch(input, init);
+    for (let i = 0; res.status === 401 && i < AUTH_WAIT.length; i++) {
+      if (AUTH_WAIT[i]) await new Promise((r) => setTimeout(r, AUTH_WAIT[i]));
+      if (init.signal?.aborted || (what !== "close" && Date.now() + 60000 > until())) break;
+      try {
+        await (auth.busy ??= auth.renew().finally(() => { auth.busy = null; }));
+      } catch (e) {
+        const msg = String(e?.message ?? e);
+        say("miner từ chối chữ ký ở /session/" + what + " (401), chưa xin lại được mã: " + msg.replace(/https?:\\/\\/[^/ ]+/g, "").slice(0, 120));
+        if (/no longer matches/.test(msg)) break;
+        continue;
+      }
+      const next = await realFetch(input, resign(auth, path, init));
+      await res.body?.cancel().catch(() => {});
+      res = next;
+      if (res.status !== 401) say("miner đổi mã phiên (401 ở /session/" + what + ") — đã ký lại, phiên chạy tiếp");
+    }
+    return res;
+  };
   globalThis.fetch = async (input, init) => {
     let path = "";
     try { path = new URL(typeof input === "string" ? input : input.url ?? String(input)).pathname; } catch { /* không phải URL miner */ }
     const what = PATHS.exec(path)?.[1];
     if (!what || (init?.body != null && typeof init.body !== "string")) return realFetch(input, init);
+    const auth = init?.headers && AUTH.get(new Headers(init.headers).get("x-flop-channel"));
+    const own = auth && !(what === "info");       // /session/info có chữ ký là chính bước xin lại mã
+    const signed = what === "turn" ? "/session/turn" : path;
+    if (what === "turn") return own ? send(input, init, what, signed, auth) : realFetch(input, init);
+    // ack / checkpoint hỏng cũng làm mất cả kênh như lượt hỏi: thử lại như lỗi tạm của lượt hỏi.
+    const long = own && (what === "ack" || what === "checkpoint"), most = long ? TRIES : FAST, began = Date.now();
     for (let i = 0; ; i++) {
       let res, err;
-      try { res = await realFetch(input, init); } catch (e) { err = e; }
+      const req = own && i > 0 ? resign(auth, signed, init) : init;
+      try { res = own ? await send(input, req, what, signed, auth) : await realFetch(input, req); } catch (e) { err = e; }
       // close đứt giữa chừng: miner có thể ĐANG settle, SDK tự chờ kết quả trên chain — chỉ gửi lại khi chắc chắn chưa gửi.
       const again = err ? NOT_SENT.test(codeOf(err)) || (what !== "close" && DROPPED.test(codeOf(err)))
         : [502, 503, 504].includes(res.status);
-      if (again && i < FAST && !init?.signal?.aborted) {
-        say("miner lỗi ở /session/" + what + " (" + (err ? codeOf(err) : "HTTP " + res.status) + ") — kết nối lại " + (i + 1) + "/" + FAST);
-        await pause(i);
+      if (again && i < most && !init?.signal?.aborted && (!long || (Date.now() - began < WINDOW && Date.now() + 60000 < until()))) {
+        say("miner lỗi ở /session/" + what + " (" + (err ? codeOf(err) : "HTTP " + res.status) + ") — kết nối lại " + (i + 1) + "/" + most);
+        await (long ? new Promise((r) => setTimeout(r, TEMP_WAIT[Math.min(i, TEMP_WAIT.length - 1)])) : pause(i));
         if (!init?.signal?.aborted) { await res?.body?.cancel().catch(() => {}); continue; }
       }
       if (err) throw err;
@@ -2413,6 +2453,9 @@ const OW = Number(String(process.env.FLOP_OFFER_WAIT_MS || "").replace(/[^0-9]/g
 const HW = /requested = await this\\.rt\\.requestOffer\\(\\);/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
 const HC = /await (this\\.rt\\.connect\\(channelId, key, info, \\(frame\\) => this\\.frame\\(frame\\)\\))/;
+// Mã phiên của miner: cho phép xin lại khi miner trả 401 (flop.auth ở hook chính).
+const HX = /const challenge = (?=probe\\.headers\\.get\\("x-flop-session-challenge"\\);)/;
+const HY = /(channel info no longer matches the proven miner identity"\\);\\s*)return headers;/;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
@@ -2511,6 +2554,22 @@ export async function load(url, context, nextLoad) {
   if (R && HC.test(src)) {
     src = src.replace(HC, 'await globalThis[Symbol.for("flop.admit")](() => $1, opened.maxDuration)');
     process.stderr.write("[miner-retry] xin vào kênh bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (R && HX.test(src) && HY.test(src)) {
+    src = src.replace(HX, "let challenge = ").replace(HY, (_, a) => a + `if (typeof headers === "function") globalThis[Symbol.for("flop.auth")]?.(headers, async () => {
+        const again = await fetchImpl(endpoint.replace(/\\\\/$/, "") + "/session/info", { signal: AbortSignal.timeout(20000), redirect: "error", credentials: "omit" });
+        const fresh = again.headers.get("x-flop-session-challenge");
+        await again.body?.cancel();
+        if (again.status !== 401 || !/^[0-9a-f]{64}$/.test(fresh ?? "")) throw new Error("miner has no channel authentication challenge");
+        challenge = fresh;
+        const now = await fetchMinerSessionInfo(endpoint, headers("GET", "/session/info", ""), AbortSignal.timeout(20000), fetchImpl);
+        if (now.minerAddress !== expected.minerAddress || !u8aEq(now.enclaveKey, expected.enclaveKey) || !now.modelIdentity
+            || !u8aEq(modelIdentityHash(now.modelIdentity), modelIdentityHash(expected.modelIdentity)))
+            throw new Error("channel info no longer matches the proven miner identity");
+    });
+    return headers;`);
+    process.stderr.write("[miner-retry] xin lại mã phiên bật trong " + where + "\\n");
     hit = true;
   }
   if (R && HT.test(src)) {
