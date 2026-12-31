@@ -7233,6 +7233,18 @@ def test_without_a_reserve_the_deposit_still_leaves_the_open_fee(monkeypatch):
             assert bal - float(r["escrow"]) - 1.3665 > 0.01, r
 
 
+@pytest.mark.parametrize("bal,opens", [(4.05, True), (3.98, False)])
+def test_the_reserve_keeps_the_refund_fee_in_the_wallet(monkeypatch, bal, opens):
+    """31/12 (chủ ví): mở phiên tiếp nhưng ví phải còn 1,6 FLOP để trả phí hoàn cọc kênh 0x57fd2419 (cọc 1 + phí mở 1,4 + chừa 1,61)."""
+    for k, v in {"FEE_RESERVE": "1.61", "FEE_PER_SESSION": "1.2", "OPEN_PRIORITY_FLOP": "0.2"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    g = {"miners": {fd._mkey(MINER): {"offer_min": [1, NOW - 60]}}}
+    r, _, s, _ = _fund_run(monkeypatch, 10 ** 18, g, balance_fn=lambda a: bal)
+    assert bool(s) is opens, r
+    if s:
+        assert bal - float(r["escrow"]) - 1.3665 >= 1.6, r
+
+
 def test_second_miner_list_continues_the_first(monkeypatch):
     """31/12: FLOP_DIRECT_MINERS_MORE nối tiếp danh sách chính, mục trùng giữ bản đầu; không có danh sách chính thì không dùng."""
     monkeypatch.setenv("FLOP_DIRECT_MINERS", f"{MINER} https://a.example qwen/qwen3-14b")
