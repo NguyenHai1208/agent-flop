@@ -561,7 +561,7 @@ jobs:
           # 17/12: MỘT kênh nhiều lượt nối tiếp ngữ cảnh (flop launch --pay wallet + tools/mt_agent.mjs) thay cho
           # `session run` một lượt. off = như cũ. Dừng mở lượt mới sau MT_MAX_SEC giây (ngắn = ít gặp WS đứt giữa kênh).
           FLOP_DIRECT_MULTITURN: ${{ vars.FLOP_DIRECT_MULTITURN || 'on' }}
-          FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '7' }}
+          FLOP_DIRECT_MT_TURNS: ${{ vars.FLOP_DIRECT_MT_TURNS || '10' }}
           # 25/12: miner mà chain kịp quyết toán đủ 36 lượt thì chạy phiên dài tới 36 lượt (20-36 tuỳ tốc độ, giờ còn lại, cọc
           # vẫn không quá FLOP_DIRECT_MAX_FLOP); miner khác chạy MT_TURNS lượt, hoặc nhiều hơn khi cọc họ đòi đã trả đủ. '0' = tắt.
           # 30/12 (chủ ví): 36 -> 156 (= số lượt 5 FLOP trả được). Miner chỉ vừa sức ~36-60 lượt vẫn chạy, cọc theo đúng số lượt đó; miner kịp
@@ -574,9 +574,10 @@ jobs:
           # Danh bạ miner công khai của cộng đồng, đọc mỗi 6 giờ cùng lúc dò miner (chỉ lấy endpoint, vẫn tự kiểm). 'off' = tắt.
           FLOP_DIRECT_DIRECTORY_URL: ${{ vars.FLOP_DIRECT_DIRECTORY_URL || 'https://hayesfloptribe.com' }}
           # 23/12: chỉ mở kênh với miner chia đủ công suất để quyết toán ít nhất chừng này lượt (0 = tắt). 24/12: 8 -> 10 theo chủ ví.
-          FLOP_DIRECT_MT_MIN_TURNS: ${{ vars.FLOP_DIRECT_MT_MIN_TURNS || '7' }}
-          # 31/12, theo yêu cầu: chỉ mở kênh khi phiên chạy được từ chừng này lượt (0 = tắt). 31/12 15:35 (chủ ví): 60 -> 7, cùng hai mức 10 ở trên.
-          FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '7' }}
+          FLOP_DIRECT_MT_MIN_TURNS: ${{ vars.FLOP_DIRECT_MT_MIN_TURNS || '10' }}
+          # 31/12, theo yêu cầu: chỉ mở kênh khi phiên chạy được từ chừng này lượt (0 = tắt). 31/12 (chủ ví): 60 -> 7 -> 30. MT_TURNS và MT_MIN_TURNS giữ 10: đặt MT_TURNS
+          # bằng mức này thì miner chậm cũng được tính là đủ lượt, mức tối thiểu mất tác dụng.
+          FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '30' }}
           FLOP_DIRECT_MT_MAX_SEC: ${{ vars.FLOP_DIRECT_MT_MAX_SEC || '1200' }}
           # Phiên kéo dài ít nhất chừng này giây rồi mới đóng kênh, các lượt giãn đều trong khoảng đó (0 = tắt).
           FLOP_DIRECT_MT_MIN_SEC: ${{ vars.FLOP_DIRECT_MT_MIN_SEC || '900' }}
