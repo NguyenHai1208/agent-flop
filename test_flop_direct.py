@@ -7594,10 +7594,13 @@ _BUSY_MAIN = """import { HttpSessionTransport } from "./transport-http.js";
 const real = setTimeout; let now = 0; Date.now = () => now;       // mỗi lần nghỉ / mỗi lần gửi đẩy đồng hồ giả
 globalThis.setTimeout = (f, ms, ...a) => { now += ms; return real(f, 1, ...a); };
 const out = {}, busy = '429 {"error":"gpu_busy","code":"turn_queue_timeout"}';
-for (const [k, done, answers] of [["later", 7, Array(99).fill(busy)], ["first", 0, Array(99).fill(busy)],
-  ["mixed", 7, ["502 x", ...Array(99).fill(busy)]], ["other429", 7, Array(99).fill("429 {}")], ["free", 7, [busy, busy, "ok"]]]) {
+const late = '500 {"error":"TimeoutError: session inference deadline exceeded"}';
+for (const [k, done, answers, step] of [["later", 7, Array(99).fill(busy)], ["first", 0, Array(99).fill(busy)],
+  ["mixed", 7, ["502 x", ...Array(99).fill(busy)]], ["other429", 7, Array(99).fill("429 {}")], ["free", 7, [busy, busy, "ok"]],
+  ["late", 0, [late, "ok"], 250000], ["late2", 0, [late, late, "ok"], 100000], ["late7", 7, [late, "ok"], 250000],
+  ["late9", 0, [late, "ok"], 400000]]) {
   const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done;
-  const serve = t.answers.shift.bind(t.answers); t.answers.shift = () => { now += 100000; return serve(); };
+  const serve = t.answers.shift.bind(t.answers); t.answers.shift = () => { now += step ?? 100000; return serve(); };
   const t0 = now; let r;
   try { r = await t.serveTurn("q"); } catch (e) { r = e.name + " " + (e.reason ?? "").slice(0, 28); }
   out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 100000)];
@@ -7625,6 +7628,9 @@ def test_busy_miner_keeps_the_finished_turns(tmp_path, exported):
     assert r["first"][0] == "Error " and r["first"][1] == 4                            # lượt đầu: chờ lâu hơn
     assert r["mixed"][0] == "Error " and r["other429"][0] == "Error "                  # không chắc miner chưa chạy: như cũ
     assert r["free"] == ["q", 3, 8, 3]
+    # Miner quá giờ (~250 s, đã quá hạn gửi lại thường): lượt ĐẦU được gửi lại đúng một lần; lượt sau hoặc quá trễ thì như cũ.
+    assert r["late"][:3] == ["q", 2, 1] and r["late2"][:2] == ["Error ", 2]
+    assert r["late7"][:2] == ["Error ", 1] and r["late9"][:2] == ["Error ", 1]
     assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported
 
 

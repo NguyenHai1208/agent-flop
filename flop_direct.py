@@ -2275,11 +2275,14 @@ if (TRIES > 0) {
   // giả dừng, CLI đóng kênh và quyết toán các lượt đã xong (trước đây bỏ cả kênh: 7 lượt, cọc 1 FLOP). Lượt đầu: chờ lâu hơn.
   const BUSY_FIRST = Number(process.env.FLOP_MINER_BUSY_FIRST_MS) || 0;
   const BUSY = /\\/session\\/turn \\u2192 429 .*(gpu_busy|turn_queue_timeout)/;
+  // 31/12: miner báo "inference deadline exceeded" sau ~250 s, tức là SAU hạn gửi lại 240 s, nên lượt đầu hỏng là bỏ kênh ngay mà chưa
+  // hề gửi lại (2/2 lần, kẹt 4,97 và 3,9 FLOP). Lượt ĐẦU: cho gửi lại đúng một lần, trong cùng hạn chờ thêm của "GPU bận".
+  const LATE = /\\/session\\/turn \\u2192 500 .*deadline exceeded/;
   globalThis[Symbol.for("flop.minerRetry")] = (Transport, Rejected) => {
     const serve = Transport.prototype.serveTurn;
     Transport.prototype.serveTurn = async function (input) {
       const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame;
-      let frames = 0, clean = true;            // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
+      let frames = 0, late = 0, clean = true;  // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
       opts.onFrame = (f) => { frames += 1; return onFrame?.(f); };
       try {
         for (let i = 0; ; i++) {
@@ -2292,8 +2295,9 @@ if (TRIES > 0) {
             const again = NOT_SENT.test(code) || DROPPED.test(code) || e?.name === "MinerTurnError"
               || /\\/session\\/turn \\u2192 (429|500|502|503|504) /.test(msg);
             const busy = BUSY.test(msg), first = served === 0;
+            const slow = first && LATE.test(msg);
             clean = clean && busy;
-            const spent = Date.now() - t0 > WINDOW + (busy && first ? BUSY_FIRST : 0);
+            const spent = Date.now() - t0 > WINDOW + ((busy || slow) && first ? BUSY_FIRST : 0) || (slow && ++late > 1);
             if (!again || frames > 0 || (i >= TRIES && !busy) || opts.signal?.aborted || spent) {
               if (!busy || !clean || first || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
               this.servedTurns = served;
