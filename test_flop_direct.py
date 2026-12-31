@@ -9707,3 +9707,38 @@ def test_workflow_watches_longer_and_uses_the_4b_group():
     assert "vars.FLOP_DIRECT_SLOT_WATCH_SEC || '900'" in wf and len(group) == len(set(group)) == 79
     for p in "5ENY3o7z 5FRcmDSR 5EPVdF3N 5DAaBrmJ 5GeJutPf 5Ea1Nk1J 5FjF2JMo 5EnKaXL9".split():
         assert p in group and re.search(rf"\b{p}\w+ https://\S+ qwen/qwen3-4b", pool), p
+
+
+def _floor_run(monkeypatch, floor, ask, cap="5", **kw):
+    for k, v in {"MULTITURN": "on", "ESCROW_BY_OFFER": "on", "MAX_FLOP": cap, "MT_TURNS": "10", "MT_MIN_TURNS": "10",
+                 "LONG_PROMPT_BYTES": "20000", "MIN_DEPOSIT_FLOP": floor}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    st, cli, logs = {}, LaunchCLI(channels=(CH,), turns=10), []
+    r = step(st, cli, offers=[offer(min_escrow=ask)], prompts=["Q?"], log=logs.append, **kw)
+    s = cli.sessions()
+    return r, st, (s[0] if s else None), logs
+
+
+def test_every_session_deposits_enough_for_the_next_faucet_claim(monkeypatch):
+    """31/12: hai phiên cọc 0.25 chỉ trả miner 0.2125 mỗi phiên, trong khi faucet đòi 0.425 từ lần cấp trước."""
+    r, st, s, logs = _floor_run(monkeypatch, "0.5", 25 * 10 ** 16)
+    assert r["escrow"] == "0.5" and s["env"]["FLOP_OPEN_ATOMS"] == "500000000000000000"
+    assert float(st[fd.KEY]["day"]["escrow"]) == 0.5 and any("dưới mức cọc sàn — đặt 0.5 FLOP" in x for x in logs), logs
+    import flop_agent_claim as fc
+    assert Decimal("0.5") * Decimal("0.85") >= Decimal(str(fc.DEFAULT_MIN_REFILL_SPEND))
+    r, _, s, _ = _floor_run(monkeypatch, "0.5", 2 * 10 ** 18)                       # miner đòi nhiều hơn: giữ đúng mức họ đòi
+    assert r["escrow"] == "2" and "FLOP_OPEN_ATOMS" not in s["env"]
+    r, _, s, _ = _floor_run(monkeypatch, "0", 25 * 10 ** 16)                        # tắt: như cũ
+    assert r["escrow"] == "0.25"
+    assert _floor_run(monkeypatch, "0.5", 25 * 10 ** 16, cap="0.4")[2] is None      # trần thấp hơn sàn: không mở
+    for bad in ("abc", "nan", "-1", "inf", ""):
+        monkeypatch.setenv("FLOP_DIRECT_MIN_DEPOSIT_FLOP", bad)
+        assert fd.min_deposit_flop() == 0
+    assert "FLOP_DIRECT_MIN_DEPOSIT_FLOP || '0.5' }}" in open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+
+
+def test_a_wallet_short_of_the_deposit_floor_opens_nothing(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "1.61")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1.4")
+    assert _floor_run(monkeypatch, "0.5", 25 * 10 ** 16, balance_fn=lambda a: Decimal("3.4"))[2] is None
+    assert _floor_run(monkeypatch, "0.5", 25 * 10 ** 16, balance_fn=lambda a: Decimal("3.6"))[2] is not None

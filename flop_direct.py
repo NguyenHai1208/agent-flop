@@ -3817,6 +3817,16 @@ def turns_fit(st: dict, now: int, session_sec: int = 0, block_sec: float = FEW_T
     return max(0, int(share * blocks / (size * gn_per_byte(st)) - 0.05))
 
 
+def min_deposit_flop() -> Decimal:
+    """FLOP_DIRECT_MIN_DEPOSIT_FLOP (0 = tắt): cọc ít nhất chừng này cho mỗi phiên dù miner đòi ít hơn. Faucet chỉ cấp tiếp khi đã trả miner
+    >= 0.425 FLOP từ lần cấp trước, miner nhận 85% cọc -> 0.5. 31/12: hai phiên cọc 0.25 mất hai lần phí mở mới đủ một lần xin."""
+    try:
+        v = Decimal(_env("FLOP_DIRECT_MIN_DEPOSIT_FLOP") or 0)
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
+    return v if v.is_finite() and v > 0 else Decimal(0)
+
+
 def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
     """Cọc tối thiểu (FLOP) để trả đủ `turns` lượt (0 = mt_turns()); 0 = không áp (FLOP_DIRECT_MT_MIN_TURNS tắt). SDK ngừng nhận lượt khi cọc còn
     lại không đủ một lượt nữa: 24/12 5EUSknVn đòi cọc 0,1 nên chỉ chạy 3/10 lượt mà vẫn tốn phí mở như phiên đủ lượt."""
@@ -3833,7 +3843,7 @@ def turns_deposit(g: dict, model_hash=None, turns: int = 0) -> Decimal:
     size = _int_env("FLOP_DIRECT_LONG_PROMPT_BYTES", 0, 0, 200000) or 20000
     gnb = HASH_GN_PER_BYTE.get(str(model_hash or "").lower(), GN_PER_PROMPT_BYTE)
     need = (turns or mt_turns()) * size * Decimal(str(gnb)) * price * FUND_MARGIN
-    return need.quantize(Decimal("0.01"), rounding=ROUND_UP)
+    return max(need.quantize(Decimal("0.01"), rounding=ROUND_UP), min_deposit_flop())
 
 
 # PHIÊN DÀI (25/12): miner chia nhiều công suất cho mỗi kênh quyết toán kịp tới 36 lượt trong 25-40 phút (explorer 25/12: 36 kênh
@@ -7461,7 +7471,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             last = ("no_offer", f"{n_turns} lượt cần cọc khoảng {_flop_str(need)} FLOP, trên trần {cfg['max_flop']}")
                             log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]}; thử miner kế tiếp")
                             continue
-                        log(f"[direct] miner {m['miner'][:8]}… chỉ đòi cọc {esc} FLOP, không đủ trả {n_turns} lượt — đặt "
+                        log(f"[direct] miner {m['miner'][:8]}… chỉ đòi cọc {esc} FLOP, "
+                            + ("dưới mức cọc sàn" if need == min_deposit_flop() else f"không đủ trả {n_turns} lượt") + " — đặt "
                             f"{_flop_str(need)} FLOP")
                         esc, lifted = _flop_str(need), True     # từ đây coi như mức cọc của phiên: kiểm số dư, trần, sổ đều theo nó
                     max_flop, by_offer = esc, True

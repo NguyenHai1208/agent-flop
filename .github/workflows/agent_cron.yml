@@ -457,6 +457,8 @@ jobs:
           FLOP_DIRECT_ESCROW_BY_OFFER: ${{ vars.FLOP_DIRECT_ESCROW_BY_OFFER || 'on' }}
           # Tip mỗi phiên cho miner (FLOP), cọc thêm trên mức miner đòi; miner nhận ~85% khi đóng kênh. 0 = tắt, tối đa 1,
           # không vượt FLOP_DIRECT_MAX_FLOP.
+          # 01/01 (chủ ví): cọc ít nhất 0.5 mỗi phiên -> miner nhận 0.425, đủ điều kiện xin faucet lần tiếp chỉ với MỘT phiên được trả.
+          FLOP_DIRECT_MIN_DEPOSIT_FLOP: ${{ vars.FLOP_DIRECT_MIN_DEPOSIT_FLOP || '0.5' }}
           FLOP_DIRECT_TIP_FLOP: ${{ github.event.inputs.test_deposit || vars.FLOP_DIRECT_TIP_FLOP || '0' }}
           # 24/12: phí ưu tiên trả cho chain mỗi giao dịch mở kênh (FLOP). Chain nghẽn: để 0 thì giao dịch không vào block. Tối đa 1.
           # 31/12 (chủ ví): 0,1 -> 0,2. Đo 64 block: 15 block nhận lệnh mở kênh trả tới 0,1; 56 block nhận tới 0,2; đa số trả 0,2-0,5.
