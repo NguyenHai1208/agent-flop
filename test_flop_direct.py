@@ -7618,15 +7618,16 @@ for (const [k, done, answers, step, blocks] of [["later", 7, many(busy), 1000], 
   ["mixed", 7, ["502 x", ...many(busy)], 1000], ["other429", 7, many("429 {}"), 1000], ["free", 7, [busy, busy, "ok"], 1000],
   ["temp", 0, many("502 x"), 1000], ["backend", 0, [...Array(6).fill('500 {"error":"backend down"}'), "ok"], 1000],
   ["late", 0, [late, "ok"], 250000], ["late2", 0, [late, late, "ok"], 250000], ["late7", 7, [late, "ok"], 250000],
-  ["cf", 0, ["524 <html>", "ok"], 100000], ["cf2", 0, ["524 <html>", "524 <html>", "ok"], 100000],
+  ["late7x2", 7, [late, late, "ok"], 250000], ["cf7x2", 7, ["524 <html>", late], 100000], ["busylate", 7, [busy, late, late], 1000],
+  ["latetemp", 7, [late, ...many("502 x")], 1000], ["cf", 0, ["524 <html>", "ok"], 100000], ["cf2", 0, ["524 <html>", "524 <html>", "ok"], 100000],
   ["ending", 7, [late, "ok"], 250000, 640], ["endbusy", 7, many(busy), 1000, 700]]) {
   const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done; t.turnTimeoutMs = 300000;
   const serve = t.answers.shift.bind(t.answers), waits = [];
   t.answers.shift = () => { waits.push(t.turnTimeoutMs / 1000); now += step; return serve(); };
   await globalThis[Symbol.for("flop.admit")](async () => {}, blocks ?? 100000);
-  const t0 = now; let r;
-  try { r = await t.serveTurn("q"); } catch (e) { r = e.name + " " + (e.reason ?? "").slice(0, 28); }
-  out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 1000), waits[0], t.turnTimeoutMs];
+  const t0 = now; let r, full = "";
+  try { r = await t.serveTurn("q"); } catch (e) { full = e.reason ?? ""; r = e.name + " " + (e.reason ?? "").slice(0, 28); }
+  out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 1000), waits[0], t.turnTimeoutMs, full];
 }
 for (const [k, bad, msg] of [["in", 5, "https://m/session/open \\u2192 503 {}"], ["never", 999, "miner has no channel authentication challenge"],
   ["wrong", 9, "channel info no longer matches the proven miner identity"]]) {
@@ -7661,6 +7662,11 @@ def test_retry_table_agreed_with_the_owner(tmp_path, exported):
     assert r["free"][:3] == ["q", 3, 8]
     assert r["temp"][:2] == ["Error ", 7] and 200 <= r["temp"][3] <= 260 and r["backend"][:3] == ["q", 7, 1]
     assert r["late"][:3] == ["q", 2, 1] and r["late2"][:2] == ["Error ", 2] and r["late7"][:3] == ["q", 2, 8]
+    # 31/12: quá giờ hai lần mà đã có lượt xong -> đóng kênh trả miner; lượt đầu, hoặc lẫn lỗi không rõ miner đã chạy chưa: bỏ như cũ.
+    for k, sent in (("late7x2", 2), ("cf7x2", 2), ("busylate", 3)):
+        assert r[k][:3] == [keep if exported else "Error ", sent, 7 if exported else 8], k
+        assert ("miner timed out" in r[k][6] and "deadline exceeded" in r[k][6]) == exported
+    assert r["latetemp"][0] == "Error " and "GPU busy" in (r["later"][6] or "GPU busy")
     assert r["cf"][:3] == ["q", 2, 1] and r["cf2"][:2] == ["Error ", 2]
     assert all(r[k][4] == 600 and r[k][5] == 300000 for k in ("late", "temp", "first"))          # im lặng: 10 phút; trả lại mức của SDK
     # Kênh sắp hết hạn: không gửi lại, không chờ thêm; bận thì đóng kênh lấy tiền các lượt đã xong.
@@ -9197,6 +9203,30 @@ def test_a_session_closed_early_rests_the_slow_miner(monkeypatch):
         cli2 = LaunchCLI(turns=3)
         step(st, cli2, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], now=NOW + 5 * 3600, explorer={CH: paid()})
         assert not (slow and cli2.sessions())                                    # còn nghỉ: không mở lại
+
+
+def test_a_session_closed_after_timeouts_is_paid_and_rests_the_operator(monkeypatch):
+    """31/12 (chủ ví chốt): miner quá giờ hai lần mà đã có lượt xong -> đóng kênh trả miner, miner nghỉ 6 giờ, cả cụm 3 giờ như khi bỏ kênh."""
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
+    for text, late in (("miner timed out (TimeoutError: session inference deadline exceeded)", True), ("miner GPU busy", False)):
+        cli = LaunchCLI(turns=1)
+
+        def runner(cmd, env, t):
+            rc, so, se = cli(cmd, env, t)
+            if "launch" not in cmd:
+                return rc, so, se
+            L = [{"mt": 1, "ev": "turn", "i": 1, "completion_tokens": 9, "secs": 60},
+                 {"mt": 1, "ev": "stop", "reason": f"enough work for this session: {text}, 1 turns done"},
+                 {"mt": 1, "ev": "done", "turns": 1, "error": None}]
+            return rc, "\n".join(map(json.dumps, L)), se
+        st, logs = {}, []
+        r = step(st, runner, offers=[offer(min_escrow=5 * 10 ** 17)], prompts=["Q?"], log=logs.append)
+        s = mst(st)
+        assert r["outcome"] == "opened" and not any("bỏ dở" in x for x in logs)
+        assert (NOW + 6 * 3600 <= s.get("wait_until", 0) <= NOW + 6 * 3600 + 60) is late
+        assert any("đóng kênh trả 1 lượt đã xong" in x for x in logs) is late, logs
+        assert bool(st[fd.KEY].get("op_hold")) is late
 
 
 def test_slow_rule_settings_reach_the_agent(monkeypatch, tmp_path):

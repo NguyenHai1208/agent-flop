@@ -2293,7 +2293,7 @@ if (TRIES > 0) {
     Transport.prototype.serveTurn = async function (input) {
       const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame, quiet = this.turnTimeoutMs;
       const n = { temp: 0, busy: 0, late: 0 }, since = {};
-      let frames = 0, clean = true;            // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
+      let frames = 0, clean = true, lates = 0; // clean: mọi lần thử của lượt này đều là GPU bận hoặc quá giờ xử lý; lates: số lần quá giờ
       opts.onFrame = (f) => { frames += 1; return onFrame?.(f); };
       try {
         for (let i = 0; ; i++) {
@@ -2308,15 +2308,20 @@ if (TRIES > 0) {
               || /\\/session\\/turn \\u2192 (429|500|502|503|504|524) /.test(msg);
             const busy = BUSY.test(msg), kind = busy ? "busy" : LATE.test(msg) ? "late" : "temp";
             const max = busy ? BUSY_TRIES : kind === "late" ? 1 : TRIES;
-            clean = clean && busy;
+            clean = clean && kind !== "temp";
+            if (kind === "late") lates += 1;
             since[kind] ??= now;
             const spent = n[kind] >= max || (kind !== "late" && now - since[kind] > (busy ? BUSY_WINDOW : WINDOW))
               || now - t0 > TURN_MAX || now + 60000 > until();
             if (!again || frames > 0 || opts.signal?.aborted || spent) {
-              if (!busy || !clean || served === 0 || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
+              // 31/12 (chủ ví chốt): quá giờ HAI lần mà đã có lượt xong thì cũng đóng kênh trả miner: mất cọc nhưng faucet tính là đã chi; trước đây
+              // cọc khoá ~2 giờ, lấy lại tốn ~1,5 FLOP phí. Miner từ chối đóng thì SDK bỏ kênh như cũ.
+              if (!clean || lates === 1 || served === 0 || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
               this.servedTurns = served;
-              say("miner bận GPU suốt " + Math.round((now - t0) / 1000) + " s ở lượt " + (served + 1) + " — đóng kênh, quyết toán " + served + " lượt đã xong");
-              throw new Rejected(429, "enough work for this session: miner GPU busy, " + served + " turns done");
+              say("miner " + (lates ? "quá giờ " + lates + " lần" : "bận GPU") + ", " + Math.round((now - t0) / 1000) + " s ở lượt " + (served + 1)
+                + " — đóng kênh, quyết toán " + served + " lượt đã xong");
+              throw new Rejected(429, "enough work for this session: " + (lates ? "miner timed out (TimeoutError: session inference deadline exceeded)" : "miner GPU busy")
+                + ", " + served + " turns done");
             }
             this.servedTurns = served;
             const waits = busy ? BUSY_WAIT : TEMP_WAIT, ms = waits[Math.min(n[kind], waits.length - 1)];
@@ -4686,7 +4691,7 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
     # SDK ghi kênh vào journal TRƯỚC khi ký; bị từ chối ký, hoặc giao dịch mở hỏng trên chain, thì SDK đối chiếu block chốt
     # rồi ghi "closed / never opened": không có kênh nào -> là từ chối, không phải phiên đã mở.
     chans = [c for c in chans or [] if not (str(c.get("state")) == "closed" and c.get("note") == NEVER_OPENED)]
-    turns, tok, err, secs, slow = 0, 0, None, [], ""
+    turns, tok, err, secs, slow, late = 0, 0, None, [], "", ""
     for d in _mt_lines(f"{so or ''}\n{se or ''}"):
         if d.get("ev") == "turn":
             tok += int(d.get("completion_tokens") or 0)
@@ -4696,6 +4701,8 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
                 pass
         elif d.get("ev") == "stop" and str(d.get("reason") or "").startswith("slow miner"):
             slow = str(d["reason"])[:120]
+        elif d.get("ev") == "stop" and "miner timed out" in str(d.get("reason") or ""):
+            late = str(d["reason"])[:160]
         elif d.get("ev") == "done":
             turns, err = int(d.get("turns") or 0), d.get("error")
     if chans:
@@ -4712,6 +4719,8 @@ def mt_result(rc, so: str, se: str, chans: list, settled=None) -> tuple:
             res["turn_secs"] = secs
         if slow:
             res["slow_stop"] = slow
+        if late:
+            res["late_stop"] = late
         fs = {str(k).lower(): str(v.get("tx") or "") for k, v in (settled or {}).items()
               if isinstance(v, dict) and v.get("ok") and v.get("tx")}
         if fs:
@@ -6398,7 +6407,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     rec["own_noted"] = True
             if res.get("multiturn"):
                 note_turn_speed(st, res.get("turn_secs") or [], now,
-                                failed=bool(res.get("turn_error")) and any(x in str(res.get("turn_error")).lower()
+                                failed=bool(res.get("late_stop")) or bool(res.get("turn_error")) and any(x in str(res.get("turn_error")).lower()
                                                                            for x in SLOW_FAIL_ERRORS))
             g["pending"] = g["pending"] + [rec]
             for j, xc in enumerate(res.get("extra_channels") or []):   # SDK mở thêm kênh khi kênh đầu hết hạn
@@ -6422,7 +6431,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     st.update(wait_until=now + max(0, int(clock() - t0)) + SLOW_STOP_REST_SEC, wait_why="slow turns")
                     log(f"[direct] đóng kênh sớm vì miner {m['miner'][:8]}… chậm ({max(res.get('turn_secs') or [0])} s/lượt lâu nhất) — "
                         f"nghỉ miner này {SLOW_STOP_REST_SEC // 3600}h")
-                low_te = te.lower()
+                if res.get("late_stop"):
+                    # Đã đóng kênh để trả các lượt xong, nhưng miner quá giờ hai lần liền: vẫn nghỉ miner và cả cụm như khi bỏ kênh.
+                    st.update(wait_until=now + max(0, int(clock() - t0)) + SLOW_STOP_REST_SEC, wait_why="slow turns")
+                    log(f"[direct] miner {m['miner'][:8]}… quá giờ xử lý nhiều lần — đóng kênh trả {res.get('turns')} lượt đã xong, "
+                        f"nghỉ miner này {SLOW_STOP_REST_SEC // 3600}h")
+                low_te = (te or str(res.get("late_stop") or "")).lower()
                 why_op = next((x for x in OP_HOLD_ERRORS if x in low_te), "")
                 op = operator_key(m.get("endpoint") or "")
                 if why_op and op:
