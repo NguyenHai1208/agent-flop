@@ -9699,14 +9699,14 @@ def test_a_parallel_opening_is_on_disk_before_the_cli_and_backed_up_right_after(
     assert ev[ev.index("start") - 1] == "kv", ev
 
 
-def test_workflow_watches_longer_and_uses_the_4b_group():
+def test_workflow_watches_longer_and_lists_no_4b_miner():
+    """01/01 (chủ ví): bỏ miner Qwen3-4B; mọi miner trong nhóm mở phiên vẫn phải có trong danh sách miner."""
     wf = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     line = next(x for x in wf.splitlines() if x.strip().startswith("FLOP_DIRECT_LONG_MINERS:"))
     group = line.split("|| '")[1].split("'")[0].split()
     pool = "\n".join(x for x in wf.splitlines() if x.strip().startswith(("FLOP_DIRECT_MINERS:", "FLOP_DIRECT_MINERS_MORE:")))
-    assert "vars.FLOP_DIRECT_SLOT_WATCH_SEC || '900'" in wf and len(group) == len(set(group)) == 79
-    for p in "5ENY3o7z 5FRcmDSR 5EPVdF3N 5DAaBrmJ 5GeJutPf 5Ea1Nk1J 5FjF2JMo 5EnKaXL9".split():
-        assert p in group and re.search(rf"\b{p}\w+ https://\S+ qwen/qwen3-4b", pool), p
+    assert "vars.FLOP_DIRECT_SLOT_WATCH_SEC || '900'" in wf and len(group) == len(set(group)) == 71
+    assert "qwen3-4b" not in pool.lower() and all(re.search(rf"\b{p}\w+ https://", pool) for p in group)
 
 
 def _floor_run(monkeypatch, floor, ask, cap="5", **kw):
