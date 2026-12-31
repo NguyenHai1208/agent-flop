@@ -2081,7 +2081,8 @@ if (FRESH > 0) {
   };
   // SDK chỉ xem chỗ trống của miner ở block ĐÃ CHỐT, từ trước khi chờ block mới / chờ lượt ký. 22/12 20:03Z: 5CyBfeAD vừa
   // kín (24 kênh) -> giao dịch mở kênh hỏng trên chain (MinerCapacityFullyReserved), mất 1,17 FLOP phí. Xem lại ở block MỚI
-  // NHẤT ngay trước khi ký; kín thì không ký. Không đọc được (quá ROOM ms / RPC lỗi) thì ký như cũ.
+  // NHẤT ngay trước khi ký; kín thì không ký. Không đọc được (quá ROOM ms / RPC lỗi) thì đọc lại một lần, vẫn không được thì
+  // KHÔNG ký: 31/12 10:04Z ký khi chưa đọc được, 5E7dXHWN đã kín, mất 1,37 FLOP phí. Bỏ một lần mở thì không mất gì.
   const ROOM = Number(process.env.FLOP_ROOM_CHECK_MS) || 5000;
   const say = (m) => process.stderr.write("[fresh-head] " + String(m).replace(/[\\r\\n]+/g, " ").slice(0, 200) + "\\n");
   // Offer của miner dùng MỘT lần: ví khác dùng trước thì giao dịch của mình hỏng (OfferNonceUsed) mà vẫn mất phí.
@@ -2110,15 +2111,20 @@ if (FRESH > 0) {
     if (!miner) return;                         // không phải giao dịch mở kênh bằng offer
     const read = globalThis[Symbol.for("flop.minerCapacity")];
     if (!read) return say("không kiểm được chỗ trống của miner (mã SDK đổi) — ký như cũ");
-    let cap, timer;
-    try {
-      cap = await Promise.race([
-        (async () => read(api, miner, await api.rpc.chain.getBlockHash()))(),
-        new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); }),
-      ]);
-    } catch (e) {
-      return say("không đọc được chỗ trống của miner (" + (e?.message ?? e) + ") — ký như cũ");
-    } finally { clearTimeout(timer); }
+    let cap;
+    for (let tries = 1; ; tries++) {
+      let timer;
+      try {
+        cap = await Promise.race([
+          (async () => read(api, miner, await api.rpc.chain.getBlockHash()))(),
+          new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); }),
+        ]);
+        break;
+      } catch (e) {
+        say("không đọc được chỗ trống của miner (" + (e?.message ?? e) + ") — " + (tries < 2 ? "đọc lại" : "không ký, không mất phí"));
+        if (tries >= 2) throw new Error("miner capacity is unreadable at the best block; not signing");
+      } finally { clearTimeout(timer); }
+    }
     if (!cap || cap.fits) return cap;
     say("miner vừa kín chỗ trên chain (" + cap.reason + ", block " + cap.block + ") — không ký, không mất phí");
     throw new Error("miner capacity is " + cap.reason + " at the best block; not signing");

@@ -8121,7 +8121,9 @@ const offer = { method: { args: [{ toJSON: () => ({ miner: "5Miner", expiry: 500
 const topUp = { method: { args: [{ toJSON: () => "0x00" }, { toJSON: () => 1 }] } };
 for (const [k, tx, room] of [["fits", offer, async () => ({ fits: true })], ["full", offer, async () => full],
     ["old_runtime", offer, async () => undefined], ["rpc_error", offer, async () => { throw new Error("WebSocket is not connected"); }],
-    ["hangs", offer, () => new Promise(() => {})], ["top_up", topUp, async () => full]]) {
+    ["hangs", offer, () => new Promise(() => {})],
+    ["second_try", offer, async () => { if (!globalThis.again) { globalThis.again = 1; throw new Error("slow"); } return { fits: true }; }],
+    ["second_full", offer, async () => { if (globalThis.again < 2) { globalThis.again = 2; throw new Error("slow"); } return full; }], ["top_up", topUp, async () => full]]) {
   const asked = [];
   const api = { room: (m, h) => { asked.push([m, h]); return room(); },
     rpc: { chain: { getFinalizedHead: async () => 5, getHeader: async () => ({ number: 1 }), getBlockHash: async () => "best" } } };
@@ -8141,9 +8143,10 @@ console.log(JSON.stringify(out));
     out, err = go()
     asked = [["5Miner", "best"]]
     why = "miner capacity is fully_reserved at the best block; not signing"
-    assert out == {"fits": [5, asked], "full": [why, asked], "old_runtime": [5, asked], "rpc_error": [5, asked],
-                   "hangs": [5, asked], "top_up": [5, []]}
-    assert any(x in why for x in fd.CHAIN_FULL_ERRORS)
+    blind = "miner capacity is unreadable at the best block; not signing"     # 31/12 10:04Z: ký mù, miner đã kín, mất 1,37 FLOP
+    assert out == {"fits": [5, asked], "full": [why, asked], "old_runtime": [5, asked], "rpc_error": [blind, asked * 2],
+                   "hangs": [blind, asked * 2], "second_try": [5, asked * 2], "second_full": [why, asked * 2], "top_up": [5, []]}
+    assert all(any(x in w for x in fd.CHAIN_FULL_ERRORS) for w in (why, blind))
     assert "[fresh-head] kiểm chỗ trống bật trong" in err and "không ký, không mất phí" in err and "quá 200 ms" in err
     out, err = go(NO_READER="1")                                    # mã SDK đổi: ký như cũ, có báo trong log
     assert out["full"] == [5, []] and "không kiểm được chỗ trống" in err
