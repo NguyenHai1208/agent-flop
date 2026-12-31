@@ -459,7 +459,8 @@ jobs:
           # không vượt FLOP_DIRECT_MAX_FLOP.
           FLOP_DIRECT_TIP_FLOP: ${{ github.event.inputs.test_deposit || vars.FLOP_DIRECT_TIP_FLOP || '0' }}
           # 24/12: phí ưu tiên trả cho chain mỗi giao dịch mở kênh (FLOP). Chain nghẽn: để 0 thì giao dịch không vào block. Tối đa 1.
-          FLOP_DIRECT_OPEN_PRIORITY_FLOP: ${{ vars.FLOP_DIRECT_OPEN_PRIORITY_FLOP || '0.1' }}
+          # 31/12 (chủ ví): 0,1 -> 0,2. Đo 64 block: 15 block nhận lệnh mở kênh trả tới 0,1; 56 block nhận tới 0,2; đa số trả 0,2-0,5.
+          FLOP_DIRECT_OPEN_PRIORITY_FLOP: ${{ vars.FLOP_DIRECT_OPEN_PRIORITY_FLOP || '0.2' }}
           # 16/12: voucher tính theo compute thật, không theo escrow -> cọc nhỏ cố định 2 FLOP, đề dài, 4096 token (8192 + đề 3000 từ:
           # m03 báo 'session inference deadline exceeded', kênh hoàn cọc 22:21Z), 4 phiên song song.
           FLOP_DIRECT_ESCROW_ALL: ${{ vars.FLOP_DIRECT_ESCROW_ALL || 'off' }}
@@ -592,7 +593,7 @@ jobs:
           FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
           # 27/12: phí mở kênh thật là 1,2665 FLOP (1,1665 phí mạng ở hệ số 100x + 0,1 phí ưu tiên); trước ghi 1 nên mở 5 phiên
           # thì ví hụt dưới mức chừa tới 1,35 FLOP.
-          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1.3' }}
+          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1.4' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, trần 5600): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC || '5600' }}

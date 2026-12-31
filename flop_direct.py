@@ -2924,6 +2924,7 @@ def recover_send_on() -> bool:
 
 
 RECOVER_TIP_SCALE = Decimal("1.25")     # phí ưu tiên mỗi kênh hoàn cọc = chừng này lần mức của lệnh mở kênh
+RECOVER_TIP_MAX = Decimal("0.125")      # ... nhưng không quá mức này: phí hoàn cọc ~1,40 + phí ưu tiên phải dưới trần 1,6 chủ ví duyệt
 RECOVER_ONLY_REJECTS = 2    # kênh duyệt riêng: chain từ chối lệnh chừng này lần thì thôi (lệnh bị từ chối trong block vẫn tốn phí)
 RECOVER_ONLY_TRIES = 12     # ... và tối đa chừng này lần gửi tính cả lệnh không vào được block (không tốn phí)
 # Lỗi chắc chắn không tốn phí hoặc chỉ là chưa thấy kết quả (lần sau script đọc lại kênh trên chain trước khi gửi).
@@ -2976,7 +2977,7 @@ def _recover_run(channels, send: bool, *, wkey, addr: str, network: str, runner,
         if open_priority_flop() > 0:
             # Phí ưu tiên MỖI kênh. 31/12, 338 block: lệnh hoàn một kênh vào block từ 0,07 FLOP, lô 4-24 kênh từ ~0,1 mỗi kênh (lô 2
             # kênh với 0,1 cho cả lô không vào được). Trần phí cả lô: batchTimeout ~1,40 FLOP cho 1 kênh, ~1,23 mỗi kênh thêm.
-            env["FLOP_RECOVER_TIP_ATOMS"] = str(int(open_priority_flop() * RECOVER_TIP_SCALE * 10 ** 18))
+            env["FLOP_RECOVER_TIP_ATOMS"] = str(int(min(open_priority_flop() * RECOVER_TIP_SCALE, RECOVER_TIP_MAX) * 10 ** 18))
             env["FLOP_RECOVER_MAX_FEE_ATOMS"] = str(int((Decimal("1.3") * len(channels) + Decimal("0.3")) * 10 ** 18))
     else:
         env["FLOP_RECOVER_DRY"] = "1"

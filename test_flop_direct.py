@@ -6178,11 +6178,12 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
     assert all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
 
 
-def test_the_two_approved_channels_go_in_one_batch_with_a_tip_and_a_fee_limit(monkeypatch):
+@pytest.mark.parametrize("priority", ["0.1", "0.2"])         # nâng phí mở kênh không được đẩy phí hoàn cọc qua trần
+def test_the_two_approved_channels_go_in_one_batch_with_a_tip_and_a_fee_limit(monkeypatch, priority):
     """31/12: lệnh timeout phí ưu tiên 0 không vào nổi block; hai kênh gửi riêng tốn 2,78 FLOP, gửi chung 2,63."""
     monkeypatch.delenv("FLOP_DIRECT_RECOVER", raising=False)
     monkeypatch.setenv("FLOP_DIRECT_RECOVER_ONLY", f"{CH} {CH2}")
-    monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", "0.1")
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", priority)
     st = _settle_unknown({})
     now = NOW + fd.RECOVER_AFTER_SEC + 60
     st[fd.KEY]["pending"].append({**st[fd.KEY]["pending"][0], "channel": CH, "rec_at": now - 60})    # vừa thử 1 phút trước
