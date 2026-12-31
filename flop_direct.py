@@ -1950,6 +1950,12 @@ if (UNTIL > 0) {
       const cap = !c || c.snapshotCap == null || c.currentCap == null ? 0n : c.snapshotCap < c.currentCap ? c.snapshotCap : c.currentCap;
       const low = c?.state === "Open" && got.block <= c.openedAt + c.maxDuration && gn > cap * c.maxDuration;
       if (!low || Date.now() >= UNTIL) return got;
+      // 31/12 13:13Z: 5Fhi3fj1 gửi dropCapacityReservation khi lượt đầu chưa xong: mức ghim của kênh về 0 dù chứng nhận của miner còn
+      // hạn. Chain: kênh đó "can no longer settle any work" — chờ thêm vô ích (đã chờ 68 phút). SDK thấy hạn mức 0 thì bỏ kênh ngay.
+      if (c.snapshotCap === 0n && c.currentCap != null && c.currentCap > 0n) {
+        process.stderr.write("[settle-wait] miner đã bỏ chỗ của kênh (dropCapacityReservation) — không quyết toán được nữa, thôi chờ\\n");
+        return got;
+      }
       if (!said) process.stderr.write("[settle-wait] hạn mức của miner đang là " + cap + " Gn/block, không đủ cho việc đã làm — chờ miner gia hạn\\n");
       await nap(POLL);
     }
@@ -4743,10 +4749,10 @@ _OWN_ORPHAN_RPC = ("websocket is not connected", "rpc không trả lời", "no r
 
 def own_side_orphan(note: str, se: str = "") -> str:
     """Lý do kênh bỏ dở thuộc về PHÍA MÌNH ('' = của miner / không rõ): hết giờ chờ quyết toán dù miner làm xong việc, hoặc
-    RPC của mình đứt. Hạn mức của miner bị trống (chứng nhận hết hạn) thì vẫn là của miner."""
+    RPC của mình đứt. Hạn mức của miner bị trống (chứng nhận hết hạn, hoặc miner tự bỏ chỗ của kênh) thì vẫn là của miner."""
     low = str(note or "").lower()
     if "calibrated allowance cannot cover" in low:
-        return "" if "chờ miner gia hạn" in str(se or "") else "hết giờ chờ quyết toán"
+        return "" if any(x in str(se or "") for x in ("chờ miner gia hạn", "miner đã bỏ chỗ")) else "hết giờ chờ quyết toán"
     return "RPC đứt" if any(x in low for x in _OWN_ORPHAN_RPC) else ""
 
 

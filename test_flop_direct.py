@@ -4825,6 +4825,7 @@ _ALLOWANCE = "calibrated allowance cannot cover the verified work; left for time
 @pytest.mark.parametrize("note,err,blamed", [
     (_ALLOWANCE, "", False),                                                  # phiên của mình hết giờ chờ
     (_ALLOWANCE, "[settle-wait] hạn mức của miner đang là 0 Gn/block — chờ miner gia hạn", True),
+    (_ALLOWANCE, "[settle-wait] miner đã bỏ chỗ của kênh (dropCapacityReservation) — không quyết toán được nữa, thôi chờ", True),
     ("turn failed: WebSocket is not connected\nFailed WS Request; left for timeout refund", "", False),
     ("turn failed: https://m/session/turn → 500 session inference deadline exceeded; left for timeout refund", "", True)])
 def test_an_orphan_from_our_side_is_not_held_against_the_miner(monkeypatch, note, err, blamed):
@@ -6174,7 +6175,7 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
     assert go()[1] == (CH, True, None) and g["pending"][1]["rec_tx"] and not g["pending"][0].get("rec_tx")
     assert fd.recover_only(g["pending"]) == set()                                   # đã gửi: không gửi lại
     ids = _wf("FLOP_DIRECT_RECOVER_ONLY").split()
-    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03", "0x5c696269"]          # chỉ các kênh chủ ví đã duyệt
+    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03", "0x5c696269", "0x57fd2419"]          # chỉ các kênh chủ ví đã duyệt
     assert all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
 
 
@@ -8598,9 +8599,9 @@ _FAKE_TURN = _FAKE_LONG_SESSION.replace("    async settleAllowed(live) {", """  
 
 
 @pytest.mark.parametrize("on,want", [
-    (True, [["0x", "Open"], ["0x", "Open"], "miner registration is not active at finality", 1, True, 1000]),
+    (True, [["0x", "Open"], ["0x", "Open"], "miner registration is not active at finality", 1, True, 1000, False, 1]),
     (False, ["WebSocket is not connected", "WebSocket is not connected",
-             "miner registration is not active at finality", 1, False, 0])])
+             "miner registration is not active at finality", 1, False, 0, False, 1])])
 def test_sdk_hook_rereads_the_chain_in_a_turn_and_waits_for_a_lapsed_allowance(tmp_path, on, want):
     """22/12: phiên dài hơn nên RPC hay đứt giữa lượt (đã mất kênh ở lượt 3), và chứng nhận công suất có thể hết hạn lúc chờ."""
     import subprocess
@@ -8633,6 +8634,12 @@ s.rt = { channel: async () => ({ block: b, channel: { ...channel, snapshotCap: +
   pause: async () => { b += 1n; } };
 const ok = await s.settleAllowed({ channelId: "0x", session: { aggregateGn: () => 26700n } });
 out.push(ok, ok ? Number(b) : 0);
+// 31/12: miner tự bỏ chỗ của kênh (mức ghim 0, chứng nhận còn hạn) -> một lần đọc là thôi
+let asked = 0;
+const d = new LongSession();
+d.cfg = { turnTimeoutSeconds: 60 };
+d.rt = { channel: async () => (asked++, { block: 1000n, channel: { ...channel, snapshotCap: 0n } }), pause: async () => {} };
+out.push(await d.settleAllowed({ channelId: "0x", session: { aggregateGn: () => 26700n } }), asked);
 console.log(JSON.stringify(out));
 process.exit(0);
 """, encoding="utf-8")
@@ -8644,6 +8651,7 @@ process.exit(0);
     assert p.returncode == 0, p.stderr
     assert json.loads(p.stdout) == want
     assert ("đọc lại RPC trong lượt bật trong" in p.stderr) == on and ("chờ miner gia hạn" in p.stderr) == on
+    assert ("miner đã bỏ chỗ của kênh" in p.stderr) == on
 
 
 @pytest.mark.parametrize("only", [False, True])
