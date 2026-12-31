@@ -9132,7 +9132,7 @@ def test_a_session_below_the_minimum_turns_is_not_opened(monkeypatch):
     r, s, *_ = _long_run(monkeypatch)                                            # 36 lượt: đủ
     assert r["outcome"] == "opened" and s["env"]["FLOP_MT_TURNS"] == "36"
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    assert "FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '60' }}" in yml
+    assert "FLOP_DIRECT_MIN_SESSION_TURNS: ${{ vars.FLOP_DIRECT_MIN_SESSION_TURNS || '7' }}" in yml
 
 
 def test_miners_that_never_reach_the_minimum_are_not_asked_for_an_offer(monkeypatch):
