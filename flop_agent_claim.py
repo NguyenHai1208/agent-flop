@@ -167,6 +167,10 @@ QUEUE_MIN_PAUSE_SEC = 10
 # Canh dài hơn một nhịp cron (5 phút) một chút: lượt sau đã xếp hàng sẵn khi lượt này xong, khoảng trống giữa hai lượt ~60 -> ~25 s.
 QUEUE_RUN_SEC = 290
 QUEUE_OFF_SEC = 900
+# 01/01 00:35 (giờ VN): một lần đọc /chain quá hạn làm mất cả khung xin, vì nghỉ NETWORK_RETRY rồi mới thử lại.
+READ_TRIES = 4                     # số lần đọc /chain + /limits trong một lượt
+READ_RETRY_SEC = 5
+READ_NEED_SEC = 60                 # khung phải còn chừng này để đọc xong và gửi ít nhất một đơn
 SPREAD_ERROR_RETRY = 120           # lỗi mạng khi rải đều: thử lại sớm (faucet nghẽn đúng lúc mở), vẫn giữ nonce
 
 
@@ -671,11 +675,18 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
         if had_receipt:
             return done("async-dropped", retry=0)      # vừa bỏ biên nhận: outcome này được lưu (wait-slot thì không)
         return rec, "wait-slot", None                  # ngoài khung của bên này (khung kia là của bên còn lại): không gửi
-    try:
-        cs, chain = http_get(f"{base}/chain")
-        ls, lim = http_get(f"{base}/limits")
-    except Exception as e:
-        return done(f"error-read:{type(e).__name__}", retry=SPREAD_ERROR_RETRY if spread else NETWORK_RETRY)
+    for i in range(READ_TRIES):
+        try:
+            cs, chain = http_get(f"{base}/chain")
+            ls, lim = http_get(f"{base}/limits")
+            break
+        except Exception as e:
+            # Mới chỉ ĐỌC, chưa gửi đơn nào: đọc lại vài lần khi khung còn đủ giờ. Vẫn hỏng thì lượt kế tiếp thử lại sớm, không nghỉ 15 phút.
+            gone = time.monotonic() - t0
+            if sleep is None or i + 1 >= READ_TRIES or (slot is not None and gone + READ_RETRY_SEC + READ_NEED_SEC > slot_left):
+                return done(f"error-read:{type(e).__name__}", retry=SPREAD_ERROR_RETRY if spread or slot is not None else NETWORK_RETRY)
+            log(f"[claim] faucet không trả lời kịp ({type(e).__name__}) khi đọc thông tin, chưa gửi đơn — đọc lại sau {READ_RETRY_SEC}s")
+            sleep(READ_RETRY_SEC)
     chain = chain if isinstance(chain, dict) else {}
     gen = str(chain.get("genesisHash") or "").lower()
     if cs != 200 or chain.get("network") != "testnet" or gen != expected_genesis():

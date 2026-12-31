@@ -1530,3 +1530,46 @@ def test_claims_that_fail_after_acceptance_never_count_as_a_bad_signature(monkey
     assert "sig-unsupported" not in out and alert is None and rec["next_ts"] - c.t <= 1200
     gaps = [b[0] - a[0] for a, b in zip(c.sent, c.sent[1:])]
     assert 3 <= len(c.sent) <= 15 and all(g >= 20 for g in gaps[1:]) and c.sent[-1][0] <= SLOT0 + 580
+
+
+def _flaky_get(bad, reads, exc=TimeoutError):
+    """GET hỏng `bad` lần đầu rồi trả lời như thường."""
+    good = _get()
+
+    def get(url):
+        reads.append(url.rsplit("/", 1)[-1])
+        if len(reads) <= bad:
+            raise exc()
+        return good(url)
+    return get
+
+
+def test_a_slow_faucet_read_is_retried_inside_the_same_window(monkeypatch):
+    """01/01 00:35 (giờ VN): một lần đọc /chain quá hạn làm bot nghỉ 15 phút và mất cả khung xin dù chưa gửi đơn nào."""
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "15")
+    start = 1_795_599_600 + 900                                     # đầu khung GitHub (:15)
+    ok = (200, {"success": True, "amount": 10, "txHash": "0x9"}, None)
+    sent, naps, reads, logs = [], [], [], []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, start + 40, _flaky_get(3, reads), _post([ok], sent), sleep=naps.append, log=logs.append)
+    assert out == "claimed" and len(sent) == 1 and naps[:3] == [fac.READ_RETRY_SEC] * 3
+    assert sum("chưa gửi đơn" in x for x in logs) == 3
+
+    sent, naps, reads = [], [], []                                  # hỏng mãi: không gửi gì, lượt kế tiếp thử lại sớm
+    rec, out, _ = fac.run_step({}, KEY, ADDR, start + 40, _flaky_get(99, reads), _post([], sent), sleep=naps.append, log=lambda *_: None)
+    assert out == "error-read:TimeoutError" and not sent and len(reads) == fac.READ_TRIES
+    assert rec["next_ts"] == start + 40 + fac.SPREAD_ERROR_RETRY and not rec.get("nonce")
+
+    sent, reads = [], []                                            # ngoài khung: không đọc, không gửi
+    out = fac.run_step({}, KEY, ADDR, start + 700, _flaky_get(0, reads), _post([], sent), sleep=naps.append, log=lambda *_: None)[1]
+    assert out == "wait-slot" and not reads and not sent
+
+
+def test_a_faucet_read_is_not_retried_without_a_sleep_or_when_the_window_is_nearly_over(monkeypatch):
+    reads = []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _flaky_get(99, reads), _post([], []))
+    assert out == "error-read:TimeoutError" and len(reads) == 1 and rec["next_ts"] == int(NOW) + fac.NETWORK_RETRY
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "15")
+    monkeypatch.setattr(fac, "READ_NEED_SEC", 10 ** 6)
+    reads, naps = [], []
+    out = fac.run_step({}, KEY, ADDR, 1_795_599_600 + 940, _flaky_get(99, reads), _post([], []), sleep=naps.append, log=lambda *_: None)[1]
+    assert out == "error-read:TimeoutError" and len(reads) == 1 and not naps
