@@ -7216,8 +7216,20 @@ def test_only_the_long_group_accepts_miners_paid_70_percent_and_uses_them_last(m
 def test_workflow_session_fee_covers_the_real_open_fee():
     """27/12: phí mở kênh trên chain là 1,2665 FLOP mà cấu hình ghi 1 -> mở nhiều phiên thì ví xuống dưới mức chừa."""
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    fee = {k: Decimal(re.search(rf"vars\.FLOP_DIRECT_{k} \|\| '([\d.]+)' }}}}", yml).group(1)) for k in ("FEE_PER_SESSION", "OPEN_PRIORITY_FLOP")}
-    assert fee["FEE_PER_SESSION"] >= Decimal("1.1666") + fee["OPEN_PRIORITY_FLOP"]
+    fee = {k: Decimal(re.search(rf"vars\.FLOP_DIRECT_{k} \|\| '([\d.]+)' }}}}", yml).group(1)) for k in ("OPEN_FEE", "FEE_RESERVE")}
+    assert fee["OPEN_FEE"] >= Decimal("1.1666") and fee["FEE_RESERVE"] > Decimal("0.01")      # bot tự cộng phí ưu tiên; 0,01 = số dư tối thiểu
+
+
+def test_without_a_reserve_the_deposit_still_leaves_the_open_fee(monkeypatch):
+    """31/12 (chủ ví): tắt mức chừa. Ví 2,43 FLOP cọc được 1; ví 2,4 thì không, vì phí mở thật là 1,3665."""
+    for k, v in {"FEE_RESERVE": "0.02", "FEE_PER_SESSION": "1.2", "OPEN_PRIORITY_FLOP": "0.2"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    for bal, want in ((2.43, True), (2.4, False)):
+        g = {"miners": {fd._mkey(MINER): {"offer_min": [1, NOW - 60]}}}
+        r, _, s, _ = _fund_run(monkeypatch, 10 ** 18, g, balance_fn=lambda a, b=bal: b)
+        assert bool(s) is want, (bal, r)
+        if s:
+            assert bal - float(r["escrow"]) - 1.3665 > 0.01, r
 
 
 def test_second_miner_list_continues_the_first(monkeypatch):

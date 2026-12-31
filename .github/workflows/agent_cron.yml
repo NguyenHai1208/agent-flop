@@ -590,10 +590,14 @@ jobs:
           FLOP_DIRECT_LONG_GROUP_SEC: ${{ vars.FLOP_DIRECT_LONG_GROUP_SEC || '5200' }}
           FLOP_DIRECT_MT_CTX_CHARS: ${{ vars.FLOP_DIRECT_MT_CTX_CHARS || '130000' }}
           FLOP_DIRECT_FEE_PATCH: ${{ vars.FLOP_DIRECT_FEE_PATCH || 'always' }}
-          FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '4.5' }}
+          # 31/12 (chủ ví): tắt mức chừa 4,5. Còn 0,02 để ví không xuống dưới số dư tối thiểu của chain (0,01) và bot vẫn dừng khi không đọc
+          # được số dư. Phiên hỏng thì ví có thể không đủ phí lấy lại cọc (~1,5).
+          FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '0.02' }}
           # 27/12: phí mở kênh thật là 1,2665 FLOP (1,1665 phí mạng ở hệ số 100x + 0,1 phí ưu tiên); trước ghi 1 nên mở 5 phiên
           # thì ví hụt dưới mức chừa tới 1,35 FLOP.
-          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_FEE_PER_SESSION || '1.4' }}
+          # 31/12: chỉ còn giữ đúng phí mở của phiên (bot tự cộng OPEN_PRIORITY_FLOP). Đọc biến tên mới vì biến cũ trong repo đang là 1, thấp hơn
+          # phí thật: hết mức chừa mà giữ thiếu phí thì chain từ chối lệnh mở kênh.
+          FLOP_DIRECT_FEE_PER_SESSION: ${{ vars.FLOP_DIRECT_OPEN_FEE || '1.2' }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, trần 5600): phiên phải sống quá
           # maxDuration của kênh để SDK tự thu hồi kênh hỏng (offer 1200 block cần ~1 440 s, 1800 block ~2 040 s).
           FLOP_DIRECT_RUN_BUDGET_SEC: ${{ vars.FLOP_DIRECT_RUN_BUDGET_SEC || '5600' }}
