@@ -178,7 +178,7 @@ UNSUPPORTED_BACKOFF_SEC = 24 * 3600
 BALANCE_READS = 3                   # đọc số dư ví đầu lượt: số lần thử trước khi bỏ lượt
 NOT_READY_NOW = "miner báo chưa ready"
 NOT_READY_BACKOFF_SEC = 1800
-READY_TIMEOUT_SEC = 20
+READY_TIMEOUT_SEC = 8               # 31/12: 2 lần, mỗi lần 8 giây (trước 1 lần 20 giây)
 # CLI/SDK cũ hơn runtime chain ("Unsupported runtime spec version"): lỗi PHÍA MÌNH, không phải miner -> nghỉ chung (không
 # chặn từng miner), báo một lần mỗi image. Ngắn hơn UNSUPPORTED_BACKOFF_SEC: thường chỉ cần đổi image là chạy lại.
 RUNTIME_OLD_BACKOFF_SEC = 3600
@@ -1272,18 +1272,16 @@ def _run(cmd, env_extra, timeout):
 
 
 _READY_TRANSIENT = ("info-proof HTTP 502", "info-proof HTTP 503", "info-proof HTTP 504", "info-proof không trả lời")
-READY_RETRY_FAST_SEC = 5            # không trả lời sau lâu hơn chừng này = treo, không phải lỗi chớp nhoáng: không thử lại
 
 
 def miner_ready(endpoint: str, miner: str, **kw) -> str:
-    """Như _miner_ready_once, nhưng lỗi chớp nhoáng (502/503/504, đứt kết nối nhanh) thì hỏi lại tối đa 2 lần (nghỉ 1 s,
-    2 s) trước khi coi miner là chưa sẵn sàng (nghỉ NOT_READY_BACKOFF_SEC)."""
-    for i in range(min(2, miner_retries()) + 1):
+    """Như _miner_ready_once, nhưng không kết nối được (502/503/504, đứt, không trả lời trong READY_TIMEOUT_SEC) thì hỏi lại
+    một lần nữa trước khi coi miner là chưa sẵn sàng (nghỉ NOT_READY_BACKOFF_SEC). Chưa mở kênh nên không mất phí."""
+    for i in range(min(1, miner_retries()) + 1):
         if i:
             _sleep(i)
-        t0 = time.perf_counter()
         why = _miner_ready_once(endpoint, miner, **kw)
-        if not why.startswith(_READY_TRANSIENT) or time.perf_counter() - t0 > READY_RETRY_FAST_SEC:
+        if not why.startswith(_READY_TRANSIENT):
             break
     return why
 
@@ -2231,7 +2229,18 @@ const TRIES = Math.min(6, Number(String(process.env.FLOP_MINER_RETRIES || "0").r
 if (TRIES > 0) {
   // Miner hỏng chớp nhoáng (502, đứt kết nối, backend lỗi): gửi lại vài lần thay vì để SDK bỏ phiên / bỏ kênh ngay.
   const WAIT = [2000, 4000, 8000];
-  const WINDOW = Number(process.env.FLOP_MINER_RETRY_WINDOW_MS) || 240000;   // quá chừng này từ đầu lượt: thôi gửi lại
+  const FAST = Math.min(TRIES, 3);              // các yêu cầu ngoài lượt hỏi (info, open, ack, close): như trước
+  // 31/12 (chủ ví chốt bảng): lỗi tạm gửi lại 6 lần trong ~4 phút, GPU bận 20 lần trong ~9 phút, quá giờ xử lý / Cloudflare 524 một lần,
+  // im lặng thì chờ 10 phút. Mỗi loại tính giờ từ lần lỗi ĐẦU của loại đó.
+  const WINDOW = Number(process.env.FLOP_MINER_RETRY_WINDOW_MS) || 240000;
+  const BUSY_WINDOW = Number(process.env.FLOP_MINER_BUSY_WINDOW_MS) || 540000, BUSY_TRIES = 20;
+  const SILENT = Number(process.env.FLOP_TURN_SILENT_MS) || 0;
+  const ADMIT = Number(process.env.FLOP_ADMIT_WAIT_MS) || 480000, ADMIT_EVERY = 15000, TURN_MAX = 900000;
+  const TEMP_WAIT = [2000, 8000, 20000, 40000, 60000, 90000], BUSY_WAIT = [3000, 5000, 10000, 20000, 30000];
+  // Mốc không được vượt: giờ đóng kênh của phiên và hạn kênh trên chain (1,4 s/block là nhanh nhất từng đo), để các lượt đã xong vẫn
+  // kịp quyết toán. Chưa biết thì không chặn.
+  let channelUntil = Infinity;
+  const until = () => Math.min(channelUntil, (Number(process.env.FLOP_SETTLE_UNTIL_MS) || Infinity) - 30000);
   const say = (m) => process.stderr.write("[miner-retry] " + String(m).replace(/[\\r\\n]+/g, " ").slice(0, 300) + "\\n");
   const pause = (i) => new Promise((r) => setTimeout(r, WAIT[Math.min(i, WAIT.length - 1)]));
   const codeOf = (e) => String(e?.cause?.code || e?.code || "");
@@ -2250,8 +2259,8 @@ if (TRIES > 0) {
       // close đứt giữa chừng: miner có thể ĐANG settle, SDK tự chờ kết quả trên chain — chỉ gửi lại khi chắc chắn chưa gửi.
       const again = err ? NOT_SENT.test(codeOf(err)) || (what !== "close" && DROPPED.test(codeOf(err)))
         : [502, 503, 504].includes(res.status);
-      if (again && i < TRIES && !init?.signal?.aborted) {
-        say("miner lỗi ở /session/" + what + " (" + (err ? codeOf(err) : "HTTP " + res.status) + ") — kết nối lại " + (i + 1) + "/" + TRIES);
+      if (again && i < FAST && !init?.signal?.aborted) {
+        say("miner lỗi ở /session/" + what + " (" + (err ? codeOf(err) : "HTTP " + res.status) + ") — kết nối lại " + (i + 1) + "/" + FAST);
         await pause(i);
         if (!init?.signal?.aborted) { await res?.body?.cancel().catch(() => {}); continue; }
       }
@@ -2272,49 +2281,81 @@ if (TRIES > 0) {
   // xong lượt mà mất câu trả lời thì từ chối / biên nhận lệch -> kênh bị bỏ như trước đây.
   // 429 "GPU bận" (gpu_busy / turn_queue_timeout): miner chưa chạy lượt, số thứ tự lượt không đổi (24/12: gửi lại cùng lượt
   // là xong, 2/2 lần). Vẫn bận khi hết hạn thử: đã có lượt xong thì báo SDK "bị từ chối trước khi chạy" — SDK giữ kênh, agent
-  // giả dừng, CLI đóng kênh và quyết toán các lượt đã xong (trước đây bỏ cả kênh: 7 lượt, cọc 1 FLOP). Lượt đầu: chờ lâu hơn.
-  const BUSY_FIRST = Number(process.env.FLOP_MINER_BUSY_FIRST_MS) || 0;
+  // giả dừng, CLI đóng kênh và quyết toán các lượt đã xong (trước đây bỏ cả kênh: 7 lượt, cọc 1 FLOP).
   const BUSY = /\\/session\\/turn \\u2192 429 .*(gpu_busy|turn_queue_timeout)/;
-  // 31/12: miner báo "inference deadline exceeded" sau ~250 s, tức là SAU hạn gửi lại 240 s, nên lượt đầu hỏng là bỏ kênh ngay mà chưa
-  // hề gửi lại (2/2 lần, kẹt 4,97 và 3,9 FLOP). Lượt ĐẦU: cho gửi lại đúng một lần, trong cùng hạn chờ thêm của "GPU bận".
-  const LATE = /\\/session\\/turn \\u2192 500 .*deadline exceeded/;
+  // Miner chính thức tự cắt lượt ở 240 s ("inference deadline exceeded") và chỉ ghi nhận lượt sau khi chạy xong: gửi lại cùng lượt được.
+  // 30-31/12: hai lượt đầu hỏng kiểu này (4,97 và 3,9 FLOP) vì báo lỗi trễ hơn hạn gửi lại cũ. 524: Cloudflare cắt trước miner.
+  const LATE = /\\/session\\/turn \\u2192 (500 .*deadline exceeded|524 )/;
   globalThis[Symbol.for("flop.minerRetry")] = (Transport, Rejected) => {
     const serve = Transport.prototype.serveTurn;
     Transport.prototype.serveTurn = async function (input) {
-      const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame;
-      let frames = 0, late = 0, clean = true;  // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
+      const t0 = Date.now(), served = this.servedTurns, opts = this.options, onFrame = opts.onFrame, quiet = this.turnTimeoutMs;
+      const n = { temp: 0, busy: 0, late: 0 }, since = {};
+      let frames = 0, clean = true;            // clean: mọi lần thử của lượt này đều bị từ chối vì GPU bận
       opts.onFrame = (f) => { frames += 1; return onFrame?.(f); };
       try {
         for (let i = 0; ; i++) {
+          if (SILENT > quiet) this.turnTimeoutMs = Math.max(quiet, Math.min(SILENT, until() - Date.now()));
           try {
             const r = await serve.call(this, input);
             if (i > 0) say("miner đã trả lời lượt " + (served + 1) + " sau " + i + " lần kết nối lại");
             return r;
           } catch (e) {
-            const msg = String(e?.message ?? e), code = codeOf(e);
+            const msg = String(e?.message ?? e), code = codeOf(e), now = Date.now();
             const again = NOT_SENT.test(code) || DROPPED.test(code) || e?.name === "MinerTurnError"
-              || /\\/session\\/turn \\u2192 (429|500|502|503|504) /.test(msg);
-            const busy = BUSY.test(msg), first = served === 0;
-            const slow = first && LATE.test(msg);
+              || /\\/session\\/turn \\u2192 (429|500|502|503|504|524) /.test(msg);
+            const busy = BUSY.test(msg), kind = busy ? "busy" : LATE.test(msg) ? "late" : "temp";
+            const max = busy ? BUSY_TRIES : kind === "late" ? 1 : TRIES;
             clean = clean && busy;
-            const spent = Date.now() - t0 > WINDOW + ((busy || slow) && first ? BUSY_FIRST : 0) || (slow && ++late > 1);
-            if (!again || frames > 0 || (i >= TRIES && !busy) || opts.signal?.aborted || spent) {
-              if (!busy || !clean || first || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
+            since[kind] ??= now;
+            const spent = n[kind] >= max || (kind !== "late" && now - since[kind] > (busy ? BUSY_WINDOW : WINDOW))
+              || now - t0 > TURN_MAX || now + 60000 > until();
+            if (!again || frames > 0 || opts.signal?.aborted || spent) {
+              if (!busy || !clean || served === 0 || frames > 0 || opts.signal?.aborted || !Rejected) throw e;
               this.servedTurns = served;
-              say("miner bận GPU suốt " + Math.round((Date.now() - t0) / 1000) + " s ở lượt " + (served + 1) + " — đóng kênh, quyết toán " + served + " lượt đã xong");
+              say("miner bận GPU suốt " + Math.round((now - t0) / 1000) + " s ở lượt " + (served + 1) + " — đóng kênh, quyết toán " + served + " lượt đã xong");
               throw new Rejected(429, "enough work for this session: miner GPU busy, " + served + " turns done");
             }
             this.servedTurns = served;
+            const waits = busy ? BUSY_WAIT : TEMP_WAIT, ms = waits[Math.min(n[kind], waits.length - 1)];
+            n[kind] += 1;
             say("lượt " + (served + 1) + " lỗi (" + msg.replace(/https?:\\/\\/[^/ ]+/g, "").slice(0, 140) + (code ? " " + code : "")
-              + ") — kết nối lại " + (i + 1) + (busy ? "" : "/" + TRIES));
-            await pause(i);
+              + ") — kết nối lại " + n[kind] + "/" + max);
+            await new Promise((ok) => setTimeout(ok, ms));
           }
         }
       } finally {
         opts.onFrame = onFrame;
+        this.turnTimeoutMs = quiet;
       }
     };
   };
+  // Kênh đã mở (cọc đã khoá) mà miner chưa cho vào: SDK bỏ kênh sau MỘT lỗi. Xin lại mỗi 15 giây, tối đa 8 phút; chỉ thôi ngay khi
+  // miner trả lời bằng danh tính khác.
+  globalThis[Symbol.for("flop.admit")] = async (connect, maxDuration) => {
+    const t0 = Date.now(), blocks = Number(maxDuration);
+    if (blocks > 0) channelUntil = t0 + blocks * 1400 - 600000;
+    for (let i = 0; ; i++) {
+      try {
+        const r = await connect();
+        if (i > 0) say("miner đã cho vào kênh sau " + i + " lần xin lại, " + Math.round((Date.now() - t0) / 1000) + " s");
+        return r;
+      } catch (e) {
+        const msg = String(e?.message ?? e), now = Date.now();
+        if (/no longer matches/.test(msg) || now - t0 + ADMIT_EVERY > ADMIT || now + 60000 > until()) throw e;
+        if (i %% 4 === 0) say("miner chưa cho vào kênh (" + msg.replace(/https?:\\/\\/[^/ ]+/g, "").slice(0, 140) + ") — xin lại mỗi 15 giây");
+        await new Promise((ok) => setTimeout(ok, ADMIT_EVERY));
+      }
+    }
+  };
+  // fetch của Node tự cắt khi chờ header quá 300 s: im lặng 10 phút thì phải nới, hạn thật vẫn là turnTimeoutMs của SDK.
+  if (SILENT > 300000) {
+    try {
+      const key = Symbol.for("undici.globalDispatcher.1");
+      if (!globalThis[key]) await realFetch("data:,");
+      globalThis[key] = new globalThis[key].constructor({ headersTimeout: SILENT + 60000, bodyTimeout: SILENT + 60000 });
+    } catch (e) { say("không nới được hạn chờ của fetch (" + (e?.message ?? e) + ")"); }
+  }
 }
 try {
   const { register } = await import("node:module");
@@ -2355,6 +2396,7 @@ const HF = /atoms\\(tip\\) !== 0n/;
 const OW = Number(String(process.env.FLOP_OFFER_WAIT_MS || "").replace(/[^0-9]/g, "")) > 0;
 const HW = /requested = await this\\.rt\\.requestOffer\\(\\);/;
 const HT = /^(?:export\\s+)?class HttpSessionTransport\\s*\\{/m;
+const HC = /await (this\\.rt\\.connect\\(channelId, key, info, \\(frame\\) => this\\.frame\\(frame\\)\\))/;
 const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULTIPLIER_SCALE)/g;
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
@@ -2450,6 +2492,11 @@ export async function load(url, context, nextLoad) {
     process.stderr.write("[priority] đối soát bật trong " + where + "\\n");
     hit = true;
   }
+  if (R && HC.test(src)) {
+    src = src.replace(HC, 'await globalThis[Symbol.for("flop.admit")](() => $1, opened.maxDuration)');
+    process.stderr.write("[miner-retry] xin vào kênh bật trong " + where + "\\n");
+    hit = true;
+  }
   if (R && HT.test(src)) {
     src += "\\n;globalThis[Symbol.for('flop.minerRetry')]?.(HttpSessionTransport, typeof MinerTurnRejectedError === 'function' ? MinerTurnRejectedError : null);\\n";
     process.stderr.write("[miner-retry] bật trong " + where + "\\n");
@@ -2518,13 +2565,17 @@ def turn_timeout_ms() -> int:
 PRICE_WAIT_SEC = 180               # mọi miner còn lại đều vắng giá: chờ danh mục (đọc lại mỗi phút) tối đa chừng này
 OFFER_WAIT_MS = 90_000             # offer cũ hết hạn lúc mở kênh: xin miner ký lại tối đa chừng này (30 block chót của offer cũ ~62 s)
 MINER_BUSY_FIRST_MS = 150_000      # lượt ĐẦU mà miner báo GPU bận: chờ thêm chừng này (chưa có lượt nào để quyết toán, bỏ là mất cọc + phí)
+MINER_BUSY_WINDOW_MS = 540_000     # miner báo GPU bận: hỏi lại tối đa 20 lần trong chừng này (31/12)
+TURN_SILENT_MS = 600_000           # miner im lặng hoàn toàn: chờ chừng này rồi bỏ (hook thu lại khi phiên / kênh sắp hết giờ)
+ADMIT_WAIT_MS = 480_000            # đã mở kênh mà miner chưa cho vào: xin lại mỗi 15 giây tối đa chừng này
+TURN_RETRY_MAX_MS = 900_000        # một lượt không gửi lại nữa sau chừng này, dù gặp nhiều loại lỗi nối nhau (TURN_MAX của hook)
 MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
 
 
 def miner_retries() -> int:
-    """FLOP_DIRECT_MINER_RETRIES (mặc định 3, kẹp 0..6; 0 = tắt): số lần kết nối lại cùng một miner khi nó lỗi (502, đứt
+    """FLOP_DIRECT_MINER_RETRIES (mặc định 6, kẹp 0..6; 0 = tắt): số lần kết nối lại cùng một miner khi nó lỗi (502, đứt
     kết nối, backend lỗi) trước khi bỏ phiên. Áp dụng cho info-proof, mở phiên, từng lượt hỏi và đóng kênh."""
-    return _int_env("FLOP_DIRECT_MINER_RETRIES", 3, 0, 6)
+    return _int_env("FLOP_DIRECT_MINER_RETRIES", 6, 0, 6)
 
 
 RPC_LAG_POLL_SEC = 5
@@ -4437,6 +4488,15 @@ def mt_turn_ms() -> int:
             + rpc_lag_wait_sec() * 1000 + OFFER_WAIT_MS)
 
 
+def mt_wait_ms() -> int:
+    """Agent giả chờ một lượt tối đa chừng này. Rộng hơn mọi cách SDK vá có thể chờ (lượt đầu gồm cả mở kênh, xin vào kênh, gửi lại),
+    vì bỏ lượt trước SDK là bỏ kênh đã cọc. Giờ thật do hook chặn theo giờ đóng kênh của phiên và hạn kênh."""
+    if not miner_retries():
+        return mt_turn_ms()
+    return (rpc_lag_wait_sec() * 1000 + OFFER_WAIT_MS + ADMIT_WAIT_MS + 90_000 + TURN_RETRY_MAX_MS + 90_000
+            + max(TURN_SILENT_MS, turn_timeout_ms()) + 30_000)
+
+
 def mt_session_timeout(rpc_s: int) -> int:
     """FLOP_DIRECT_MT_SESSION_SEC (mặc định 3000, trần 3000 — vừa direct_deadline): tổng thời gian tối đa của một phiên
     nhiều lượt. Không thấp hơn mức cần để CLI tự đóng kênh: các lượt + lượt cuối + đóng kênh + kết nối RPC."""
@@ -4517,7 +4577,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
               # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
               # Mở kênh / nạp thêm nằm TRONG lượt hỏi nên cộng cả thời gian chờ block chốt.
-              "turn_ms": mt_turn_ms()}
+              "turn_ms": mt_wait_ms()}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
@@ -4540,7 +4600,8 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     _write_sdk_hook(work)
     return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
             "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000), "FLOP_OFFER_WAIT_MS": str(OFFER_WAIT_MS),
-            "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "FLOP_MINER_BUSY_FIRST_MS": str(MINER_BUSY_FIRST_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
+            "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "FLOP_MINER_BUSY_WINDOW_MS": str(MINER_BUSY_WINDOW_MS),
+            "FLOP_TURN_SILENT_MS": str(TURN_SILENT_MS), "FLOP_ADMIT_WAIT_MS": str(ADMIT_WAIT_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(turns or mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),

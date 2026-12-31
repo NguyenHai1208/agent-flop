@@ -7487,11 +7487,17 @@ def test_miner_ready_asks_again_after_a_transient_error(monkeypatch):
     def poster(*answers):
         left = list(answers)
         return lambda u, b, t: left.pop(0)
-    assert fd.miner_ready("https://m.example", MINER, post=poster((502, None), (503, None), (200, _proof()))) == ""
-    assert naps == [1, 2]
+    assert fd.miner_ready("https://m.example", MINER, post=poster((502, None), (200, _proof()))) == ""
+    assert naps == [1] and fd.READY_TIMEOUT_SEC == 8           # 31/12: 2 lần, mỗi lần 8 giây
     naps.clear()
-    assert "HTTP 502" in fd.miner_ready("https://m.example", MINER, post=poster(*[(502, None)] * 3))
-    assert naps == [1, 2]
+
+    def hang(u, b, t):
+        naps.append(t)
+        raise TimeoutError
+    assert "không trả lời" in fd.miner_ready("https://m.example", MINER, post=hang) and naps == [8, 1, 8]
+    naps.clear()
+    assert "HTTP 502" in fd.miner_ready("https://m.example", MINER, post=poster(*[(502, None)] * 2))
+    assert naps == [1]
     naps.clear()                                       # từ chối rõ ràng: không hỏi lại
     assert "ready" in fd.miner_ready("https://m.example", MINER, post=poster((200, _proof(ready=False))))
     assert "HTTP 404" in fd.miner_ready("https://m.example", MINER, post=poster((404, None)))
@@ -7501,17 +7507,19 @@ def test_miner_ready_asks_again_after_a_transient_error(monkeypatch):
 
 
 def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, tmp_path):
-    assert fd.miner_retries() == 3
+    assert fd.miner_retries() == 6 and _wf("FLOP_DIRECT_MINER_RETRIES") == "6"
     env = fd.mt_prepare(str(tmp_path), "/work", "mt-1", ["q"], 256)
     cfg = json.loads((tmp_path / "home" / "mt-1" / "mt.json").read_text())
-    assert env["FLOP_MINER_RETRIES"] == "3" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
+    assert env["FLOP_MINER_RETRIES"] == "6" and env["FLOP_MINER_RETRY_WINDOW_MS"] == str(fd.MINER_RETRY_WINDOW_MS)
     # Gửi lại muộn nhất vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt; agent con chờ thêm cả lúc chờ block chốt (mở kênh
     # / nạp thêm nằm trong lượt), và phiên chừa đủ cho một lượt cuối như vậy + đóng kênh.
-    # Lượt đầu mà miner bận GPU thì chờ thêm MINER_BUSY_FIRST_MS (kênh vừa mở, còn nguyên thời hạn). 900 s là trần của mt_agent.mjs.
-    assert cfg["turn_ms"] == 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS + fd.MINER_BUSY_FIRST_MS + 90000 + fd.OFFER_WAIT_MS <= 900000
-    assert env["FLOP_MINER_BUSY_FIRST_MS"] == str(fd.MINER_BUSY_FIRST_MS)
+    # Agent con không bao giờ được bỏ lượt trước SDK: chờ hơn cả lượt đầu xấu nhất (mở kênh, xin vào kênh 8 phút, gửi lại, im lặng 10 phút).
+    assert (env["FLOP_MINER_BUSY_WINDOW_MS"], env["FLOP_TURN_SILENT_MS"], env["FLOP_ADMIT_WAIT_MS"]) == ("540000", "600000", "480000")
+    assert cfg["turn_ms"] >= 90000 + fd.OFFER_WAIT_MS + 480000 + 90000 + fd.TURN_RETRY_MAX_MS + 600000
+    assert f"Math.min({2700000}," in open(fd.MT_AGENT_JS, encoding="utf-8").read() and cfg["turn_ms"] <= 2700000
+    assert f"TURN_MAX = {fd.TURN_RETRY_MAX_MS}" in fd._FEE_HOOK_MAIN
     assert 300000 + 30000 + fd.MINER_RETRY_WINDOW_MS <= 600000
-    assert fd.mt_session_timeout(60) >= fd.mt_max_sec() + cfg["turn_ms"] / 1000 + fd.MT_CLOSE_MARGIN_SEC + 60
+    assert fd.mt_session_timeout(60) >= fd.mt_max_sec() + fd.mt_turn_ms() / 1000 + fd.MT_CLOSE_MARGIN_SEC + 60
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "99")
     assert fd.miner_retries() == 6
     monkeypatch.setenv("FLOP_DIRECT_MINER_RETRIES", "0")
@@ -7556,7 +7564,7 @@ _FAKE_TRANSPORT = """export class HttpSessionTransport {
 _RETRY_MAIN = """import http from "node:http";
 import { HttpSessionTransport } from "./transport-http.js";
 const real = setTimeout;                               // bỏ thời gian nghỉ giữa các lần thử
-globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 2000 && ms <= 8000 ? 1 : ms, ...a);
+globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 2000 && ms <= 90000 ? 1 : ms, ...a);
 const out = {};
 for (const [k, answers] of Object.entries({
   flaky: ["500 {}", "502 <html>", "reset", "ok"], dead: Array(9).fill("503 x"), refused: ["401 x", "ok"],
@@ -7593,24 +7601,35 @@ console.log(JSON.stringify(out));
 _BUSY_MAIN = """import { HttpSessionTransport } from "./transport-http.js";
 const real = setTimeout; let now = 0; Date.now = () => now;       // mỗi lần nghỉ / mỗi lần gửi đẩy đồng hồ giả
 globalThis.setTimeout = (f, ms, ...a) => { now += ms; return real(f, 1, ...a); };
-const out = {}, busy = '429 {"error":"gpu_busy","code":"turn_queue_timeout"}';
+const out = {}, many = (x) => Array(99).fill(x), busy = '429 {"error":"gpu_busy","code":"turn_queue_timeout"}';
 const late = '500 {"error":"TimeoutError: session inference deadline exceeded"}';
-for (const [k, done, answers, step] of [["later", 7, Array(99).fill(busy)], ["first", 0, Array(99).fill(busy)],
-  ["mixed", 7, ["502 x", ...Array(99).fill(busy)]], ["other429", 7, Array(99).fill("429 {}")], ["free", 7, [busy, busy, "ok"]],
-  ["late", 0, [late, "ok"], 250000], ["late2", 0, [late, late, "ok"], 100000], ["late7", 7, [late, "ok"], 250000],
-  ["late9", 0, [late, "ok"], 400000]]) {
-  const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done;
-  const serve = t.answers.shift.bind(t.answers); t.answers.shift = () => { now += step ?? 100000; return serve(); };
+for (const [k, done, answers, step, blocks] of [["later", 7, many(busy), 1000], ["first", 0, many(busy), 1000], ["queue", 0, many(busy), 100000],
+  ["mixed", 7, ["502 x", ...many(busy)], 1000], ["other429", 7, many("429 {}"), 1000], ["free", 7, [busy, busy, "ok"], 1000],
+  ["temp", 0, many("502 x"), 1000], ["backend", 0, [...Array(6).fill('500 {"error":"backend down"}'), "ok"], 1000],
+  ["late", 0, [late, "ok"], 250000], ["late2", 0, [late, late, "ok"], 250000], ["late7", 7, [late, "ok"], 250000],
+  ["cf", 0, ["524 <html>", "ok"], 100000], ["cf2", 0, ["524 <html>", "524 <html>", "ok"], 100000],
+  ["ending", 7, [late, "ok"], 250000, 640], ["endbusy", 7, many(busy), 1000, 700]]) {
+  const t = new HttpSessionTransport([...answers], () => {}); t.servedTurns = done; t.turnTimeoutMs = 300000;
+  const serve = t.answers.shift.bind(t.answers), waits = [];
+  t.answers.shift = () => { waits.push(t.turnTimeoutMs / 1000); now += step; return serve(); };
+  await globalThis[Symbol.for("flop.admit")](async () => {}, blocks ?? 100000);
   const t0 = now; let r;
   try { r = await t.serveTurn("q"); } catch (e) { r = e.name + " " + (e.reason ?? "").slice(0, 28); }
-  out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 100000)];
+  out[k] = [r, t.sent, t.servedTurns, Math.round((now - t0) / 1000), waits[0], t.turnTimeoutMs];
+}
+for (const [k, bad, msg] of [["in", 5, "https://m/session/open \\u2192 503 {}"], ["never", 999, "miner has no channel authentication challenge"],
+  ["wrong", 9, "channel info no longer matches the proven miner identity"]]) {
+  let n = 0, r; const t0 = now;
+  try { r = await globalThis[Symbol.for("flop.admit")](async () => { if (n++ < bad) throw new Error(msg); return "vào"; }, 2400); } catch { r = "ERR"; }
+  out[k] = [r, n, Math.round((now - t0) / 1000)];
 }
 console.log(JSON.stringify(out));
 """
 
 
 @pytest.mark.parametrize("exported", [True, False])
-def test_busy_miner_keeps_the_finished_turns(tmp_path, exported):
+def test_retry_table_agreed_with_the_owner(tmp_path, exported):
+    """31/12: lỗi tạm 6 lần / ~4 phút, bận 20 lần / ~9 phút, quá giờ hoặc 524 một lần, im lặng 10 phút, chưa cho vào kênh 15 giây / 8 phút."""
     import subprocess
     n = _node()
     assert fd._write_sdk_hook(str(tmp_path))
@@ -7620,18 +7639,43 @@ def test_busy_miner_keeps_the_finished_turns(tmp_path, exported):
     (tmp_path / "transport-http.js").write_text(cls + _FAKE_TRANSPORT)
     (tmp_path / "main.js").write_text(_BUSY_MAIN)
     p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
-                       env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": "3", "FLOP_MINER_BUSY_FIRST_MS": str(fd.MINER_BUSY_FIRST_MS)})
+                       env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": "6", "FLOP_TURN_SILENT_MS": str(fd.TURN_SILENT_MS)})
     assert p.returncode == 0, p.stderr
     r = json.loads(p.stdout)
     keep = "MinerTurnRejectedError enough work for this session"
-    assert r["later"] == ([keep, 3, 7, 3] if exported else ["Error ", 3, 8, 3])       # giữ các lượt đã xong
-    assert r["first"][0] == "Error " and r["first"][1] == 4                            # lượt đầu: chờ lâu hơn
+    assert r["later"][0] == (keep if exported else "Error ") and r["later"][2] == (7 if exported else 8)    # giữ các lượt đã xong
+    assert r["later"][1] == r["first"][1] and 18 <= r["first"][1] <= 21 and 480 <= r["first"][3] <= 600 and r["first"][0] == "Error "
+    assert 5 <= r["queue"][1] <= 7                                                     # miner giữ mỗi lần 100 s: vẫn chỉ ~9 phút
     assert r["mixed"][0] == "Error " and r["other429"][0] == "Error "                  # không chắc miner chưa chạy: như cũ
-    assert r["free"] == ["q", 3, 8, 3]
-    # Miner quá giờ (~250 s, đã quá hạn gửi lại thường): lượt ĐẦU được gửi lại đúng một lần; lượt sau hoặc quá trễ thì như cũ.
-    assert r["late"][:3] == ["q", 2, 1] and r["late2"][:2] == ["Error ", 2]
-    assert r["late7"][:2] == ["Error ", 1] and r["late9"][:2] == ["Error ", 1]
-    assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported
+    assert r["free"][:3] == ["q", 3, 8]
+    assert r["temp"][:2] == ["Error ", 7] and 200 <= r["temp"][3] <= 260 and r["backend"][:3] == ["q", 7, 1]
+    assert r["late"][:3] == ["q", 2, 1] and r["late2"][:2] == ["Error ", 2] and r["late7"][:3] == ["q", 2, 8]
+    assert r["cf"][:3] == ["q", 2, 1] and r["cf2"][:2] == ["Error ", 2]
+    assert all(r[k][4] == 600 and r[k][5] == 300000 for k in ("late", "temp", "first"))          # im lặng: 10 phút; trả lại mức của SDK
+    # Kênh sắp hết hạn: không gửi lại, không chờ thêm; bận thì đóng kênh lấy tiền các lượt đã xong.
+    assert r["ending"][:2] == ["Error ", 1] and r["ending"][4] == 300 and r["endbusy"][0] == r["later"][0] and r["endbusy"][3] < 380
+    assert r["in"] == ["vào", 6, 75] and r["never"][0] == "ERR" and r["never"][1] == 33 and r["never"][2] == 480 and r["wrong"][:2] == ["ERR", 1]
+    assert ("quyết toán 7 lượt đã xong" in p.stderr) == exported and "miner đã cho vào kênh sau 5 lần" in p.stderr
+
+
+def test_the_hook_asks_the_miner_again_to_admit_an_open_channel(tmp_path):
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text("""export class L {
+  rt = { n: 0, connect: async (...a) => { if (this.rt.n++ < 2) throw new Error("x"); return a.length; } };
+  frame() {}
+  async buy(channelId, key, info) { const opened = { maxDuration: 2400n };
+            const transport = await this.rt.connect(channelId, key, info, (frame) => this.frame(frame)); return transport; }
+}
+""")
+    (tmp_path / "main.js").write_text("""import { L } from "./long-session.js"; const real = setTimeout; globalThis.setTimeout = (f, ms, ...a) => real(f, 1, ...a);
+const l = new L(); let r; try { r = await l.buy(1, 2, 3); } catch { r = "ERR"; } console.log(JSON.stringify([r, l.rt.n]));""")
+    for on, want in (("6", [4, 3]), ("0", ["ERR", 1])):
+        p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": on, "FLOP_TURN_TIMEOUT_MS": "300000"})
+        assert p.returncode == 0 and json.loads(p.stdout) == want, p.stderr
 
 
 def _node():
