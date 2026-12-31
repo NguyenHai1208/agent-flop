@@ -7201,6 +7201,16 @@ def test_workflow_session_fee_covers_the_real_open_fee():
     assert fee["FEE_PER_SESSION"] >= Decimal("1.1666") + fee["OPEN_PRIORITY_FLOP"]
 
 
+def test_second_miner_list_continues_the_first(monkeypatch):
+    """31/12: FLOP_DIRECT_MINERS_MORE nối tiếp danh sách chính, mục trùng giữ bản đầu; không có danh sách chính thì không dùng."""
+    monkeypatch.setenv("FLOP_DIRECT_MINERS", f"{MINER} https://a.example qwen/qwen3-14b")
+    monkeypatch.setenv("FLOP_DIRECT_MINERS_MORE", f"{M2} https://b.example qwen/qwen3-14b; {MINER} https://dup.example qwen/qwen3-14b")
+    errs = []
+    assert [(m["miner"], m["endpoint"]) for m in fd.miners_config(errs)] == [(MINER, "https://a.example"), (M2, "https://b.example")] and not errs
+    monkeypatch.delenv("FLOP_DIRECT_MINERS")
+    assert all(m["miner"] != M2 for m in fd.miners_config([]))
+
+
 def test_workflow_groups_name_configured_miners():
     """Mỗi mục của hai nhóm trong workflow khớp đúng một miner đã khai endpoint; biểu thức dưới giới hạn 21.000 ký tự của GitHub."""
     import re
@@ -7209,8 +7219,9 @@ def test_workflow_groups_name_configured_miners():
 
     def val(k):
         return re.search(rf"^ +{k}: (\$\{{\{{ (?:github\.event\.inputs\.\w+ \|\| )?vars\.{k} \|\| '([^']*)' \}}\}})", yml, re.M).groups()
-    assert all(len(x) < 21000 for x, _ in map(val, ("FLOP_DIRECT_MINERS", "FLOP_DIRECT_LONG_MINERS", "FLOP_DIRECT_PREFER_MINERS")))
-    addr = [x.split()[0] for x in val("FLOP_DIRECT_MINERS")[1].split(";") if x.strip()]
+    assert all(len(x) < 21000 for x, _ in map(val, ("FLOP_DIRECT_MINERS", "FLOP_DIRECT_MINERS_MORE", "FLOP_DIRECT_LONG_MINERS",
+                                                    "FLOP_DIRECT_PREFER_MINERS")))
+    addr = [x.split()[0] for k in ("FLOP_DIRECT_MINERS", "FLOP_DIRECT_MINERS_MORE") for x in val(k)[1].split(";") if x.strip()]
     assert len(addr) == len(set(addr))
     names = val("FLOP_DIRECT_LONG_MINERS")[1].split()
     assert len(names) == len(set(names)) >= 20 and all(sum(a.startswith(n) for a in addr) == 1 for n in names)

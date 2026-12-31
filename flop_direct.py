@@ -388,6 +388,8 @@ def miners_config(errs: list) -> list:
     Trùng miner (cùng khoá công khai, kể cả khác prefix SS58) -> giữ mục đầu."""
     model_d, hash_d = _env("FLOP_DIRECT_MODEL"), _env("FLOP_DIRECT_MODEL_HASH")
     raw = _env("FLOP_DIRECT_MINERS")
+    if raw and _env("FLOP_DIRECT_MINERS_MORE"):             # phần nối tiếp: một biểu thức của GitHub tối đa 21.000 ký tự
+        raw += ";" + _env("FLOP_DIRECT_MINERS_MORE")
     out = []
     if raw:
         for i, part in enumerate(p for p in re.split(r"[;,\n]+", raw) if p.strip()):
