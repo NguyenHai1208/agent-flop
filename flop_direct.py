@@ -826,6 +826,11 @@ def min_miner_fee_ceiling() -> float:
 SLOT_WATCH_EVERY = 5
 SLOT_WATCH_PAUSED_EVERY = 15
 SLOT_WATCH_UNREADY_EVERY = 30       # miner nhóm nhiều lượt báo chưa ready, trong giờ chờ nhóm
+# 31/12: miner chỉ cần rớt mạng / trả lời lạ MỘT lần lúc canh là bị nghỉ 15 phút; cả nhóm rụng dần, canh dừng ở 171-304/480 giây.
+# Giờ phải hỏng chừng này lần LIỀN NHAU (cách nhau SLOT_WATCH_MISS_EVERY giây) mới thôi canh. 404 và từ chối rõ ràng: như cũ.
+SLOT_WATCH_MISSES = 3
+SLOT_WATCH_MISS_EVERY = 15
+UNREAD_WHY = "không đọc được session-offers"
 SLOT_WATCH_N = 12
 SLOT_WATCH_BATCH = 4
 SLOT_WATCH_TIMEOUT = 8
@@ -863,12 +868,12 @@ def offer_refusal_wait(why: str) -> tuple:
             # (phòng miner nâng trần).
             return LOW_CEILING_WAIT_SEC, (f"trần phí của miner chỉ {ceil:g}x (chỉ mở phiên với miner chấp nhận "
                                           f"phí > {need:g}x)")
-    if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w:
+    if "fee multiplier" in w or "fee_multiplier" in w or "offer ceiling" in w or "network fees" in w:
         return 300, FEE_WHY
     if ("no free capacity" in w or "headroom" in w or "standby" in w or "capacity_full" in w
-            or "offer slots are currently leased" in w):
+            or "offer slots are currently leased" in w or "most reservations the chain allows" in w or "miner is busy" in w):
         return 180, BUSY_WHY
-    if "temporarily_paused" in w or "paused" in w:
+    if "temporarily_paused" in w or "paused" in w or "not accepting new sessions" in w:
         return 300, PAUSED_WHY
     if w.startswith("http 404"):
         # Miner không có đường /session/offer (image cũ hoặc endpoint sai): xin lại vô ích, nghỉ lâu.
@@ -911,6 +916,8 @@ def offer_declined(why: str) -> bool:
     mạng, 404, 5xx không nội dung -> False: thử offer đã đăng ở mailbox (chỗ trống trên chain vẫn được kiểm trước khi mở)."""
     w = str(why or "").lower()
     kind = offer_refusal_wait(w)[1]
+    if "most reservations the chain allows" in w:
+        return True                                 # hết quyền giữ chỗ trên chain: offer trong mailbox cũng không mở được
     if kind == BUSY_WHY:
         return False
     if kind not in ("không đọc được session-offers", "miner không có đường xin offer (404)"):
@@ -6838,7 +6845,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return stop
 
     # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
-    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}}
+    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}, "miss": {}}
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
     def fit(x) -> bool:
@@ -6968,6 +6975,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             low = offer_rows_min(rows)
             if low is not None:
                 note_offer_min(s, low, now)
+            if rows or wait_why != UNREAD_WHY:
+                watch["miss"].pop(k, None)
+            else:
+                watch["miss"][k] = watch["miss"].get(k, 0) + 1
+                if watch["miss"][k] < SLOT_WATCH_MISSES and not why.startswith("HTTP 429"):
+                    watch["next"][k] = watch["spent"] + SLOT_WATCH_MISS_EVERY
+                    continue                                          # có thể chỉ rớt mạng một nhịp: hỏi lại rồi mới kết luận
+                log(f"[direct] thôi canh miner {x['miner'][:8]}… ({watch['miss'].pop(k)} lần không đọc được): {why or 'không rõ lý do'}")
             if over_cap(s, now, limit) and rows:
                 s.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="escrow below offer")
                 log(f"[direct] miner {x['miner'][:8]}… có chỗ nhưng đòi cọc {_flop_str(low)} FLOP, trên trần {limit} — bỏ qua")

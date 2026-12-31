@@ -5918,6 +5918,41 @@ def test_slot_watch_drops_a_miner_that_fails_and_never_reserves_on_an_unusable_o
     assert not any("m3" in e for e in polled) and "404" in ms[fd._mkey(M2)]["wait_why"]
 
 
+@pytest.mark.parametrize("fails,opened", [(2, True), (3, False)])
+def test_slot_watch_forgives_a_miner_that_cannot_be_read_once_or_twice(monkeypatch, three_miners, fails, opened):
+    """31/12: rớt mạng một nhịp lúc canh -> nghỉ 15 phút, cả nhóm rụng dần. Ba lần liền mới thôi canh, và ghi rõ lý do."""
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", "120")
+    polled = []
+
+    def poll(ep):
+        polled.append(ep)
+        if "m2" in ep:
+            if polled.count(ep) <= fails:
+                raise TimeoutError("x")
+            return [offer(miner=M2, model_hash=MH)]
+        fd.OFFER_STATUS[ep] = 'HTTP 503 {"error":"no free capacity for another offer"}'
+        return []
+    cli, logs, st = MultiCLI(), [], {}
+    step(st, cli, offers_fn=_gone, request_offer_fn=_busy_everywhere([]), watch_offer_fn=poll, log=logs.append)
+    assert cli.miners() == ([M2] if opened else []), logs
+    assert any("thôi canh" in x and "3 lần không đọc được" in x and "TimeoutError" in x for x in logs) is not opened, logs
+    if not opened:
+        assert polled.count("https://m2.example") == 3
+        assert st[fd.KEY]["miners"][fd._mkey(M2)]["wait_why"] == "không đọc được session-offers"
+
+
+def test_refusals_seen_in_real_logs_are_named_correctly():
+    w = lambda t: fd.offer_refusal_wait('HTTP 503 {"error":"%s"}' % t)
+    assert w("the miner holds the most reservations the chain allows") == (180, fd.BUSY_WHY)
+    assert fd.offer_declined('HTTP 503 {"error":"the miner holds the most reservations the chain allows"}')
+    assert w("miner is busy: 1 sessions answering, 0 just opened, 2 offers") == (180, fd.BUSY_WHY)
+    assert w("this miner is not accepting new sessions right now") == (300, fd.PAUSED_WHY)
+    assert w("network fees are spiking; not accepting new sessions for now") == (300, fd.FEE_WHY)
+    assert w("backend not serving") == (900, fd.UNREAD_WHY)
+
+
 def test_slot_watch_keeps_looking_past_a_miner_that_wants_more_than_the_cap(monkeypatch, three_miners):
     """22/12: 12/15 miner "vừa có chỗ" đòi 10 FLOP với trần 1,25: không được tính là đã có offer, không hỏi lại."""
     monkeypatch.setattr(fd, "_sleep", lambda s: None)
