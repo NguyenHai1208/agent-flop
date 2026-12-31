@@ -626,7 +626,8 @@ jobs:
           FLOP_DIRECT_RECOVER: ${{ vars.FLOP_DIRECT_RECOVER || '0' }}
           # 31/12: chủ ví duyệt lấy lại cọc của ĐÚNG hai kênh này (4 và 4,97 FLOP, phí ~1,4 FLOP mỗi kênh); kênh khác vẫn không gửi.
           # 31/12 (sáng): chủ ví duyệt thêm kênh 0x04e93a03 (3,9 FLOP, phí ~1,5 FLOP; trần phí 1,6). Hai kênh đầu đã hoàn cọc.
-          FLOP_DIRECT_RECOVER_ONLY: ${{ vars.FLOP_DIRECT_RECOVER_ONLY || '0xa25213a5476e9254fdd57bc8202ff8e67fc5e1bd079d1f7552d8eb32a6a78cf1 0x44205b1b14a0b3de81da6952b6866e15a60b66f8a8a8daefe0a32eb5ffe4abf1 0x04e93a03dca45cdc2ea92eefeb1edbcf37ad15837e1d592ab3d355cbd6e0ab3b' }}
+          # 31/12 14:13 (giờ VN): chủ ví duyệt thêm kênh 0x5c696269 (3,87 FLOP, phí ~1,5; đủ hạn khoảng 15:50 nếu miner chưa tự quyết toán).
+          FLOP_DIRECT_RECOVER_ONLY: ${{ vars.FLOP_DIRECT_RECOVER_ONLY || '0xa25213a5476e9254fdd57bc8202ff8e67fc5e1bd079d1f7552d8eb32a6a78cf1 0x44205b1b14a0b3de81da6952b6866e15a60b66f8a8a8daefe0a32eb5ffe4abf1 0x04e93a03dca45cdc2ea92eefeb1edbcf37ad15837e1d592ab3d355cbd6e0ab3b 0x5c6962693a687b1134640c2f77281e6c2e0ef70bb474d50c47fac976cde2e774' }}
           FLOP_DIRECT_SETTLE_VERIFIED: ${{ vars.FLOP_DIRECT_SETTLE_VERIFIED || 'off' }}
           FLOP_DIRECT_SLOW_TURN_SEC: ${{ vars.FLOP_DIRECT_SLOW_TURN_SEC || '120' }}
           FLOP_DIRECT_SLOW_EXCLUDE_SEC: ${{ vars.FLOP_DIRECT_SLOW_EXCLUDE_SEC || '86400' }}

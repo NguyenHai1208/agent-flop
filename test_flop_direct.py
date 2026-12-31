@@ -6174,7 +6174,7 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
     assert go()[1] == (CH, True, None) and g["pending"][1]["rec_tx"] and not g["pending"][0].get("rec_tx")
     assert fd.recover_only(g["pending"]) == set()                                   # đã gửi: không gửi lại
     ids = _wf("FLOP_DIRECT_RECOVER_ONLY").split()
-    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03"]          # chỉ các kênh chủ ví đã duyệt
+    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03", "0x5c696269"]          # chỉ các kênh chủ ví đã duyệt
     assert all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
 
 
