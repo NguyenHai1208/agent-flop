@@ -34,8 +34,7 @@ def configured_miners() -> list:
     raw = os.environ.get("FLOP_DIRECT_MINERS", "").strip()
     if not raw:
         wf = (ROOT / ".github/workflows/agent_cron.yml").read_text(encoding="utf-8")
-        m = re.search(r"FLOP_DIRECT_MINERS: \$\{\{ vars\.FLOP_DIRECT_MINERS \|\| '([^']*)'", wf)
-        raw = m.group(1) if m else ""
+        raw = ";".join(re.findall(r"^ +FLOP_DIRECT_MINERS(?:_MORE)?: \$\{\{ vars\.\w+ \|\| '([^']*)'", wf, re.M))
         os.environ["FLOP_DIRECT_MINERS"] = raw
     cfg, err = fd.config()
     if not cfg:

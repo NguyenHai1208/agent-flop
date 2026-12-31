@@ -63,7 +63,7 @@ jobs:
         run: |
           IMG=$(python3 -c "import flop_direct as f; print(f.DEFAULT_IMAGE)")
           if [ "$CAPS_IN" = "all" ]; then
-            CAPS_MINERS=$(grep -oE "FLOP_DIRECT_MINERS: .*" .github/workflows/agent_cron.yml | grep -oE "5[1-9A-HJ-NP-Za-km-z]{47}" | sort -u | tr '\n' ' ')
+            CAPS_MINERS=$(grep -oE "FLOP_DIRECT_MINERS(_MORE)?: .*" .github/workflows/agent_cron.yml | grep -oE "5[1-9A-HJ-NP-Za-km-z]{47}" | sort -u | tr '\n' ' ')
           else
             CAPS_MINERS="$CAPS_IN"
           fi

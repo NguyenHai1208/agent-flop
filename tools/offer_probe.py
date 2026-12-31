@@ -25,8 +25,7 @@ UA = "agent-flop-offer-probe/1"
 
 def default_miners() -> str:
     wf = (ROOT / ".github" / "workflows" / "agent_cron.yml").read_text(encoding="utf-8")
-    m = re.search(r"FLOP_DIRECT_MINERS: \$\{\{ vars\.FLOP_DIRECT_MINERS \|\| '([^']*)' \}\}", wf)
-    return m.group(1) if m else ""
+    return ";".join(re.findall(r"^ +FLOP_DIRECT_MINERS(?:_MORE)?: \$\{\{ vars\.\w+ \|\| '([^']*)' \}\}", wf, re.M))
 
 
 def head_block(get=requests.get):

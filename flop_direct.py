@@ -6434,7 +6434,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if res.get("late_stop"):
                     # Đã đóng kênh để trả các lượt xong, nhưng miner quá giờ hai lần liền: vẫn nghỉ miner và cả cụm như khi bỏ kênh.
                     st.update(wait_until=now + max(0, int(clock() - t0)) + SLOW_STOP_REST_SEC, wait_why="slow turns")
-                    log(f"[direct] miner {m['miner'][:8]}… quá giờ xử lý nhiều lần — đóng kênh trả {res.get('turns')} lượt đã xong, "
+                    log(f"[direct] miner {m['miner'][:8]}… quá giờ xử lý nhiều lần — "
+                        + (f"đóng kênh trả {res.get('turns')} lượt đã xong, " if res.get("cooperative") else "không đóng được kênh, chờ lấy lại cọc, ") +
                         f"nghỉ miner này {SLOW_STOP_REST_SEC // 3600}h")
                 low_te = (te or str(res.get("late_stop") or "")).lower()
                 why_op = next((x for x in OP_HOLD_ERRORS if x in low_te), "")

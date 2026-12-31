@@ -86,8 +86,7 @@ def main() -> int:
             import re
             wf = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                    ".github", "workflows", "agent_cron.yml")).read()
-            m = re.search(r"FLOP_DIRECT_MINERS: \$\{\{ vars.FLOP_DIRECT_MINERS \|\| '([^']*)'", wf)
-            lst = m.group(1) if m else ""
+            lst = ";".join(re.findall(r"^ +FLOP_DIRECT_MINERS(?:_MORE)?: \$\{\{ vars\.\w+ \|\| '([^']*)'", wf, re.M))
         for part in lst.split(";"):
             f = part.split()
             if len(f) >= 3 and f[2].lower() == model.lower():

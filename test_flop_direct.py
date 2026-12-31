@@ -7211,6 +7211,16 @@ def test_second_miner_list_continues_the_first(monkeypatch):
     assert all(m["miner"] != M2 for m in fd.miners_config([]))
 
 
+def test_tools_read_both_miner_lists(monkeypatch):
+    """31/12: công cụ kiểm miner chỉ đọc danh sách đầu nên bỏ sót các miner ở FLOP_DIRECT_MINERS_MORE."""
+    from tools import miner_stability_dry, offer_probe
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    more = [x.split()[0] for x in re.search(r"FLOP_DIRECT_MINERS_MORE: .*?\|\| '([^']+)'", yml).group(1).split(";")]
+    monkeypatch.setenv("FLOP_DIRECT_MINERS", "")
+    assert more and all(m in offer_probe.default_miners() for m in more)
+    assert {*more} < {m["miner"] for m in miner_stability_dry.configured_miners()}
+
+
 def test_workflow_groups_name_configured_miners():
     """Mỗi mục của hai nhóm trong workflow khớp đúng một miner đã khai endpoint; biểu thức dưới giới hạn 21.000 ký tự của GitHub."""
     import re
@@ -9209,8 +9219,9 @@ def test_a_session_closed_after_timeouts_is_paid_and_rests_the_operator(monkeypa
     """31/12 (chủ ví chốt): miner quá giờ hai lần mà đã có lượt xong -> đóng kênh trả miner, miner nghỉ 6 giờ, cả cụm 3 giờ như khi bỏ kênh."""
     monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "on")
     monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "1")
-    for text, late in (("miner timed out (TimeoutError: session inference deadline exceeded)", True), ("miner GPU busy", False)):
-        cli = LaunchCLI(turns=1)
+    timed = "miner timed out (TimeoutError: session inference deadline exceeded)"
+    for text, late, state in ((timed, True, "closed"), (timed, True, "orphaned"), ("miner GPU busy", False, "closed")):
+        cli = LaunchCLI(turns=1, state=state)
 
         def runner(cmd, env, t):
             rc, so, se = cli(cmd, env, t)
@@ -9225,7 +9236,8 @@ def test_a_session_closed_after_timeouts_is_paid_and_rests_the_operator(monkeypa
         s = mst(st)
         assert r["outcome"] == "opened" and not any("bỏ dở" in x for x in logs)
         assert (NOW + 6 * 3600 <= s.get("wait_until", 0) <= NOW + 6 * 3600 + 60) is late
-        assert any("đóng kênh trả 1 lượt đã xong" in x for x in logs) is late, logs
+        assert any("đóng kênh trả 1 lượt đã xong" in x for x in logs) is (late and state == "closed"), logs
+        assert any("không đóng được kênh" in x for x in logs) is (state == "orphaned"), logs
         assert bool(st[fd.KEY].get("op_hold")) is late
 
 
