@@ -687,9 +687,12 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
                 return done(f"error-read:{type(e).__name__}", retry=SPREAD_ERROR_RETRY if spread or slot is not None else NETWORK_RETRY)
             log(f"[claim] faucet không trả lời kịp ({type(e).__name__}) khi đọc thông tin, chưa gửi đơn — đọc lại sau {READ_RETRY_SEC}s")
             sleep(READ_RETRY_SEC)
+    if cs != 200:
+        # Faucet trục trặc (01/01 11:43Z mọi đường đọc trả 404 rỗng) KHÔNG phải sai mạng: thử lại sớm, không nghỉ 1 giờ mất ba khung.
+        return done(f"error-read:HTTP{cs}", retry=SPREAD_ERROR_RETRY if spread or slot is not None else NETWORK_RETRY)
     chain = chain if isinstance(chain, dict) else {}
     gen = str(chain.get("genesisHash") or "").lower()
-    if cs != 200 or chain.get("network") != "testnet" or gen != expected_genesis():
+    if chain.get("network") != "testnet" or gen != expected_genesis():
         # Faucet đổi mạng / genesis khác -> KHÔNG ký (ký là cam kết địa chỉ cho chuỗi đó).
         return done(f"chain-mismatch:{chain.get('network')}:{gen[:10]}", retry=3600)
     fau = (lim or {}).get("faucet") if isinstance(lim, dict) else None

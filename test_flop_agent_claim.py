@@ -1573,3 +1573,16 @@ def test_a_faucet_read_is_not_retried_without_a_sleep_or_when_the_window_is_near
     reads, naps = [], []
     out = fac.run_step({}, KEY, ADDR, 1_795_599_600 + 940, _flaky_get(99, reads), _post([], []), sleep=naps.append, log=lambda *_: None)[1]
     assert out == "error-read:TimeoutError" and len(reads) == 1 and not naps
+
+
+@pytest.mark.parametrize("status,body", [(404, None), (404, ""), (502, "<html>"), (200, {"network": "devnet", "genesisHash": "0x12"})])
+def test_a_failed_faucet_read_is_not_taken_for_a_wrong_network(monkeypatch, status, body):
+    """01/01 11:43Z (giờ UTC): faucet trả 404 rỗng ở mọi đường đọc; hiểu là sai mạng thì nghỉ 1 giờ, mất cả ba khung xin."""
+    monkeypatch.setenv("FLOP_FAUCET_SLOT_OFFSET_MIN", "15")
+    at, sent = 1_795_599_600 + 940, []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, at, lambda url, *a, **k: (status, body), _post([], sent), sleep=lambda s: None, log=lambda *_: None)
+    assert not sent and not rec.get("nonce")
+    if status == 200:
+        assert out.startswith("chain-mismatch:devnet") and rec["next_ts"] == at + 3600       # sai mạng thật: vẫn không ký, nghỉ lâu
+    else:
+        assert out == f"error-read:HTTP{status}" and rec["next_ts"] == at + fac.SPREAD_ERROR_RETRY
