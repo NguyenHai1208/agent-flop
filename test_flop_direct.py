@@ -7339,6 +7339,9 @@ def test_first_tier_stats_are_refreshed_before_older_miners(monkeypatch, three_m
         assert reads(f"{MINER[:8]} {M3[:8]}") == [MINER, M2]
     monkeypatch.setattr(fd, "STAB_REFRESH_PREFER", 1)
     assert reads(f"{MINER[:8]} {M3[:8]}") == [M3, MINER]                       # có trần mỗi lượt, cũ nhất trước
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", MINER[:8])                   # nhóm mở phiên trước cả miner ưu tiên có số liệu cũ hơn
+    monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "0")
+    assert reads(M3[:8]) == [MINER, M3]
 
 
 def test_first_group_opens_cheap_and_fast_miner_first(monkeypatch, three_miners):

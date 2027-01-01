@@ -6426,7 +6426,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         weak = {_mkey(m["miner"]) for m in rr if few_turns_block(mstate(m), now)}   # blocked() loại sẵn: đọc sau cùng
         in_first -= weak
         stale = sorted((m for m in rr if _stab_stale(m)),
-                       key=lambda m: (_mkey(m["miner"]) in weak, _mkey(m["miner"]) not in in_first, int((mstate(m).get("stab") or {}).get("at") or 0)))
+                       key=lambda m: (_mkey(m["miner"]) in weak, _mkey(m["miner"]) not in in_first,
+                                      # nhóm đang được mở phiên trước hết: explorer hỏng giữa chừng thì nhóm này đã có số liệu mới (01/01)
+                                      prefer_tier(m["miner"], [long_miners()]) != 0, int((mstate(m).get("stab") or {}).get("at") or 0)))
         n_first = min(STAB_REFRESH_PREFER, sum(1 for m in stale if _mkey(m["miner"]) in in_first))
         fresh_n, errs, err_last = 0, 0, ""
         if miner_history_fn is not None:
