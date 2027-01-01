@@ -9880,3 +9880,57 @@ def test_workflow_follows_the_busiest_wallets():
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     for k, v in {"OPEN_PRIORITY_FLOP": "0.9", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
         assert re.search(rf" FLOP_DIRECT_{k}: .*vars\.FLOP_DIRECT_{k} \|\| '{re.escape(v)}' }}}}", yml), k
+
+
+# ---- tăng tốc (01/01): dồn gần cả ví vào một phiên một lượt ----
+
+def _boost(monkeypatch, on="on", group=""):
+    for k in fd.BOOST_ENV:
+        monkeypatch.setenv(k, os.environ.get(k, ""))                             # để monkeypatch trả lại sau khi apply_boost đè
+    _bare_env(monkeypatch)
+    for k, v in {"BOOST": on, "BOOST_MINERS": group, "LONG_MINERS": "5Oldgrp1", "FEE_RESERVE": "0.02", "FEE_PER_SESSION": "1.2",
+                 "OPEN_PRIORITY_FLOP": "0.9"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    return fd.apply_boost()
+
+
+def test_boost_puts_the_whole_wallet_into_one_single_turn_session(monkeypatch):
+    assert _boost(monkeypatch) is True and fd.mt_turns() == 1 and fd.long_miners() == ("5Oldgrp1",)
+    row, logs, cli = offer(min_escrow=3 * 10 ** 18, max_turns=1024), [], LaunchCLI(channels=(CH,), turns=1)
+    row["offer"]["maxDuration"] = "3600"
+    r = step(_share(MINER), cli, offers=[row], prompts=["Q?"], log=logs.append, balance_fn=lambda a: Decimal("16.78"))
+    s, = cli.sessions()
+    assert r["opened"] == 1 and s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "14.66", logs      # 16,78 - 0,02 - 1,2 - 0,9
+    assert s["env"]["FLOP_OPEN_ATOMS"] == "14660000000000000000" and s["env"]["FLOP_MT_TURNS"] == "1"
+
+
+def test_boost_opens_bare_when_the_offer_is_above_the_wallet(monkeypatch):
+    _boost(monkeypatch)
+    cli = LaunchCLI(channels=(CH,), turns=1)
+    step(_share(MINER), cli, offers=[offer(min_escrow=23 * 10 ** 18)], prompts=["Q?"], balance_fn=lambda a: Decimal("16.78"))
+    s, = cli.sessions()
+    assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "14.66" and "FLOP_OFFER_ONLY" not in s["env"]
+
+
+@pytest.mark.parametrize("day,want", [("1000", "400"), ("25", "25")])
+def test_boost_never_passes_the_session_or_daily_cap(monkeypatch, day, want):
+    _boost(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_DAY", day)
+    cli = LaunchCLI(channels=(CH,), turns=1)
+    step(_share(MINER), cli, offers=[offer(min_escrow=3 * 10 ** 18)], prompts=["Q?"], balance_fn=lambda a: Decimal("900"))
+    s, = cli.sessions()
+    assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == want
+
+
+def test_boost_off_keeps_every_normal_setting(monkeypatch):
+    assert _boost(monkeypatch, "off", "5Newgrp1") is False
+    assert os.environ["FLOP_DIRECT_MAX_FLOP"] == "5" and fd.mt_turns() == 10 and fd.long_miners() == ("5Oldgrp1",)
+    assert _boost(monkeypatch, "on", "5Newgrp1") is True and fd.long_miners() == ("5Newgrp1",)
+
+
+def test_workflow_boost_group_has_known_endpoints():
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    val = lambda k: re.search(rf" FLOP_DIRECT_{k}: .*?\|\| '([^']*)'", yml).group(1)
+    pool = val("MINERS") + ";" + val("MINERS_MORE")
+    assert val("BOOST") in ("on", "off") and val("BOOST_MINERS").split()
+    assert all(re.search(rf"\b{p}\w+ https://", pool) for p in val("BOOST_MINERS").split())

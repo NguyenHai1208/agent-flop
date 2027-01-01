@@ -6203,6 +6203,8 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
     """Mua compute TRỰC TIẾP từ một miner (flop_direct): kênh đứng tên ví agent. Testnet tắt -> chạy tập trên
     devnet, KHÔNG ghi sổ. Không ném lỗi; trả trạng thái cho dòng [run]."""
     import flop_direct
+    if flop_direct.apply_boost():
+        print("[direct] chế độ TĂNG TỐC: dồn gần cả ví vào một phiên 1 lượt ở miner trả nhanh (FLOP_DIRECT_BOOST)")
 
     def _unfinished(g) -> bool:
         """Còn việc phải đối soát dù mua trực tiếp đã tắt: kênh chờ, tìm kênh mồ côi, hoặc mốc phiên dở dang."""

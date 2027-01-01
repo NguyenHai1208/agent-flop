@@ -351,6 +351,28 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+# TĂNG TỐC (01/01, chủ ví): dồn gần cả ví vào MỘT phiên một lượt ở miner trả nhanh rồi xin faucet, vì faucet cấp lại 2 x số đã trả miner
+# (trần 10.000 FLOP mỗi 24 giờ). Một công tắc đè các mức dưới đây; tắt là mọi mức về như workflow đặt.
+BOOST_ENV = {"FLOP_DIRECT_MAX_FLOP": "400", "FLOP_DIRECT_MAX_PER_RUN": "1", "FLOP_DIRECT_PARALLEL": "1", "FLOP_DIRECT_SESSIONS_PER_MINER": "1",
+             "FLOP_DIRECT_MT_TURNS": "1", "FLOP_DIRECT_MT_MIN_TURNS": "1", "FLOP_DIRECT_MIN_SESSION_TURNS": "1", "FLOP_DIRECT_MT_TURNS_MAX": "0",
+             "FLOP_DIRECT_MT_MIN_SEC": "0", "FLOP_DIRECT_LONG_PROMPT_BYTES": "20000"}
+
+
+def boost_on() -> bool:
+    """FLOP_DIRECT_BOOST (mặc định tắt): xem BOOST_ENV."""
+    return _env("FLOP_DIRECT_BOOST").lower() in ("on", "1", "true", "yes")
+
+
+def apply_boost() -> bool:
+    """Gọi một lần đầu lượt chạy, trước khi soạn đề và đọc cấu hình. Nhóm mở phiên đổi sang FLOP_DIRECT_BOOST_MINERS (trống = giữ nhóm cũ)."""
+    if not boost_on():
+        return False
+    os.environ.update(BOOST_ENV)
+    if _env("FLOP_DIRECT_BOOST_MINERS"):
+        os.environ["FLOP_DIRECT_LONG_MINERS"] = _env("FLOP_DIRECT_BOOST_MINERS")
+    return True
+
+
 def _num(name: str, default: float) -> float:
     """Số từ biến môi trường; rác hoặc không hữu hạn ('nan', 'inf') -> mặc định (nan từng tắt trần ngày)."""
     try:
@@ -7538,6 +7560,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {last[1]} (cọc {_flop_str(max(need, Decimal(esc)))} "
                             f"FLOP); chưa mở kênh, kiểm lại miner này sau {MIN_SESSION_RECHECK_SEC // 60} phút")
                         continue
+                    if boost_on() and avail() is not None:        # tăng tốc: cọc cả phần dùng được của ví (đã trừ phí mở và mức chừa)
+                        rooms = [Decimal(str(cfg["max_flop"])), avail(), combined_left(),
+                                 Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None]
+                        need = max(need, min(x for x in rooms if x is not None).quantize(ESCROW_ALL_STEP, rounding=ROUND_DOWN))
+                        log(f"[direct] tăng tốc: dồn {_flop_str(need)} FLOP vào một phiên {n_turns} lượt")
                     if Decimal(esc) < need:
                         if need > Decimal(str(cfg["max_flop"])):
                             st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="cap below full session")
