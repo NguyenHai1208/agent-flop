@@ -2117,13 +2117,16 @@ if (FRESH > 0) {
     say("offer vừa bị ví khác dùng — không ký, không mất phí");
     throw new Error("the miner offer was already taken; not signing");
   };
+  // Mở THẲNG (openChannel, không dùng offer của miner): tham số đầu là ví miner, tham số thứ mười là nonce.
+  const isBare = (tx) => String(tx?.method?.method) === "openChannel" && tx.method.args?.length >= 10;
   const assertRoom = async (api, tx) => {
     let miner = null;
     for (const a of tx?.method?.args ?? []) {
       const v = a?.toJSON?.();
       if (v?.expiry != null && v.miner) miner = String(v.miner);
     }
-    if (!miner) return;                         // không phải giao dịch mở kênh bằng offer
+    if (!miner && isBare(tx)) miner = String(tx.method.args[0].toJSON?.() ?? tx.method.args[0]);
+    if (!miner) return;                         // không phải giao dịch mở kênh
     const read = globalThis[Symbol.for("flop.minerCapacity")];
     if (!read) return say("không kiểm được chỗ trống của miner (mã SDK đổi) — ký như cũ");
     let cap;
@@ -2148,7 +2151,8 @@ if (FRESH > 0) {
   // offer trước mình đúng 1 block, mất 1,27 FLOP phí. Đo 146 lần mở của mọi ví cùng ngày: có người chờ trước với cùng offer thì
   // 10/19 hỏng; số offer đang chờ >= số chỗ trống thì 17/26 hỏng; còn lại 10/98. -> [cùng offer?, số offer khác đang chờ].
   const pendingOpens = async (api, tx) => {
-    const offer = (tx?.method?.args ?? []).find((a) => a?.miner && a?.nonce && a?.expiry);
+    const bare = isBare(tx);
+    const offer = bare ? { miner: tx.method.args[0] } : (tx?.method?.args ?? []).find((a) => a?.miner && a?.nonce && a?.expiry);
     if (!offer) return null;
     let raw, timer;
     try {
@@ -2159,16 +2163,18 @@ if (FRESH > 0) {
       // Offer là tham số đầu và miner là trường đầu của offer: mã lệnh + khoá miner đủ để lọc, chỉ giải mã vài giao dịch.
       const hex = (u) => Buffer.from(u).toString("hex");
       const miner = hex(offer.miner.toU8a());
-      const heads = ["openChannelWithOffer", "openChannelWithProfiledOffer"].map((k) => api.tx.computeChannel[k])
+      const heads = ["openChannel", "openChannelWithOffer", "openChannelWithProfiledOffer"].map((k) => api.tx.computeChannel[k])
         .filter(Boolean).map((c) => hex(c.callIndex) + miner);
       const nonces = new Set();
       for (const x of raw) {
         if (!heads.some((h) => x.includes(h))) continue;
-        const o = api.registry.createType("Extrinsic", x).method.args[0];
-        if (hex(o.miner.toU8a()) === miner) nonces.add(String(o.nonce));
+        const a = api.registry.createType("Extrinsic", x).method.args, o = a[0];
+        if (o.miner) {
+          if (hex(o.miner.toU8a()) === miner) nonces.add(String(o.nonce));
+        } else if (hex(o.toU8a()) === miner) nonces.add("bare " + a[9]);      // mở thẳng cũng chiếm một chỗ
       }
-      const same = nonces.delete(String(offer.nonce));
-      say("hàng chờ: " + raw.length + " giao dịch, " + (nonces.size + (same ? 1 : 0)) + " offer của miner này đang chờ");
+      const same = !bare && nonces.delete(String(offer.nonce));
+      say("hàng chờ: " + raw.length + " giao dịch, " + (nonces.size + (same ? 1 : 0)) + " lệnh mở kênh tới miner này đang chờ");
       return { same, others: nonces.size };
     } catch (e) {
       say("không xem được hàng chờ (" + (e?.message ?? e) + ") — ký như cũ");
@@ -3526,12 +3532,54 @@ def offer_min_known(st: dict, now: int) -> float:
     return 0.0
 
 
+# MỞ THẲNG (01/01, chủ ví: làm như các ví chạy nhiều phiên nhất): kênh mở bằng openChannel, không dùng offer miner ký. Chain chỉ đòi cọc
+# sàn = phần chia (Gn/block) x số block x giá giữ chỗ, nên miner ký offer đòi 10 FLOP vẫn mở được với ~3. Đo 01/01: 43/45 miner được
+# chọn đều có kênh mở thẳng <= 5 FLOP của ví lạ đã được trả. SDK tự làm vậy khi không offer nào vừa --max-channel-flop.
+BARE_BLOCKS = 3600                                  # cửa sổ mặc định của CLI (--window-hours 1, chain tính 1 giây/block)
+BARE_TARIFF = Decimal("0.000000041335978835")       # computeChannel.unconsentedReservationTariff (FLOP/Gn), đọc 01/01
+BARE_MARGIN = Decimal("1.02")                       # phần chia nhích lên giữa lúc đọc và lúc ký; thiếu thì SDK từ chối trước khi ký
+BARE_MAX_TURNS = 1024
+
+
+def bare_open_max() -> int:
+    """FLOP_DIRECT_BARE_OPEN: số phiên mở thẳng tối đa trong một lượt chạy (0 = tắt, chỉ mở bằng offer miner ký)."""
+    return _int_env("FLOP_DIRECT_BARE_OPEN", 0, 0, 20) if multiturn_on() and escrow_by_offer() else 0
+
+
+def bare_deposit(st: dict, now: int, limit):
+    """Cọc (FLOP) để mở thẳng với miner này, None = đang tắt / chưa biết phần chia / trên `limit`."""
+    share = channel_share(st, now)
+    if not share or not limit or not bare_open_max():
+        return None
+    d = (share * BARE_BLOCKS * BARE_TARIFF * BARE_MARGIN).quantize(Decimal("0.01"), rounding=ROUND_UP)
+    return d if d <= Decimal(str(limit)) else None
+
+
+def bare_rows(rows, deposit: Decimal) -> list:
+    """Bản sao các offer với cọc / thời hạn / số lượt của kênh mở thẳng: chỉ để LẬP KẾ HOẠCH, không đưa cho SDK (chữ ký hết khớp)."""
+    return [{**r, "offer": {**r["offer"], "minEscrow": str(int(deposit * 10 ** 18)), "maxDuration": str(BARE_BLOCKS),
+                            "maxTurns": BARE_MAX_TURNS}} for r in rows or [] if isinstance(r, dict) and isinstance(r.get("offer"), dict)]
+
+
+def note_ask(st: dict, val, now: int, limit):
+    """note_offer_min, nhưng miner đòi trên trần mà mở thẳng được thì nhớ mức cọc mở thẳng."""
+    try:
+        d = bare_deposit(st, now, limit) if limit and Decimal(str(val)) > Decimal(str(limit)) else None
+    except InvalidOperation:
+        d = None
+    note_offer_min(st, val if d is None else d, now)
+    if d is not None:
+        st["offer_bare"] = 1
+    elif isinstance(st, dict):
+        st.pop("offer_bare", None)
+
+
 def over_cap(st: dict, now: int, limit) -> bool:
     """Lần ký gần nhất (<= OVER_CAP_SEC) miner đòi cọc trên trần một phiên. 22/12: 30/52 offer đòi 10 FLOP với trần 1,25 —
     xin / canh chỗ các miner đó chỉ tốn giờ của lượt và chiếm chỗ của miner."""
     om = (st or {}).get("offer_min") if isinstance(st, dict) else None
     return bool(limit and isinstance(om, list) and len(om) == 2 and now - int(om[1] or 0) <= OVER_CAP_SEC
-                and Decimal(str(om[0] or 0)) > Decimal(str(limit)))
+                and Decimal(str(om[0] or 0)) > Decimal(str(limit)) and bare_deposit(st, now, limit) is None)
 
 
 def focus_high_escrow() -> bool:
@@ -4356,12 +4404,13 @@ def offer_rows_min(rows) -> Decimal | None:
     return min((x for x in v if x is not None), default=None)
 
 
-def poll_offers(ask, endpoints, need: int = 1, limit=None) -> dict:
+def poll_offers(ask, endpoints, need: int = 1, limit=None, bare_ok=None) -> dict:
     """{endpoint: [offer]} — hỏi song song từng nhóm SLOT_WATCH_BATCH endpoint, dừng khi đã có `need` miner ký với cọc
-    không quá `limit`. Endpoint chưa hỏi tới thì không có trong kết quả; lý do không ký nằm ở OFFER_STATUS."""
-    def usable(rows):
+    không quá `limit` (hoặc `bare_ok(endpoint)`: mở thẳng được nên
+    không theo giá trong offer). Endpoint chưa hỏi tới thì không có trong kết quả; lý do không ký nằm ở OFFER_STATUS."""
+    def usable(ep, rows):
         low = offer_rows_min(rows)
-        return bool(rows) and not (limit and low is not None and low > Decimal(str(limit)))
+        return bool(rows) and (not (limit and low is not None and low > Decimal(str(limit))) or bool(bare_ok and bare_ok(ep)))
     from concurrent.futures import ThreadPoolExecutor
 
     def one(ep):
@@ -4376,7 +4425,7 @@ def poll_offers(ask, endpoints, need: int = 1, limit=None) -> dict:
         for i in range(0, len(endpoints), SLOT_WATCH_BATCH):
             part = endpoints[i:i + SLOT_WATCH_BATCH]
             out.update(zip(part, ex.map(one, part)))
-            if sum(1 for v in out.values() if usable(v)) >= need:
+            if sum(1 for k, v in out.items() if usable(k, v)) >= need:
                 break
     return out
 
@@ -4654,6 +4703,7 @@ PRE_OPEN_SOFT = ((CATALOG_REJECT_WHY, CATALOG_REJECT_SEC, "catalog chưa nhận 
                  # không phải của miner — trước 24/12 bị tính là miner hỏng (nghỉ 1 giờ, gấp đôi mỗi lần) và cộng vào cầu dao.
                  (TX_EXPIRED, 180, "giao dịch mở kênh không kịp vào block, chain đã bỏ, không mất phí"),
                  ("offer was already taken; not signing", 60, "offer đã / đang bị ví khác dùng, chưa ký, không mất phí"),
+                 ("exceeds maxchannelplanck", 15 * 60, "cọc sàn chain đòi cao hơn mức đã tính, chưa ký, không mất phí"),
                  ("offer is about to expire; not signing", 60, "offer sắp hết hạn, chưa ký, không mất phí"))
 # Miner kín chỗ TRÊN CHAIN: hook không ký ("at the best block"), SDK từ chối ở block chốt, hoặc giao dịch mở hỏng trên chain.
 CHAIN_FULL_ERRORS = ("at the best block; not signing", "fully_reserved", "too_many_reservations", "minercapacityfullyreserved")
@@ -5934,6 +5984,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return (escrow_by_offer() and not cfg.get("escrow_all") and avail() is not None
                 and over_cap(st, now, max(avail(), Decimal("0.000001"))))
 
+    bare_done = []                        # các phiên mở thẳng đã mở trong lượt này
+
+    def bare_left() -> int:
+        return bare_open_max() - len(bare_done) - sum(1 for f in flights if f.ctx.get("bare"))
+
     def below_min_turns(m) -> bool:
         """Miner chắc chắn không chạy nổi FLOP_DIRECT_MIN_SESSION_TURNS lượt trong giờ còn lại (chưa biết phần chia -> False)."""
         need = min_session_turns()
@@ -5955,6 +6010,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return "pending"
         if int(st.get("wait_until") or 0) > now:
             return "backoff"
+        if st.get("offer_bare") and bare_open_max() and bare_left() <= 0:      # đủ số phiên mở thẳng của lượt này
+            return "bare_quota"
         if own_select_on() and own_cooldown(st, now):
             return "own_cooldown"
         if over_cap(st, now, cfg.get("max_flop") or cfg.get("escrow_cap")):
@@ -6567,6 +6624,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         log(f"[direct] tạm bỏ cả cụm miner {op} {OP_502_HOLD_SEC // 60} phút — {n_502} nút lỗi 502 trong "
                             f"{OP_502_WINDOW_SEC // 60} phút, mới nhất {m['miner'][:8]}…")
             out["opened"] += 1
+            if c.get("bare"):
+                bare_done.append(m["miner"])
             if isinstance(g.get("long_wait"), dict):
                 g["long_wait"]["since"] = now + int(clock() - t0)      # phiên xong: lần mở kế lại chờ nhóm nhiều lượt từ đầu
             out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
@@ -7040,7 +7099,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                if watch["next"].get(_mkey(x["miner"]), 0) <= watch["spent"] + SLOT_WATCH_EVERY}
         need = max(1, min(cfg["per_run"] - out["opened"], cfg["parallel"]) - len(flights))
         limit = cfg.get("max_flop") or cfg.get("escrow_cap")
-        got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need, limit) if eps else {}
+        got = poll_offers(watch_offer_fn or request_offer_fn, list(eps), need, limit,
+                          lambda ep: bare_left() > 0 and bare_deposit(mstate(eps[ep]), now, limit) is not None) if eps else {}
         watch["spent"] += max(SLOT_WATCH_EVERY, int(clock() - t0))
         mailbox = clock() >= float(mail_down.get("until") or 0)       # mailbox còn sống: miner hết offer vẫn xét ở đó
         free = []
@@ -7052,7 +7112,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 watch["next"][k] = watch["spent"] + SLOT_WATCH_PAUSED_EVERY
             low = offer_rows_min(rows)
             if low is not None:
-                note_offer_min(s, low, now)
+                note_ask(s, low, now, limit)
             if rows or wait_why != UNREAD_WHY:
                 watch["miss"].pop(k, None)
             else:
@@ -7268,6 +7328,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             lifted = False                                 # cọc nâng trên mức miner đòi cho đủ số lượt (turns_deposit)
             by_offer = cfg["max_flop"] is None             # cọc lấy theo offer, không theo số cố định
             esc = None                                     # minEscrow của offer (khi đọc được)
+            bare, plan_rows = None, None                   # mức cọc mở thẳng (None = mở bằng offer) và offer dùng để tính kế hoạch
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
             sess_timeout = cfg["timeout"] + rpc_s
             prompt_i = plist[int(g.get("prompt_idx") or 0) % len(plist)]
@@ -7297,7 +7358,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             log(f"[direct] miner {m['miner'][:8]}… vừa có chỗ" + (f" (trước đó {ns})" if ns else "")
                                 + f" sau {watch['spent']} giây canh — mở ngay")
                             watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
-                        note_offer_min(mstate(m), _flop(o0.get("minEscrow")), now)
+                        note_ask(mstate(m), _flop(o0.get("minEscrow")), now, cfg.get("max_flop") or cfg.get("escrow_cap"))
                         log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
                             f"FLOP, maxDuration {o0.get('maxDuration')} block")
                 if not asked.get(k) and not offer_declined(direct_why):
@@ -7316,7 +7377,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     why_m = OFFER_STATUS.get(str(m.get("endpoint") or "").rstrip("/"))
                     hm = re.search(r'"minEscrowFlop"\s*:\s*([0-9.]+)', str(why_m or ""))
                     if hm:
-                        note_offer_min(mstate(m), Decimal(hm.group(1)), now)
+                        note_ask(mstate(m), Decimal(hm.group(1)), now, cfg.get("max_flop") or cfg.get("escrow_cap"))
                     if why_m:
                         log(f"[direct] miner {m['miner'][:8]}… không ký offer: {why_m}")
                     wait_s, wait_why = offer_refusal_wait(why_m)
@@ -7334,6 +7395,18 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — không có offer dùng được: {why}; "
                         f"kiểm lại sau {ERROR_BACKOFF_SEC // 60} phút")
                     continue
+                if max_flop is not None and not cfg.get("escrow_all"):
+                    room = min(x for x in (Decimal(str(max_flop)), avail()) if x is not None)
+                    bare = bare_deposit(st, now, room) if info["min_escrow"] > room else None
+                    if bare is not None and bare_left() <= 0:
+                        st.update(wait_until=now + MIN_SESSION_RECHECK_SEC, wait_why="bare quota")
+                        last = ("no_offer", "đủ số phiên mở thẳng của lượt này")
+                        continue
+                    if bare is not None:
+                        log(f"[direct] miner {m['miner'][:8]}… đòi cọc {_flop_str(info['min_escrow'])} FLOP trong offer — mở thẳng với cọc "
+                            f"{_flop_str(bare)} FLOP ({channel_share(st, now)} Gn/block x {BARE_BLOCKS} block)")
+                        plan_rows = bare_rows(_mt_offers(m), bare)
+                        info = {**info, "min_escrow": bare, "max_duration": BARE_BLOCKS, "min_duration": BARE_BLOCKS}
                 if info["max_duration"]:
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
                     st["offer_dur"] = [int(info["max_duration"]), int(now)]
@@ -7443,7 +7516,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     if mt_turns_max():
                         rooms = [Decimal(str(cfg["max_flop"])), avail(), combined_left(),
                                  Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None]
-                        lp = long_plan(st, now, _mt_offers(m), Decimal(esc),
+                        lp = long_plan(st, now, plan_rows or _mt_offers(m), Decimal(esc),
                                        min(x for x in rooms if x is not None), _long_session_sec(m), g, info["model_hash"],
                                        _group_sec(m))
                         if lp is not None:
@@ -7451,7 +7524,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             log(f"[direct] miner {m['miner'][:8]}… đủ nhanh ({channel_share(st, now)} Gn/block mỗi kênh): phiên dài tối "
                                 f"đa {long_turns} lượt, cọc {_flop_str(max(need, Decimal(esc)))} FLOP")
                         else:
-                            long_turns = fill_plan(st, now, _mt_offers(m), max(Decimal(esc), need),
+                            long_turns = fill_plan(st, now, plan_rows or _mt_offers(m), max(Decimal(esc), need),
                                                    _long_session_sec(m) if _group_sec(m) else mt_session_timeout(rpc_s),
                                                    g, info["model_hash"])
                             if long_turns:
@@ -7476,6 +7549,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             f"{_flop_str(need)} FLOP")
                         esc, lifted = _flop_str(need), True     # từ đây coi như mức cọc của phiên: kiểm số dư, trần, sổ đều theo nó
                     max_flop, by_offer = esc, True
+                    lifted = lifted or bare is not None     # mở thẳng: ép cọc đúng mức đã tính, sổ và chain khớp nhau
                     if multiturn_on() and tip_flop() > 0:
                         tip = fit_tip(tip_flop(), Decimal(esc), cfg["max_flop"], avail(), combined_left(),
                                       Decimal(str(limit)) - Decimal(str(ds["escrow"])) if cfg["per_day"] > 0 else None)
@@ -7670,10 +7744,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
                 mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0, long_turns), tokens,
-                                    mt_stop_sec(mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns)
+                                    mt_stop_sec(plan_rows or mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns)
                 # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
-                if cfg["via"] == "offer":
+                if cfg["via"] == "offer" and bare is None:
                     mt_env["FLOP_OFFER_ONLY"] = "1"
                 if catalog_store is not None and catalog_store.attach(work, {x["model"] for x in cfg["miners"]} | {m["model"]}):
                     mt_env["FLOP_CATALOG_FILE"] = f"{cli_dir.rstrip('/')}/{catalog_store.FILE}"
@@ -7729,7 +7803,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session,
-                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}}
+                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}, "bare": bare is not None}
             asked.pop(_mkey(m["miner"]), None)         # offer dùng MỘT lần: mở lại miner này trong cùng lượt thì xin offer mới
             base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
                 lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,

@@ -9705,7 +9705,7 @@ def test_workflow_watches_longer_and_lists_no_4b_miner():
     line = next(x for x in wf.splitlines() if x.strip().startswith("FLOP_DIRECT_LONG_MINERS:"))
     group = line.split("|| '")[1].split("'")[0].split()
     pool = "\n".join(x for x in wf.splitlines() if x.strip().startswith(("FLOP_DIRECT_MINERS:", "FLOP_DIRECT_MINERS_MORE:")))
-    assert "vars.FLOP_DIRECT_SLOT_WATCH_SEC || '900'" in wf and len(group) == len(set(group)) == 71
+    assert "vars.FLOP_DIRECT_SLOT_WATCH_SEC || '900'" in wf and len(group) == len(set(group)) == 69
     assert "qwen3-4b" not in pool.lower() and all(re.search(rf"\b{p}\w+ https://", pool) for p in group)
 
 
@@ -9742,3 +9742,141 @@ def test_a_wallet_short_of_the_deposit_floor_opens_nothing(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1.4")
     assert _floor_run(monkeypatch, "0.5", 25 * 10 ** 16, balance_fn=lambda a: Decimal("3.4"))[2] is None
     assert _floor_run(monkeypatch, "0.5", 25 * 10 ** 16, balance_fn=lambda a: Decimal("3.6"))[2] is not None
+
+
+# ---- mở thẳng (01/01): miner ký offer đòi trên trần, mở bằng openChannel với cọc sàn của chain ----
+
+def _bare_env(monkeypatch, n="1", **kw):
+    _live_turn_env(monkeypatch)
+    for k, v in {"ESCROW_BY_OFFER": "on", "MAX_FLOP": "5", "BARE_OPEN": n, "VIA": "offer", "MIN_SESSION_TURNS": "10", "MT_TURNS_MAX": "156", **kw}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+
+
+def _share(*miners, share=20000, **kw):
+    return {fd.KEY: {"miners": {fd._mkey(m): {"ccap": [NOW, 1, 1, 0.5, 3, share], **kw} for m in miners}}}
+
+
+def test_bare_deposit_is_the_chain_floor_within_the_cap(monkeypatch):
+    st = {"ccap": [NOW, 1, 1, 0.5, 3, 20000]}
+    assert fd.bare_deposit(st, NOW, "5") is None                                 # mặc định tắt
+    _bare_env(monkeypatch)
+    assert fd.bare_deposit(st, NOW, "5") == Decimal("3.04")                      # 20000 x 3600 x 4,1336e-8 = 2,976, dư 2%
+    assert fd.bare_deposit(st, NOW, "3") is None and fd.bare_deposit({}, NOW, "5") is None and fd.bare_deposit(st, NOW, None) is None
+    assert fd.bare_deposit({"ccap": [NOW, 1, 1, 0.5, 3, 64633]}, NOW, "5") is None
+    old = {**st, "offer_min": [10.0, NOW]}                                       # giá 10 FLOP nhớ từ trước không còn chặn miner
+    assert not fd.over_cap(old, NOW, "5") and fd.over_cap(old, NOW, "3") and fd.over_cap({"offer_min": [10.0, NOW]}, NOW, "5")
+    fd.note_ask(st, Decimal(10), NOW, "5")
+    assert st["offer_min"][0] == 3.04 and st["offer_bare"] == 1
+    fd.note_ask(st, Decimal(1), NOW, "5")
+    assert st["offer_min"][0] == 1 and "offer_bare" not in st
+    monkeypatch.setenv("FLOP_DIRECT_MULTITURN", "off")
+    assert fd.bare_open_max() == 0
+
+
+def test_an_offer_above_the_cap_is_opened_without_it(monkeypatch):
+    _bare_env(monkeypatch)
+    row, seen, logs = offer(min_escrow=10 ** 19, max_turns=1), [], []
+    put = fd.OfferRelay.put
+    monkeypatch.setattr(fd.OfferRelay, "put", lambda self, m, rows: (seen.append(rows), put(self, m, rows))[1])
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    r = step(_share(MINER), cli, offers=[row], prompts=["Q?"], log=logs.append)
+    s, = cli.sessions()
+    assert [s["cmd"][s["cmd"].index(o) + 1] for o in ("--budget-flop", "--max-channel-flop")] == ["3.04", "3.04"], logs
+    assert s["env"]["FLOP_OPEN_ATOMS"] == "3040000000000000000" and "FLOP_OFFER_ONLY" not in s["env"]
+    assert r["opened"] == 1 and r["escrow"] == "3.04"
+    assert seen[-1] == [row]                                                     # SDK nhận đúng offer miner ký, không bị sửa
+    assert any("mở thẳng với cọc 3.04 FLOP" in x for x in logs)
+
+
+def test_offers_within_the_cap_still_use_the_offer(monkeypatch):
+    _bare_env(monkeypatch)
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    row = offer(min_escrow=3 * 10 ** 18, max_turns=1024)
+    row["offer"]["maxDuration"] = "3600"
+    step(_share(MINER), cli, offers=[row], prompts=["Q?"])
+    s, = cli.sessions()
+    assert s["env"]["FLOP_OFFER_ONLY"] == "1" and s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "3"
+
+
+@pytest.mark.parametrize("n,share,bal", [("0", 20000, None), ("1", 64633, None), ("1", 20000, 3.0)])
+def test_no_bare_open_when_off_too_dear_or_unaffordable(monkeypatch, n, share, bal):
+    _bare_env(monkeypatch, n, FEE_RESERVE="0", FEE_PER_SESSION="0")
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    step(_share(MINER, share=share), cli, offers=[offer(min_escrow=10 ** 19)], prompts=["Q?"], **({"balance_fn": lambda a: bal} if bal else {}))
+    assert cli.sessions() == []
+
+
+@pytest.mark.parametrize("par", ["1", "3"])
+@pytest.mark.parametrize("n,want", [("1", 1), ("2", 2), ("3", 3)])
+def test_bare_opens_are_limited_per_run(monkeypatch, three_miners, n, want, par):
+    _bare_env(monkeypatch, n, MAX_PER_RUN="3", PARALLEL=par)
+    monkeypatch.setattr(fd, "_sleep", lambda s: None)
+
+    cli, logs = _ParLaunchCLI(turns=10), []
+    r = step(_share(MINER, M2, M3), cli, offers_fn=lambda a, mh: [offer(miner=a, min_escrow=10 ** 19, model_hash=mh or MH)], prompts=["a", "b", "c"],
+             log=logs.append)
+    assert len(cli.sessions()) == r["opened"] == want, logs
+
+
+def test_slot_watch_accepts_a_bare_miner_above_the_cap():
+    rows, asked = {"a": [offer(min_escrow=10 ** 19)], "b": [offer(min_escrow=10 ** 19)]}, []
+    monkey = fd.SLOT_WATCH_BATCH
+    eps = ["a"] + [f"x{i}" for i in range(monkey)] + ["b"]
+    fd.poll_offers(lambda e: (asked.append(e), rows.get(e, []))[1], eps, 1, "5", lambda e: e == "a")
+    assert "b" not in asked                                                      # đã có miner mở thẳng được: dừng
+    asked.clear()
+    fd.poll_offers(lambda e: (asked.append(e), rows.get(e, []))[1], eps, 1, "5")
+    assert "b" in asked
+
+
+def test_sdk_hook_checks_room_and_queue_before_a_bare_open(tmp_path):
+    import subprocess
+    node = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text("""export async function assertFinalizedHeadFresh() {}
+export async function signMortal(api, tx, checkpoint, eraPeriod = 64n) {
+    const head = await api.rpc.chain.getFinalizedHead();
+    await assertFinalizedHeadFresh(api, head, Date.now(), eraPeriod);
+    const finalized = 100n;
+    const eraBirth = checkpoint?.height ?? finalized;
+    return Number(eraPeriod);
+}
+""", encoding="utf-8")
+    (tmp_path / "capacity-reservation.js").write_text("""export async function readMinerCapacity(api, miner) { api.seen = miner; return api.room; }
+""", encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { signMortal } from "./flop-submitter.js";
+await import("./capacity-reservation.js");
+const out = {}, A = "aa".repeat(32), B = "bb".repeat(32);
+const id = (h) => ({ toU8a: () => Buffer.from(h, "hex"), toJSON: () => "5" + h.slice(0, 2) });
+const bare = (h, n) => [id(h), ...Array(8).fill(0), n, "Standard"];
+const px = (call, miner, nonce) => "0x99" + call + miner + nonce;
+const registry = { createType: (_t, x) => { const m = x.slice(8, 72), n = x.slice(72);
+  return { method: { args: x.slice(4, 8) === "6700" ? bare(m, n) : [{ miner: id(m), nonce: n }] } }; } };
+const go = async (k, pool, room) => {
+  const c = (i) => ({ callIndex: [0x67, i] });
+  const api = { room, registry, tx: { computeChannel: { openChannel: c(0), openChannelWithOffer: c(1), openChannelWithProfiledOffer: c(2) } },
+    rpc: { author: { pendingExtrinsics: { raw: async () => pool } },
+      chain: { getFinalizedHead: async () => "fin", getHeader: async () => ({ number: 100 }), getBlockHash: async () => "best" } } };
+  try { out[k] = [await signMortal(api, { method: { method: "openChannel", args: bare(A, "07") } }, undefined), api.seen]; } catch (e) { out[k] = e.message; }
+};
+const room = (slots, fits = true) => ({ fits, reason: "fully_reserved", free: 10n * BigInt(slots) + 9n, rate: 10n, block: 9n });
+await go("clear", [px("6700", B, "07")], room(1));
+await go("full", [], room(0, false));
+await go("queued", [px("6700", A, "07"), px("6702", A, "07")], room(2));
+await go("room_left", [px("6700", A, "01")], room(2));
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    p = subprocess.run([node, "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={
+        "PATH": os.environ.get("PATH", ""), "NODE_OPTIONS": f"--import={tmp_path}/{fd.FEE_HOOK_FILE}",
+        "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_SIGN_SLOT_MS": "10", "FLOP_ROOM_CHECK_MS": "200"})
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == {"clear": [32, "5aa"], "full": "miner capacity is fully_reserved at the best block; not signing",
+                                    "queued": "miner capacity is taken by pending opens at the best block; not signing",
+                                    "room_left": [32, "5aa"]}, p.stderr
+
+
+def test_workflow_follows_the_busiest_wallets():
+    yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
+    for k, v in {"OPEN_PRIORITY_FLOP": "0.9", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
+        assert re.search(rf" FLOP_DIRECT_{k}: .*vars\.FLOP_DIRECT_{k} \|\| '{re.escape(v)}' }}}}", yml), k
