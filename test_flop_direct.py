@@ -10124,3 +10124,47 @@ def test_workflow_daily_caps_are_ten_thousand():
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
     got = {k: re.search(rf"^ +{k}: (.*)$", yml, re.M).group(1) for k in ("FLOP_DIRECT_MAX_PER_DAY", "FLOP_MAX_SPEND_PER_DAY")}
     assert "!= '3000' &&" in got["FLOP_DIRECT_MAX_PER_DAY"] and all("|| '10000' }}" in v for v in got.values())
+
+
+def _sized(n, flop, pay="PAID", status="settled", start=0, age=3700):
+    return [{**r, "escrow": str(int(flop * 10 ** 18))} for r in _paid_rows(n, pay, status, age, start)]
+
+
+def test_boost_rates_miners_by_large_deposits_only(monkeypatch, three_miners):
+    """01/01: bốn máy r2d2 trả tốt kênh nhỏ nhưng hoàn 83/110 kênh từ 10 FLOP; tăng tốc mà chấm theo mọi kênh thì dồn cả ví vào đó."""
+    _boost(monkeypatch, group=f"{MINER} {M2}")
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    hist = {MINER: _sized(60, 1) + _sized(30, 20, "REFUNDED", "timedout", 100, 4000),            # nhỏ thì trả, lớn thì hoàn
+            M2: _sized(40, 1, "REFUNDED", "timedout") + _sized(35, 20, start=100, age=4000), M3: _sized(40, 20)}
+    # Số liệu lưu từ trước (chấm theo mọi kênh) nói MINER tốt, M2 chưa có.
+    st = _share(MINER, M2, M3)
+    st[fd.KEY]["miners"][fd._mkey(MINER)]["stab"] = {"at": NOW - 60, "net": ms_net(hist[MINER][:60]), "read": NOW - 60}
+    logs, cli = [], LaunchCLI(channels=(CH,), turns=1)
+    step(st, cli, log=logs.append, prompts=["Q?"], balance_fn=lambda a: Decimal("25"), miner_history_fn=lambda a: hist[a],
+         offers_fn=lambda a, mh: [offer(miner=a, min_escrow=3 * 10 ** 18, model_hash=mh or MH)])
+    s, = cli.sessions()
+    assert M2 in s["cmd"] and MINER not in s["cmd"], logs
+    assert st[fd.KEY]["miners"][fd._mkey(M2)]["stab"]["min"] == fd.BOOST_RATE_MIN_FLOP
+
+
+def ms_net(rows):
+    import miner_stability
+    return miner_stability.net_stats(rows, NOW)
+
+
+def test_boost_does_not_open_on_ratings_made_from_small_deposits(monkeypatch, three_miners):
+    _boost(monkeypatch, group=MINER)
+    monkeypatch.setenv("FLOP_DIRECT_SELECT", "stable")
+    st = _share(MINER)
+    st[fd.KEY]["miners"][fd._mkey(MINER)]["stab"] = {"at": NOW - 60, "net": ms_net(_sized(60, 1)), "read": NOW - 60}
+
+    def down(a):
+        raise OSError("explorer")
+    cli = LaunchCLI(channels=(CH,), turns=1)
+    step(st, cli, prompts=["Q?"], balance_fn=lambda a: Decimal("25"), miner_history_fn=down, offers=[offer(min_escrow=3 * 10 ** 18)])
+    assert cli.sessions() == []
+
+
+def test_deposits_from_ignores_rows_it_cannot_read():
+    rows = [{"escrow": str(10 * 10 ** 18)}, {"escrow": str(10 * 10 ** 18 - 1)}, {"escrow": None}, {}, None, {"escrow": "x"}]
+    assert fd.deposits_from(rows, 10) == rows[:1] and fd.deposits_from(None, 10) == []

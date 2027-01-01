@@ -358,6 +358,21 @@ BOOST_ENV = {"FLOP_DIRECT_MAX_FLOP": "2000", "FLOP_DIRECT_MAX_PER_RUN": "1", "FL
              "FLOP_DIRECT_MT_MIN_SEC": "0", "FLOP_DIRECT_LONG_PROMPT_BYTES": "20000"}
 
 
+BOOST_RATE_MIN_FLOP = 10               # tăng tốc: chấm miner theo kênh cọc từ mức này
+
+
+def deposits_from(rows, flop) -> list:
+    """Các kênh explorer có cọc >= `flop`. 01/01: bốn máy r2d2 trả tốt kênh nhỏ (PAID 40/50) nhưng hoàn 83/110 kênh từ 10 FLOP."""
+    out = []
+    for r in rows or []:
+        try:
+            if int(r.get("escrow")) >= flop * 10 ** 18:
+                out.append(r)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return out
+
+
 def boost_on() -> bool:
     """FLOP_DIRECT_BOOST (mặc định tắt): xem BOOST_ENV."""
     return _env("FLOP_DIRECT_BOOST").lower() in ("on", "1", "true", "yes")
@@ -5860,8 +5875,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     _gate, _gate_logged = {}, set()
     _stab_logged, _stab_cache = set(), {}
 
+    def _rate_min(m) -> int:
+        """Chấm miner theo kênh cọc từ mức này (FLOP), 0 = mọi kênh: tăng tốc dồn cả ví nên kênh nhỏ không nói lên gì."""
+        return BOOST_RATE_MIN_FLOP if boost_on() and prefer_tier(m["miner"], [long_miners()]) == 0 else 0
+
     def _stab_net(m):
         sv = mstate(m).get("stab")
+        if isinstance(sv, dict) and int(sv.get("min") or 0) != _rate_min(m):
+            return None                                   # số liệu chấm theo cỡ cọc khác: coi như chưa có
         lim = STAB_STALE_MAX_SEC if _explorer["down"] else STAB_MAX_AGE_SEC
         if isinstance(sv, dict) and isinstance(sv.get("net"), dict) and 0 <= now - int(sv.get("at") or 0) <= lim:
             return sv["net"]
@@ -5886,7 +5907,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         """Đọc lại kênh của miner từ explorer -> lưu số liệu mạng. True nếu đọc được."""
         import miner_stability
         rows = miner_history_fn(m["miner"])
-        mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(rows, now), "read": int(time.time())}
+        low = _rate_min(m)
+        mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(deposits_from(rows, low) if low else rows, now),
+                             "read": int(time.time()), **({"min": low} if low else {})}
         _stab_cache.pop(_mkey(m["miner"]), None)
         return True
 

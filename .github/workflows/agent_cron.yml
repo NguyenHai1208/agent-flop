@@ -497,11 +497,11 @@ jobs:
           FLOP_DIRECT_LONG_FIRST_SEC: ${{ vars.FLOP_DIRECT_LONG_FIRST_SEC || '3600' }}
           # 27/12 (chủ ví): tạm ngưng miner ngoài nhóm để chạy thử phiên nhiều lượt. off = quá giờ chờ ở trên thì lại dùng miner khác.
           # 01/01 (chủ ví): TĂNG TỐC. Faucet cấp lại 2 x số đã trả miner (trần 10.000 FLOP mỗi 24 giờ), nên mỗi lượt chạy dồn gần cả ví vào MỘT phiên
-          # 1 lượt, được trả thì xin faucet. 'on' đè trần 5 FLOP (thành 400), mức 10 lượt, số phiên và nhóm miner; đặt 'off' là về như cũ.
+          # 1 lượt, được trả thì xin faucet. 'on' đè trần 5 FLOP (thành 2000), mức 10 lượt, số phiên và nhóm miner; đặt 'off' là về như cũ.
           FLOP_DIRECT_BOOST: ${{ vars.FLOP_DIRECT_BOOST || 'on' }}
-          # Máy đang trả nhanh cho ví lạ, kênh cọc 10-60 FLOP đã xong trong 24 giờ: gazille 33/33, coolestmaverick 25/28, nodus 7/7, m2.flop.fyi 9/10,
-          # miner5.r2d2 6/6; ba máy r2d2 còn lại dự phòng. latent-financial.com đang không trả nhanh: 0/214 kênh mở trong 4 giờ qua được trả trong 20 phút.
-          FLOP_DIRECT_BOOST_MINERS: ${{ vars.FLOP_DIRECT_BOOST_MINERS || '5G6A3jc7 5CD96FHF 5EyqNiBM 5CoAeNYJ 5DUfonC6 5CXqB68v 5HZ8BaBf 5Df7LQWw' }}
+          # Kênh cọc từ 10 FLOP đã xong, đọc 01/01 11:50Z (trả/hoàn): m11.flop.fyi 40/1, 204-12-188-117.sslip.io 78/2, nodus 35/5, coolestmaverick
+          # 307/46, gazille 205/55, m2.flop.fyi 38/13. Bỏ bốn máy r2d2: 27/83. latent-financial.com đang không trả nhanh: 0/214 kênh mở trong 4 giờ qua được trả trong 20 phút.
+          FLOP_DIRECT_BOOST_MINERS: ${{ vars.FLOP_DIRECT_BOOST_MINERS || '5EFFcuBp 5HTLihec 5EyqNiBM 5CD96FHF 5G6A3jc7 5CoAeNYJ' }}
           FLOP_DIRECT_LONG_ONLY: ${{ vars.FLOP_DIRECT_LONG_ONLY || 'on' }}
           # 27/12 (chủ ví): riêng nhóm nhiều lượt nhận miner PAID >= 70% (miner khác vẫn 80%); luật timeout và PAID gần đây giữ nguyên. 80 = như cũ.
           FLOP_DIRECT_LONG_MIN_PAID: ${{ vars.FLOP_DIRECT_LONG_MIN_PAID || '70' }}
