@@ -4693,13 +4693,31 @@ def mt_session_timeout(rpc_s: int) -> int:
     return max(need, _int_env("FLOP_DIRECT_MT_SESSION_SEC", 3000, 600, 3000))
 
 
-def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int, indexer: str, name: str) -> list:
+def offer_enclave_key(rows, miner: str) -> str:
+    """Khoá enclave (0x + 64 hex) trong offer còn hạn lâu nhất mà chính miner này ký; '' = không có. Mở thẳng cần khoá này: offer hết hạn lúc
+    mở thì SDK không còn lấy được khoá ("no miner-signed offer or pinned enclave key", 01/01 10:49Z). SDK vẫn bắt miner chứng minh giữ khoá."""
+    best = (-1, "")
+    for r in rows or []:
+        o = r.get("offer") if isinstance(r, dict) else None
+        if not isinstance(o, dict) or not fg.same_account(str(o.get("miner") or ""), miner):
+            continue
+        k = str(o.get("enclaveKey") or "").lower().removeprefix("0x")
+        try:
+            exp = int(str(o.get("expiry") or 0))
+        except ValueError:
+            exp = 0
+        if re.fullmatch(r"[0-9a-f]{64}", k) and exp > best[0]:
+            best = (exp, "0x" + k)
+    return best[1]
+
+
+def mt_command(base, ks: str, network: str, m: dict, max_flop: str, tokens: int, indexer: str, name: str, key: str = "") -> list:
     # Thiếu --rpc-timeout thì SDK chỉ chờ kết nối RPC 10 s (22/12).
     return base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_timeout_ms()), "--keystore", ks,
                    "--password-env", PASSWORD_ENV, "launch", "claude", "--pay", "wallet", "--agent-name", name, "--miner", m["miner"],
                    "--endpoint", m["endpoint"], "--model", m["model"], "--budget-flop", max_flop,
                    "--max-channel-flop", max_flop, "--top-up-flop", max_flop, "--max-tokens", str(tokens),
-                   "--indexer", indexer]
+                   "--indexer", indexer, *(["--enclave-key", key] if key else [])]
 
 
 MT_SINCE_TS = 1797534000            # 17/12 19:00Z: bật kênh nhiều lượt; kênh "force" mở từ đó là kênh nhiều lượt ghi nhầm
@@ -5965,6 +5983,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     _gate[k] = ("explorer lỗi, không chấm được chất lượng", 0, 0)
         return _gate[k]
 
+    _cat_noted = {}                                       # model -> danh mục đã ghi vào cat_seen
     _op_logged, _cat_logged, _cat_sane, _slow_logged, _price_logged = set(), set(), {}, set(), set()
     if isinstance(g.get("op_hold"), dict):
         g["op_hold"] = {k: v for k, v in g["op_hold"].items()
@@ -6099,8 +6118,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 # Catalog là ảnh chụp ngắn hạn (mỗi giá hết hạn sau ~2 phút): một lần đọc thiếu miner không có nghĩa
                 # miner bị loại (18/12: 27/65 miner, kể cả miner được trả nhiều nhất mạng). Nhớ lần thấy gần nhất; chỉ
                 # bỏ qua miner KHÔNG xuất hiện trong catalog suốt CATALOG_SEEN_SEC.
+                # Ghi cho MỌI miner có trong danh mục: miner kín chỗ không tới được bước này nên trước đây không bao giờ được ghi, rồi
+                # một lần đọc thiếu là bị loại (01/01 10:47Z: 5CD96FHF, 5EyqNiBM, 5G6A3jc7).
                 seen = g.setdefault("cat_seen", {})
                 since = int(g.setdefault("cat_seen_since", now))
+                if _cat_noted.get(m["model"]) != (ids := frozenset(cat)):
+                    _cat_noted[m["model"]] = ids
+                    seen.update((_mkey(mm["miner"]), now) for mm in cfg["miners"]
+                                if mm["model"] == m["model"] and any(fg.same_account(x, mm["miner"]) for x in cat))
                 if any(fg.same_account(x, m["miner"]) for x in cat):
                     seen[_mkey(m["miner"])] = now
                 elif now - since < CATALOG_SEEN_SEC or now - int(seen.get(_mkey(m["miner"])) or 0) <= CATALOG_SEEN_SEC:
@@ -6957,7 +6982,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return stop
 
     # canh chỗ trống (slot_watch_sec); ready = miner vừa ký offer trong vòng canh, chưa dùng tới
-    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}, "miss": {}}
+    watch = {"spent": 0, "keys": [], "ready": [], "logged": False, "extra": 0, "fit": {}, "next": {}, "miss": {}, "nocat": {}}
     warm = {"keys": False, "at": None, "ok_at": None}                  # các bước làm trước trong lúc canh (warm_up)
     rescan = {"done": False}                                          # quét lại khi không miner nào đạt nấc
 
@@ -7043,9 +7068,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 s = mstate(x)
                 cc = s.pop("ccap", None)
                 try:
-                    watch["fit"][k] = not blocked(x)
+                    why = blocked(x)
                 finally:
                     s["ccap"] = cc
+                if why == "not_in_catalog":                           # vắng giá thường chỉ 1-2 phút: vòng sau xét lại
+                    watch["nocat"][k] = x
+                    continue
+                watch["nocat"].pop(k, None)
+                watch["fit"][k] = not why
             if watch["fit"][k]:
                 got.append(x)
         return got
@@ -7183,7 +7213,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def can_watch():
         room = deadline is None or clock() + SLOT_WATCH_EVERY + need_sec() <= deadline
         ok = room and watch["spent"] + SLOT_WATCH_EVERY <= slot_watch_sec() and bool(
-            busy_list() or full_long() or (watch["spent"] + SLOT_WATCH_EVERY <= PRICE_WAIT_SEC and price_waiting()))
+            busy_list() or full_long() or (watch["spent"] + SLOT_WATCH_EVERY <= PRICE_WAIT_SEC and (price_waiting() or watch["nocat"])))
         if not ok and watch["logged"] and not watch.get("ended") and watch["keys"]:
             watch["ended"] = True
             log(f"[direct] canh chỗ {watch['spent']}s không miner nào có chỗ"
@@ -7251,7 +7281,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy + full_long())
                             if long_only() and (busy or full_long()) else
                             f"[direct] chờ giá trở lại trong danh mục, tối đa {PRICE_WAIT_SEC}s: "
-                            + ", ".join(f"{x['miner'][:8]}…" for x in price_waiting()) if not busy else
+                            + ", ".join(f"{x['miner'][:8]}…" for x in [*price_waiting(), *watch["nocat"].values()]) if not busy else
                             f"[direct] mọi miner tốt đều kín chỗ hoặc tạm dừng — canh chỗ trống {len(busy)} miner, mỗi "
                             f"{SLOT_WATCH_EVERY}s (tạm dừng: {SLOT_WATCH_PAUSED_EVERY}s), tối đa {slot_watch_sec()}s: "
                             + ", ".join(f"{x['miner'][:8]}…" for x in busy))
@@ -7776,6 +7806,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 if cfg["via"] == "offer" and bare is None:
                     mt_env["FLOP_OFFER_ONLY"] = "1"
+                bare_key = offer_enclave_key(mt_offers, m["miner"]) if bare is not None else ""
+                if bare_key:                               # đã có khoá: khỏi chờ miner ký offer mới (86 s, lỡ chỗ), SDK xin một lần rồi mở thẳng
+                    mt_env.pop("FLOP_OFFER_WAIT_MS", None)
                 if catalog_store is not None and catalog_store.attach(work, {x["model"] for x in cfg["miners"]} | {m["model"]}):
                     mt_env["FLOP_CATALOG_FILE"] = f"{cli_dir.rstrip('/')}/{catalog_store.FILE}"
                 if open_priority_flop() > 0:
@@ -7788,7 +7821,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 env_run.update(mt_env)
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", docker_args=dargs)
             if mt_name:
-                cmd = mt_command(base, ks, network, m, max_flop, tokens, rl.url(), mt_name)
+                cmd = mt_command(base, ks, network, m, max_flop, tokens, rl.url(), mt_name, bare_key)
             else:
                 cmd = base + ["--network", network, *cli_rpc_args(), "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                               "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],

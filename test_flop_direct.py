@@ -9934,3 +9934,60 @@ def test_workflow_boost_group_has_known_endpoints():
     pool = val("MINERS") + ";" + val("MINERS_MORE")
     assert val("BOOST") in ("on", "off") and val("BOOST_MINERS").split()
     assert all(re.search(rf"\b{p}\w+ https://", pool) for p in val("BOOST_MINERS").split())
+
+
+def test_a_bare_open_pins_the_key_from_the_signed_offer(monkeypatch):
+    """01/01 10:49Z: offer hết hạn lúc mở, SDK mất khoá của miner ("no miner-signed offer or pinned enclave key") sau 86 s chờ vô ích."""
+    _bare_env(monkeypatch)
+    row = offer(min_escrow=10 ** 19)
+    row["offer"]["enclaveKey"] = "0x" + "AB" * 32
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    step(_share(MINER), cli, offers=[row], prompts=["Q?"])
+    s, = cli.sessions()
+    assert s["cmd"][s["cmd"].index("--enclave-key") + 1] == "0x" + "ab" * 32 and "FLOP_OFFER_WAIT_MS" not in s["env"]
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    fits = offer(min_escrow=3 * 10 ** 18, max_turns=1024)
+    fits["offer"]["maxDuration"] = "3600"
+    step(_share(MINER), cli, offers=[fits], prompts=["Q?"])                     # mở bằng offer: như cũ
+    s, = cli.sessions()
+    assert "--enclave-key" not in s["cmd"] and s["env"]["FLOP_OFFER_WAIT_MS"] == str(fd.OFFER_WAIT_MS)
+
+
+def test_offer_enclave_key_takes_only_the_miners_own_newest_key():
+    def row(key, exp, miner=MINER):
+        r = offer(miner=miner)
+        r["offer"].update(enclaveKey=key, expiry=exp)
+        return r
+    a, b = "0x" + "aa" * 32, "0x" + "bb" * 32
+    assert fd.offer_enclave_key([row(a, "5"), row(b, "9"), row("0x" + "cc" * 32, "99", M2)], MINER) == b
+    assert fd.offer_enclave_key([row("0x12", "9"), row(None, "9"), row(a, "x"), {}, None, {"offer": 3}], MINER) == a
+    assert fd.offer_enclave_key(None, MINER) == fd.offer_enclave_key([row("--x", "1")], MINER) == ""
+
+
+def _learned(st):
+    st[fd.KEY]["cat_seen_since"] = NOW - fd.CATALOG_SEEN_SEC - 1
+    return st
+
+
+def test_a_full_miner_seen_in_the_catalog_is_remembered(monkeypatch, three_miners):
+    """Miner kín chỗ không tới bước xét danh mục nên không được ghi là có giá: một lần đọc thiếu là mất miner 24 giờ."""
+    st = _learned(_full_group())
+    _long_first(monkeypatch, st, catalog_fn=lambda model: [MINER, M2, M3])
+    assert st[fd.KEY]["cat_seen"][fd._mkey(M2)] == NOW
+    got, *_ = _long_first(monkeypatch, {fd.KEY: {**_full_group()[fd.KEY], "cat_seen_since": 1, "cat_seen": st[fd.KEY]["cat_seen"]}},
+                          now=NOW, free_at=100, catalog_fn=lambda model: [MINER])
+    assert got == [M2]
+
+
+def test_a_full_miner_missing_from_one_catalog_read_is_checked_again(monkeypatch, three_miners):
+    """01/01 10:47Z: 3 miner tốt nhất vắng giá đúng lúc nhìn, bot nhớ cho cả lượt rồi nghỉ sau 1,5 phút thay vì canh 8 phút."""
+    reads = []
+
+    def cat(model):
+        reads.append(1)
+        return [MINER] if len(reads) < 12 else [MINER, M2]
+    got, asked, logs, _ = _long_first(monkeypatch, _learned(_full_group()), free=("m1", "m3"), free_at=100, catalog_fn=cat)
+    assert got == [M2] and len(reads) >= 12 and asked[0][0] > 3, (got, asked[:3], logs)
+    got, asked, logs, _ = _long_first(monkeypatch, _learned(_full_group()), free=("m1", "m2", "m3"), catalog_fn=lambda model: [MINER])
+    assert got == [] and asked == [], (got, asked)                              # vắng giá mãi: không xin offer, không canh vô hạn
+    assert any(M2[:8] in x and "chờ giá trở lại" in x for x in logs), logs
