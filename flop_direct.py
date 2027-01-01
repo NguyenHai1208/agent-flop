@@ -863,6 +863,7 @@ PAUSED_WHY = "miner đang tạm dừng"
 FEE_WHY = "miner từ chối vì phí chain vượt trần phí của miner"
 # Canh cả miner tạm dừng (22/12: ~1/7 ký lại sau 7-15 phút, và đó là các miner cọc 0,99-1,15 của nhóm ưu tiên; miner "hết
 # chỗ" có chỗ lại thì phần lớn đòi 10 FLOP). Hỏi lại không tốn FLOP.
+NO_ROUTE_WHY = "miner không có đường xin offer (404)"
 WATCH_WHY = (BUSY_WHY, PAUSED_WHY)
 
 
@@ -901,7 +902,7 @@ def offer_refusal_wait(why: str) -> tuple:
         return 300, PAUSED_WHY
     if w.startswith("http 404"):
         # Miner không có đường /session/offer (image cũ hoặc endpoint sai): xin lại vô ích, nghỉ lâu.
-        return 6 * 3600, "miner không có đường xin offer (404)"
+        return 6 * 3600, NO_ROUTE_WHY
     return 900, "không đọc được session-offers"
 
 
@@ -3735,9 +3736,10 @@ def read_chain_caps(miners, *, run=None, timeout: int = 150) -> str:
         script = f.read()
     env = {k: v for k, v in os.environ.items() if k in _CHILD_ENV_KEEP or k.startswith(_CHILD_ENV_PREFIXES)}
     env.update(CAPS_RPCS=",".join(chain_caps_rpcs()), CAPS_MINERS=" ".join(sorted(set(miners))),
-               CAPS_MODELS=" ".join(sorted(caps_models())))
+               CAPS_MODELS=" ".join(sorted(caps_models())),
+               CAPS_KEYS=" ".join(sorted(x for x in set(miners) if _is_preferred(x, long_miners()))) if bare_open_max() else "")
     cmd = ["docker", "run", "--rm", "--network", "bridge", "-w", "/app", "--entrypoint", "node",
-           "-e", "CAPS_RPCS", "-e", "CAPS_MINERS", "-e", "CAPS_MODELS", image, "--input-type=module", "-e", script]
+           "-e", "CAPS_RPCS", "-e", "CAPS_MINERS", "-e", "CAPS_MODELS", "-e", "CAPS_KEYS", image, "--input-type=module", "-e", script]
     if run is not None:
         return run(cmd, env, timeout)
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -3760,6 +3762,9 @@ def apply_chain_caps(g: dict, rows: dict, now: int) -> dict:
             st["cap"] = float(cap)
         st["ccap"] = [int(now), 1 if live else 0, 1 if d.get("fits") else 0,
                       round(free / cap, 3) if cap > 0 else 0.0, int(d.get("n") or 0), rate if live else 0]
+        key, model = str(d.get("key") or "").lower(), str(d.get("model") or "").lower()
+        if re.fullmatch(r"0x[0-9a-f]{64}", key) and _HASH_RE.match(model):
+            st["ekey"] = [key, model]
         stats["read"] += 1
         stats["uncal"] += 0 if live else 1
         stats["full"] += 1 if live and not d.get("fits") else 0
@@ -4693,6 +4698,48 @@ def mt_session_timeout(rpc_s: int) -> int:
     return max(need, _int_env("FLOP_DIRECT_MT_SESSION_SEC", 3000, 600, 3000))
 
 
+# computeChannel.minerCapacityReservations (Blake2_128Concat): Vec<{channelId 32 byte, rateGnPerSec u64, lapsesAt u32}>
+_CAP_RES_PREFIX = "0x130ba67ef498736437f36679a246a754b9293717e522de6a6ee9f47d28822524"
+_CAP_RES_SIZE = 44
+
+
+def chain_reserved(call, miner: str) -> int:
+    """Công suất (Gn/block) các kênh đang giữ ở miner, đọc ở block MỚI NHẤT bằng RPC HTTP. `call(method, params)`. Lỗi / sai dạng -> ném."""
+    pk = fg.account_pubkey(miner)
+    if pk is None:
+        raise ValueError("địa chỉ miner sai")
+    raw = call("state_getStorage", [_CAP_RES_PREFIX + hashlib.blake2b(pk, digest_size=16).hexdigest() + pk.hex()])
+    if raw is None:
+        return 0
+    b = bytes.fromhex(str(raw).removeprefix("0x"))
+    mode = b[0] & 3 if b else 3
+    if mode == 3:
+        raise ValueError("danh sách giữ chỗ sai dạng")
+    w = 1 << mode
+    n = int.from_bytes(b[:w], "little") >> 2
+    if len(b) != w + n * _CAP_RES_SIZE:
+        raise ValueError("danh sách giữ chỗ sai dạng")
+    rows = [b[w + i * _CAP_RES_SIZE:w + (i + 1) * _CAP_RES_SIZE] for i in range(n)]
+    block = int(str(call("chain_getHeader", [])["number"]), 16) if rows else 0
+    return sum(int.from_bytes(r[32:40], "little") for r in rows if int.from_bytes(r[40:44], "little") > block)
+
+
+def chain_offer(m: dict, st: dict, now: int, limit) -> dict | None:
+    """Dòng thay cho offer của miner KHÔNG có đường xin offer, chỉ để lập kế hoạch mở thẳng (không có chữ ký, không đưa cho SDK).
+    None = không mở thẳng được: chưa biết khoá / phần công suất, khác model, hay cọc trên `limit`."""
+    k, dep = (st or {}).get("ekey"), bare_deposit(st, now, limit)
+    if dep is None or not isinstance(k, list) or len(k) != 2 or not st.get("cap") \
+            or (m.get("model_hash") and str(m["model_hash"]).lower() != k[1]):
+        return None
+    return {"chain": True, "offer": {"miner": m["miner"], "modelHash": k[1], "enclaveKey": k[0], "minEscrow": str(int(dep * 10 ** 18)),
+                                     "maxDuration": str(BARE_BLOCKS), "maxTurns": BARE_MAX_TURNS}}
+
+
+def signed_offers(rows) -> list:
+    """Bỏ các dòng chain_offer: SDK chỉ được nhận offer miner ký."""
+    return [r for r in rows or [] if not (isinstance(r, dict) and r.get("chain"))]
+
+
 def offer_enclave_key(rows, miner: str) -> str:
     """Khoá enclave (0x + 64 hex) trong offer còn hạn lâu nhất mà chính miner này ký; '' = không có. Mở thẳng cần khoá này: offer hết hạn lúc
     mở thì SDK không còn lấy được khoá ("no miner-signed offer or pinned enclave key", 01/01 10:49Z). SDK vẫn bắt miner chứng minh giữ khoá."""
@@ -5218,7 +5265,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              indexer_url=None, own_channels_fn=None, checkpoint=None, checkpoint_disk=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, rpc_pick_fn=None, own_txs_fn=None, miner_channels_fn=None,
              chain_channels_fn=None, ready_fn=None, miner_info_fn=None, request_offer_fn=None, watch_offer_fn=None, fee_mult_fn=None,
-             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None) -> dict:
+             tick_fn=None, catalog_fn=None, catalog_store=None, focus=None, miner_history_fn=None,
+             chain_reserved_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -6318,6 +6366,50 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # thất bại force-open của chính ví không hiện trên explorer nên luật "đang hỏng" không bắt được trường hợp này.
     # Chỉ đọc explorer khi còn ít nhất 2 miner (một miner thì thứ tự không đổi; bỏ qua do "stale" vẫn xét trong blocked).
     rr = [miners[(start + j) % len(miners)] for j in range(len(miners))]
+
+    no_route = set()                      # miner trả 404 khi xin offer trong lượt này: xem chỗ trống thẳng trên chain
+    by_ep = {str(x["endpoint"]).rstrip("/"): x for x in rr if x.get("endpoint")}
+
+    def chain_row(x):
+        """chain_offer của miner khi được phép mở thẳng, không thì None."""
+        if (chain_reserved_fn is None or cfg["via"] != "offer" or cfg.get("max_flop") is None or cfg.get("escrow_all")):
+            return None
+        return chain_offer(x, mstate(x), now, cfg["max_flop"])
+
+    def or_chain(ask):
+        """`ask(endpoint)`, riêng miner không có đường xin offer thì trả lời bằng chỗ trống đọc trên chain. 01/01: 5EyqNiBM trả 404 nên
+        bị nghỉ 6 giờ, trong khi ví khác mở thẳng ở đó 77 kênh mỗi giờ."""
+        def f(ep):
+            e = str(ep).rstrip("/")
+            x = by_ep.get(e)
+            row = chain_row(x) if x is not None else None
+            if row is None:
+                return ask(ep)
+            k = _mkey(x["miner"])
+            if k not in no_route:
+                rows = ask(ep)
+                if rows or not str(OFFER_STATUS.get(e) or "").startswith("HTTP 404"):
+                    return rows
+                no_route.add(k)
+                log(f"[direct] miner {x['miner'][:8]}… không có đường xin offer — canh chỗ trống thẳng trên chain")
+            try:
+                used = chain_reserved_fn(x["miner"])
+            except Exception as err:
+                OFFER_STATUS[e] = f"không đọc được chỗ trống trên chain ({type(err).__name__})"
+                return []
+            if used + channel_share(mstate(x), now) <= int(mstate(x).get("cap") or 0):
+                OFFER_STATUS.pop(e, None)
+                return [row]
+            OFFER_STATUS[e] = "no free capacity (on-chain)"
+            return []
+        return f
+    if chain_reserved_fn is not None:
+        request_offer_fn = or_chain(request_offer_fn) if request_offer_fn is not None else None
+        watch_offer_fn = or_chain(watch_offer_fn) if watch_offer_fn is not None else None
+        for x in rr:                      # lượt trước cho nghỉ 6 giờ chỉ vì 404
+            if mstate(x).get("wait_why") == NO_ROUTE_WHY and chain_row(x) is not None:
+                mstate(x).pop("wait_until", None)
+                mstate(x).pop("wait_why", None)
     if len(rr) > 1 and miner_channels_fn is not None and _health_on():
         _rank = {"ok": 0, "unknown": 1, "new": 1, "stale": 2}
         def _tier(st_m):
@@ -6842,7 +6934,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             c = st.get("ccap")
             c = list(c) if isinstance(c, list) and len(c) >= 5 else [0, 1, 0, 0.0, 0, 0]
             c[0], c[1], c[2], c[3] = int(now), 1, 0, 0.0
-            long_hold["refused"].add(_mkey(m["miner"]))
+            if _mkey(m["miner"]) not in no_route:              # xem chỗ trên chain thì không có cảnh ký mãi mà chain vẫn kín
+                long_hold["refused"].add(_mkey(m["miner"]))
             st.update(ccap=c, wait_until=now + 180, wait_why=BUSY_WHY)
             watch["fit"].pop(_mkey(m["miner"]), None)
             if "minercapacityfullyreserved" in low:
@@ -7413,8 +7506,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                 + f" sau {watch['spent']} giây canh — mở ngay")
                             watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
                         note_ask(mstate(m), _flop(o0.get("minEscrow")), now, cfg.get("max_flop") or cfg.get("escrow_cap"))
-                        log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
-                            f"FLOP, maxDuration {o0.get('maxDuration')} block")
+                        if signed_offers(asked[k]):
+                            log(f"[direct] miner {m['miner'][:8]}… ký offer: minEscrow {_flop_str(_flop(o0.get('minEscrow')) or Decimal(0))} "
+                                f"FLOP, maxDuration {o0.get('maxDuration')} block")
                 if not asked.get(k) and not offer_declined(direct_why):
                     if k not in offer_cache:
                         offer_cache[k] = read_mailbox(offers_fn, m["miner"], m["model_hash"], down=mail_down,
@@ -7451,13 +7545,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     continue
                 if max_flop is not None and not cfg.get("escrow_all"):
                     room = min(x for x in (Decimal(str(max_flop)), avail()) if x is not None)
-                    bare = bare_deposit(st, now, room) if info["min_escrow"] > room else None
+                    by_chain = len(signed_offers(rows)) < len(rows)   # miner không có đường xin offer: chỉ mở thẳng được
+                    bare = bare_deposit(st, now, room) if info["min_escrow"] > room or by_chain else None
                     if bare is not None and bare_left() <= 0:
                         st.update(wait_until=now + MIN_SESSION_RECHECK_SEC, wait_why="bare quota")
                         last = ("no_offer", "đủ số phiên mở thẳng của lượt này")
                         continue
                     if bare is not None:
-                        log(f"[direct] miner {m['miner'][:8]}… đòi cọc {_flop_str(info['min_escrow'])} FLOP trong offer — mở thẳng với cọc "
+                        log(f"[direct] miner {m['miner'][:8]}… " + ("còn chỗ trên chain" if by_chain else
+                            f"đòi cọc {_flop_str(info['min_escrow'])} FLOP trong offer") + " — mở thẳng với cọc "
                             f"{_flop_str(bare)} FLOP ({channel_share(st, now)} Gn/block x {BARE_BLOCKS} block)")
                         plan_rows = bare_rows(_mt_offers(m), bare)
                         info = {**info, "min_escrow": bare, "max_duration": BARE_BLOCKS, "min_duration": BARE_BLOCKS}
@@ -7781,7 +7877,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if asked.get(_mkey(m["miner"])) and cfg["via"] != "force":
                 if rl is None:
                     rl = relay = OfferRelay()
-                rl.put(m["miner"], asked[_mkey(m["miner"])])
+                rl.put(m["miner"], signed_offers(asked[_mkey(m["miner"])]))
                 env_run["FLOP_INDEXER_URL"] = rl.url()
                 dargs = ("--add-host", "host.docker.internal:host-gateway")
             elif indexer_url:
@@ -7797,7 +7893,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if rl is None:
                     rl = relay = OfferRelay()
                 mt_offers = _mt_offers(m)
-                rl.put(m["miner"], mt_offers)
+                rl.put(m["miner"], signed_offers(mt_offers))
                 env_run.pop("FLOP_INDEXER_URL", None)
                 dargs = ()
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"

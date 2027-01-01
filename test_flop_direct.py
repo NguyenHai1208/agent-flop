@@ -9994,3 +9994,125 @@ def test_a_full_miner_missing_from_one_catalog_read_is_checked_again(monkeypatch
     got, asked, logs, _ = _long_first(monkeypatch, _learned(_full_group()), free=("m1", "m2", "m3"), catalog_fn=lambda model: [MINER])
     assert got == [] and asked == [], (got, asked)                              # vắng giá mãi: không xin offer, không canh vô hạn
     assert any(M2[:8] in x and "chờ giá trở lại" in x for x in logs), logs
+
+
+def _reservations(*rows):
+    """SCALE Vec<{channelId, rateGnPerSec u64, lapsesAt u32}>."""
+    n = len(rows) << 2
+    head = bytes([n]) if len(rows) < 64 else (n | 1).to_bytes(2, "little")
+    return "0x" + (head + b"".join(b"\x07" * 32 + r.to_bytes(8, "little") + e.to_bytes(4, "little") for r, e in rows)).hex()
+
+
+def _chain(raw, block=100):
+    calls = []
+
+    def call(method, params):
+        calls.append((method, params))
+        return raw if method == "state_getStorage" else {"number": hex(block)}
+    call.calls = calls
+    return call
+
+
+def test_chain_reserved_reads_the_capacity_held_right_now():
+    nodus = "5EyqNiBM2VnwLzVyJ34oP22Kb3XWkmciBqZJtn757EdxR2tw"
+    call = _chain(_reservations((5562, 101), (5562, 100), (30, 500)))
+    assert fd.chain_reserved(call, nodus) == 5592                                # chỗ hết hạn ở block 100 không còn tính
+    assert call.calls[0][1] == ["0x130ba67ef498736437f36679a246a754b9293717e522de6a6ee9f47d28822524b66a20e4d145f23c169eb09ac4962633"
+                                "80fdc7f404511fa33dae39b9bdeaa0e95078e90347103c437e691c9b0005b076"]      # khoá lưu trữ đọc từ chain thật 01/01
+    assert fd.chain_reserved(_chain(_reservations(*[(1, 200)] * 70)), nodus) == 70
+    assert fd.chain_reserved(_chain(None), nodus) == fd.chain_reserved(_chain("0x00"), nodus) == 0
+    for bad in ("0x", "0x0401", _reservations((1, 2)) + "00", "0x03ff"):
+        with pytest.raises(ValueError):
+            fd.chain_reserved(_chain(bad), nodus)
+    with pytest.raises(ValueError):
+        fd.chain_reserved(_chain(None), "abc")
+
+
+KEY1 = "0x" + "cd" * 32
+
+
+def _no_route(monkeypatch, used, st=None, watch="0", why="HTTP 404", bal="16.78", **kw):
+    """Một miner trả `why` khi xin offer; `used(i)` = công suất đang giữ ở lần đọc chain thứ i. -> (CLI, log, số lần xin, state, offer đưa SDK)"""
+    _bare_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", watch)
+    clk, logs, asks, reads, seen = [float(NOW)], [], [], [], []
+    monkeypatch.setattr(fd, "_sleep", lambda s: clk.__setitem__(0, clk[0] + s))
+    put = fd.OfferRelay.put
+    monkeypatch.setattr(fd.OfferRelay, "put", lambda self, m, rows: (seen.append(list(rows)), put(self, m, rows))[1])
+
+    def ask(ep):
+        asks.append(ep)
+        fd.OFFER_STATUS[ep.rstrip("/")] = why
+        return []
+
+    def reserved(miner):
+        reads.append(miner)
+        v = used(len(reads))
+        if isinstance(v, Exception):
+            raise v
+        return v
+    st = st or _share(MINER, cap=100000.0, ekey=[KEY1, MH])
+    st[fd.KEY]["image"] = fd.DEFAULT_IMAGE                                       # không thì "image CLI mới" xoá hết giờ nghỉ
+    cli = LaunchCLI(channels=(CH,), turns=10)
+    step(st, cli, offers=[], prompts=["Q?"], log=logs.append, clock=lambda: clk[0], request_offer_fn=ask, watch_offer_fn=ask,
+         chain_reserved_fn=reserved, balance_fn=lambda a: Decimal(bal), **kw)
+    return cli, logs, asks, st, seen
+
+
+def test_a_miner_without_an_offer_route_is_opened_from_chain_room(monkeypatch):
+    """01/01 10:59Z: 5EyqNiBM trả 404 nên bị nghỉ 6 giờ, trong khi ví khác mở thẳng ở đó 77 kênh mỗi giờ."""
+    cli, logs, asks, st, seen = _no_route(monkeypatch, lambda i: 80000)
+    s, = cli.sessions()
+    assert s["cmd"][s["cmd"].index("--enclave-key") + 1] == KEY1, logs
+    assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "3.04" and "FLOP_OFFER_ONLY" not in s["env"]
+    assert len(asks) == 1 and seen and all(r == [] for r in seen)                # dòng đọc từ chain không đưa cho SDK như offer
+    assert any("còn chỗ trên chain — mở thẳng với cọc 3.04" in x for x in logs) and not any("ký offer" in x for x in logs)
+
+
+def test_a_full_miner_without_an_offer_route_is_watched_on_chain(monkeypatch):
+    cli, logs, asks, st, _ = _no_route(monkeypatch, lambda i: 80001 if i < 5 else 80000, watch="60")
+    assert len(cli.sessions()) == 1 and len(asks) == 1, logs
+    cli, logs, asks, st, _ = _no_route(monkeypatch, lambda i: 80001, watch="60")
+    assert cli.sessions() == [] and st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_why"] == fd.BUSY_WHY, logs
+    cli, *_ = _no_route(monkeypatch, lambda i: OSError("rpc"), watch="60")
+    assert cli.sessions() == []                                                  # không đọc được chain: không mở
+
+
+@pytest.mark.parametrize("bad", [{"ekey": None}, {"ekey": [KEY1, "0x" + "99" * 32]}, {"cap": None}, {"ccap": [NOW, 1, 1, 0.5, 3, 64633]}])
+def test_no_route_miner_rests_when_it_cannot_be_opened_bare(monkeypatch, bad):
+    m = {"cap": 100000.0, "ekey": [KEY1, MH], **bad}
+    monkeypatch.setenv("FLOP_DIRECT_MODEL_HASH", MH)
+    cli, logs, asks, st, _ = _no_route(monkeypatch, lambda i: 0, _share(MINER, **m))
+    assert cli.sessions() == [] and st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_until"] > NOW, logs
+
+
+def test_old_404_rest_is_lifted_only_when_the_chain_can_be_used(monkeypatch):
+    rest = {"wait_until": NOW + 9000, "wait_why": fd.NO_ROUTE_WHY, "cap": 100000.0}
+    assert len(_no_route(monkeypatch, lambda i: 0, _share(MINER, ekey=[KEY1, MH], **rest))[0].sessions()) == 1
+    assert _no_route(monkeypatch, lambda i: 0, _share(MINER, **rest))[0].sessions() == []
+    other = {**rest, "wait_why": "lý do khác"}
+    assert _no_route(monkeypatch, lambda i: 0, _share(MINER, ekey=[KEY1, MH], **other))[0].sessions() == []
+
+
+def test_a_miner_with_an_offer_route_never_uses_chain_rows(monkeypatch):
+    cli, logs, asks, st, _ = _no_route(monkeypatch, lambda i: 0, why="no free capacity")
+    assert cli.sessions() == [] and st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_why"] == fd.BUSY_WHY
+
+
+def test_an_unaffordable_chain_miner_is_not_opened(monkeypatch):
+    assert _no_route(monkeypatch, lambda i: 0, bal="3")[0].sessions() == []
+
+
+def test_chain_caps_keep_the_enclave_key_for_group_miners_only(monkeypatch):
+    _bare_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", MINER[:8])
+    got = {}
+    fd.read_chain_caps([MINER, M2], run=lambda cmd, env, t: got.update(env=env, cmd=cmd) or "")
+    assert got["env"]["CAPS_KEYS"] == MINER and "CAPS_KEYS" in got["cmd"]
+    g = {}
+    row = {"cap": "100", "free": "50", "rate": "10", "live": True, "fits": True, "n": 5}
+    fd.apply_chain_caps(g, {MINER: {**row, "key": KEY1, "model": MH}, M2: {**row, "key": "0x12", "model": MH}}, NOW)
+    assert g["miners"][fd._mkey(MINER)]["ekey"] == [KEY1, MH.lower()] and "ekey" not in g["miners"][fd._mkey(M2)]
+    monkeypatch.setenv("FLOP_DIRECT_BARE_OPEN", "0")
+    fd.read_chain_caps([MINER], run=lambda cmd, env, t: got.update(env=env) or "")
+    assert got["env"]["CAPS_KEYS"] == ""
