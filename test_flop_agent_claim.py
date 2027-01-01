@@ -1586,3 +1586,12 @@ def test_a_failed_faucet_read_is_not_taken_for_a_wrong_network(monkeypatch, stat
         assert out.startswith("chain-mismatch:devnet") and rec["next_ts"] == at + 3600       # sai mạng thật: vẫn không ký, nghỉ lâu
     else:
         assert out == f"error-read:HTTP{status}" and rec["next_ts"] == at + fac.SPREAD_ERROR_RETRY
+
+
+@pytest.mark.parametrize("amount,kept", [(25, 25), (3400, 3400), (10000, 10000), (25 * 10 ** 18, None)])
+def test_large_refills_are_recorded_up_to_the_faucet_cap(amount, kept):
+    """Faucet cấp gấp đôi số đã chi, tới 10.000 FLOP mỗi 24 giờ: khoản trên 1.000 từng bị coi là sai đơn vị."""
+    get = _flaky_get(0, [])
+    rec, out, alert = fac.run_step({}, KEY, ADDR, NOW, get, _post([(200, {"success": True, "amount": amount, "txHash": "0x9"}, None)], []))
+    assert out == "claimed" and rec["claims"][-1]["amount"] == kept
+    assert (f"nhận {amount:g} FLOP" if kept else "nhận ? FLOP") in alert

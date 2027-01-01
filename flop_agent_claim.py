@@ -37,7 +37,7 @@ SIG_FAIL_PAUSE = 7 * DAY
 REFUSE_MIN = 6 * 3600              # bị từ chối không kèm giờ chờ -> thử lại sau ≥ 6 giờ
 NETWORK_RETRY = 900                # lỗi mạng / 5xx -> 15 phút, GIỮ nonce (gửi lại an toàn)
 CLOSED_RETRY = 600                 # faucet đóng / hết tiền -> kiểm lại sau 10 phút (chỉ đọc /limits, kể cả ngoài khung)
-MAX_AMOUNT = 1000.0                # làn agent cấp 10; số lớn hơn mức này là đơn vị sai -> không tin
+MAX_AMOUNT = 10000.0               # trần cấp của faucet mỗi ví / 24 giờ; số lớn hơn mức này là đơn vị sai -> không tin
 # Khoản người khác chuyển vào NHỎ hơn mức này không phải faucet (faucet cấp 10 / 25 FLOP). Testnet 29/11 08:32Z: một ví
 # lạ chuyển 0.001 FLOP vào ví agent -> bị đọc thành "đã nhận faucet", lịch xin tự hoãn 24 giờ dù chưa nhận gì.
 MIN_GRANT = 1.0
