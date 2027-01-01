@@ -3884,7 +3884,10 @@ def _claim_finish(state: dict, res) -> str:
         rec, outcome, alert = res
         if outcome in ("wait", "wait-slot"):
             return outcome
-        print(f"[claim] faucet testnet: {outcome}")
+        nxt = rec.get("next_ts")
+        # 01/01 17:21Z: 429 daily_cap (quỹ chung cạn) kèm giờ hẹn, nhật ký không ghi nên không biết bot nghỉ tới lúc nào.
+        print(f"[claim] faucet testnet: {outcome}" + (
+            f" — xin lại từ {time.strftime('%d/%m %H:%M:%SZ', time.gmtime(nxt))}" if isinstance(nxt, (int, float)) and nxt > 0 else ""))
         if alert:
             _telegram_send(alert)
         sec = {k: rec.pop(k) for k in _RECEIPT_FIELDS if k in rec}
