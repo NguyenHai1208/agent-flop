@@ -111,7 +111,7 @@ def test_off_by_default_makes_no_calls(monkeypatch):
     ("FLOP_DIRECT_MINER", "5notanaddress", "không phải địa chỉ SS58"),
     ("FLOP_DIRECT_ENDPOINT", "http://miner.example", "https://"),
     ("FLOP_DIRECT_MODEL", "qwen; rm -rf /", "ký tự lạ"),
-    ("FLOP_DIRECT_MAX_FLOP", "999", "<= 400"),
+    ("FLOP_DIRECT_MAX_FLOP", "2001", "<= 2000"),
     ("FLOP_DIRECT_MAX_FLOP", "-1", "số dương"),
     ("FLOP_DIRECT_VIA", "force", "FLOP_DIRECT_ALLOW_FORCE=on"),
     ("FLOP_DIRECT_VIA", "auto", "FLOP_DIRECT_ALLOW_FORCE=on"),
@@ -545,8 +545,9 @@ def test_offer_above_the_escrow_cap_is_not_bought(monkeypatch):
     assert r["outcome"] == "no_offer" and "FLOP_DIRECT_ESCROW_CAP" in r["reason"] and cli.calls == []
     monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "3")
     assert step({}, CLI(), offers=[offer(min_escrow=2 * 10 ** 18)])["outcome"] == "opened"
-    monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "5000")                 # trần cứng 400 vẫn áp
-    assert step({}, CLI(), offers=[offer(min_escrow=500 * 10 ** 18)])["outcome"] == "no_offer"
+    monkeypatch.setenv("FLOP_DIRECT_ESCROW_CAP", "5000")                 # trần cứng 2000 vẫn áp
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_DAY", "10000")
+    assert step({}, CLI(), offers=[offer(min_escrow=2001 * 10 ** 18)])["outcome"] == "no_offer"
 
 
 def test_no_offer_means_no_cli_call():
@@ -4557,12 +4558,12 @@ def test_prefer_tiers_split_on_pipe(monkeypatch):
 
 
 
-def test_one_session_takes_balance_minus_reserve_and_fees_between_4_and_400(monkeypatch):
+def test_one_session_takes_balance_minus_reserve_and_fees_between_4_and_2000(monkeypatch):
     _escrow_all(monkeypatch, per_day="5000")
     monkeypatch.setenv("FLOP_DIRECT_ESCROW_SPLIT", "1")
     monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "5")
     monkeypatch.setenv("FLOP_DIRECT_FEE_PER_SESSION", "1")
-    for bal, want in (("57.3", "51.3"), ("900", "400")):
+    for bal, want in (("57.3", "51.3"), ("3000", "2000")):
         cli = CLI()
         r = step({}, cli, balance_fn=lambda a, b=bal: Decimal(b), offers=[offer(min_escrow=5 * 10 ** 17)])
         run = cli.sessions()[0]["cmd"]
@@ -9915,12 +9916,12 @@ def test_boost_opens_bare_when_the_offer_is_above_the_wallet(monkeypatch):
     assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "14.66" and "FLOP_OFFER_ONLY" not in s["env"]
 
 
-@pytest.mark.parametrize("day,want", [("1000", "400"), ("25", "25")])
+@pytest.mark.parametrize("day,want", [("10000", "2000"), ("25", "25")])
 def test_boost_never_passes_the_session_or_daily_cap(monkeypatch, day, want):
     _boost(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_DAY", day)
     cli = LaunchCLI(channels=(CH,), turns=1)
-    step(_share(MINER), cli, offers=[offer(min_escrow=3 * 10 ** 18)], prompts=["Q?"], balance_fn=lambda a: Decimal("900"))
+    step(_share(MINER), cli, offers=[offer(min_escrow=3 * 10 ** 18)], prompts=["Q?"], balance_fn=lambda a: Decimal("5000"))
     s, = cli.sessions()
     assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == want
 

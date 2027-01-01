@@ -71,7 +71,7 @@ DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.928"
 # to the miner (D-0403), so the escrow is the cost, not a ceiling". Không đặt FLOP_DIRECT_MAX_FLOP -> escrow =
 # minEscrow của offer miner công bố (mức thấp nhất miner nhận), kẹp dưới FLOP_DIRECT_ESCROW_CAP.
 DEFAULT_ESCROW_CAP = Decimal("100")  # trần escrow MỘT phiên (FLOP_DIRECT_ESCROW_CAP)
-HARD_MAX_FLOP = Decimal("400")       # trần cứng mỗi phiên, kể cả khi cấu hình sai (14/12: 200 -> 400 theo yêu cầu)
+HARD_MAX_FLOP = Decimal("2000")      # trần cứng mỗi phiên, kể cả khi cấu hình sai (14/12: 200 -> 400, 01/01: -> 2000 theo yêu cầu)
 DEFAULT_MIN_SESSION_FLOP = Decimal("4")   # cọc tối thiểu một phiên khi "dồn số dư": dưới mức này thì chờ faucet
 # ĐỊNH CỠ PHIÊN (đo devnet 2026-11-13): mọi model trong registry giá 0.003 FLOP/GFLOP (epochPricePerGflop 3e15 raw),
 # kênh thật khớp 0.00288–0.00299; công suất miner hiệu chuẩn 10–130 GFLOP/s. Một miner chạy liên tục chi được
@@ -353,7 +353,7 @@ def _env(name: str, default: str = "") -> str:
 
 # TĂNG TỐC (01/01, chủ ví): dồn gần cả ví vào MỘT phiên một lượt ở miner trả nhanh rồi xin faucet, vì faucet cấp lại 2 x số đã trả miner
 # (trần 10.000 FLOP mỗi 24 giờ). Một công tắc đè các mức dưới đây; tắt là mọi mức về như workflow đặt.
-BOOST_ENV = {"FLOP_DIRECT_MAX_FLOP": "400", "FLOP_DIRECT_MAX_PER_RUN": "1", "FLOP_DIRECT_PARALLEL": "1", "FLOP_DIRECT_SESSIONS_PER_MINER": "1",
+BOOST_ENV = {"FLOP_DIRECT_MAX_FLOP": "2000", "FLOP_DIRECT_MAX_PER_RUN": "1", "FLOP_DIRECT_PARALLEL": "1", "FLOP_DIRECT_SESSIONS_PER_MINER": "1",
              "FLOP_DIRECT_MT_TURNS": "1", "FLOP_DIRECT_MT_MIN_TURNS": "1", "FLOP_DIRECT_MIN_SESSION_TURNS": "1", "FLOP_DIRECT_MT_TURNS_MAX": "0",
              "FLOP_DIRECT_MT_MIN_SEC": "0", "FLOP_DIRECT_LONG_PROMPT_BYTES": "20000"}
 
