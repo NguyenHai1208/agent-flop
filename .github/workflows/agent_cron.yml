@@ -374,8 +374,8 @@ jobs:
           # Trần chi tuyệt đối của gateway, FLOP (mặc định 100/lượt, 2500/ngày UTC; 0 = tắt).
           FLOP_GATEWAY_MAX_PER_RUN: ${{ vars.FLOP_GATEWAY_MAX_PER_RUN }}
           FLOP_GATEWAY_MAX_PER_DAY: ${{ vars.FLOP_GATEWAY_MAX_PER_DAY }}
-          # Trần CHUNG mỗi ngày UTC cho CẢ HAI đường mua (gateway + trực tiếp), FLOP. Trống = 2500; 0 = tắt.
-          FLOP_MAX_SPEND_PER_DAY: ${{ vars.FLOP_MAX_SPEND_PER_DAY }}
+          # Trần CHUNG mỗi ngày UTC cho CẢ HAI đường mua (gateway + trực tiếp), FLOP. 0 = tắt. 01/01: 2500 -> 10000 cùng trần mở phiên.
+          FLOP_MAX_SPEND_PER_DAY: ${{ vars.FLOP_MAX_SPEND_PER_DAY || '10000' }}
           # Ngân sách FLOP tối đa cho MỖI allowance gateway (mặc định trống = rải cả quota; quota LÀ FLOP,
           # devnet: tới 20.000 FLOP/24h do gateway cấp, không phải tiền ví). Trần ngày: MAX_PER_DAY.
           FLOP_GATEWAY_BUDGET_FLOP: ${{ vars.FLOP_GATEWAY_BUDGET_FLOP }}
@@ -565,7 +565,8 @@ jobs:
           FLOP_DIRECT_FIT_LIFETIME: ${{ vars.FLOP_DIRECT_FIT_LIFETIME }}
           # Khớp faucet làn agent (10 FLOP/24h, nạp lại khi đã chi), chừa phí giao dịch.
           # 11/12: mở trần ngày lên 1000 theo yêu cầu — chi thật vẫn do số dư ví (faucet) giới hạn.
-          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY || '1000' }}
+          # 01/01: 10000 theo yêu cầu. Biến repo cùng tên còn giá trị cũ 3000 -> bỏ qua đúng giá trị đó; đặt số khác thì vẫn dùng.
+          FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY != '3000' && vars.FLOP_DIRECT_MAX_PER_DAY || '10000' }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
           # 08/12: tắt mặc định — một phiên lớn/ngày, rải đều sẽ cắt nhỏ phiên.

@@ -10116,3 +10116,14 @@ def test_chain_caps_keep_the_enclave_key_for_group_miners_only(monkeypatch):
     monkeypatch.setenv("FLOP_DIRECT_BARE_OPEN", "0")
     fd.read_chain_caps([MINER], run=lambda cmd, env, t: got.update(env=env) or "")
     assert got["env"]["CAPS_KEYS"] == ""
+
+
+def test_workflow_daily_caps_are_ten_thousand():
+    """Biến repo FLOP_DIRECT_MAX_PER_DAY = 3000 (giá trị cũ) không được đè trần mới; trần chung không được thấp hơn."""
+    import yaml
+    env = {}
+    for job in yaml.safe_load(open(".github/workflows/agent_cron.yml", encoding="utf-8"))["jobs"].values():
+        for s in job["steps"]:
+            env.update(s.get("env") or {})
+    assert "!= '3000' &&" in env["FLOP_DIRECT_MAX_PER_DAY"]
+    assert all("|| '10000' }}" in env[k] for k in ("FLOP_DIRECT_MAX_PER_DAY", "FLOP_MAX_SPEND_PER_DAY"))
