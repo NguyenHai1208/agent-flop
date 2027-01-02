@@ -7424,6 +7424,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         except Exception:
             pass
 
+    def standby_skip(x, why):
+        """Ghi một lần mỗi lý do vì sao miner chờ sẵn không được chuẩn bị. 02/01: bốn lượt liền không chờ sẵn mà log không nói gì."""
+        key = ("standby", _mkey(x["miner"]), why)
+        if in_boost(x) and prefer_tier(x["miner"], [standby_miners()]) == 0 and key not in _stab_logged:
+            _stab_logged.add(key)
+            log(f"[direct] miner {x['miner'][:8]}… chưa chuẩn bị sẵn được: {why}")
+
     def watch_round(busy):
         """Một vòng canh: chờ rồi hỏi lại các miner `busy` (và miner full_long()); miner ký thì thả ra cho vòng chính mở phiên."""
         full = {_mkey(x["miner"]) for x in full_long()}
@@ -7447,6 +7454,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             wait_s, wait_why = offer_refusal_wait(why)
             if not rows and wait_why == BUSY_WHY:
                 packed.append(x)
+            elif not rows:
+                standby_skip(x, wait_why)
             if not rows and wait_why == PAUSED_WHY and not long_only():
                 watch["next"][k] = watch["spent"] + SLOT_WATCH_PAUSED_EVERY
             low = offer_rows_min(rows)
@@ -7490,6 +7499,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         for x in sorted(packed, key=lambda x: int(mstate(x).get("standby_at") or 0)) if not free else []:
             k, s, row = _mkey(x["miner"]), mstate(x), chain_row(x)
             if row is None or no_price(x) or not standby_room(x, need_sec()):
+                standby_skip(x, "chưa đủ dữ liệu để mở thẳng" if row is None else "vắng giá" if no_price(x) else
+                             "hết giờ canh, hết lượt mở thẳng hoặc đủ số lần mất phí")
                 continue
             if isinstance(s.get("ccap"), list) and len(s["ccap"]) > 2:
                 s["ccap"][2] = 1

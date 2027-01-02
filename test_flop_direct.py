@@ -8036,6 +8036,10 @@ def test_a_full_standby_miner_gets_a_prepared_session(monkeypatch):
 def test_no_session_is_prepared_when_it_is_not_allowed(monkeypatch, kw):
     s, logs, _ = _standby(monkeypatch, ["ok"], **kw)
     assert s == [], logs
+    said = [x for x in logs if "chưa chuẩn bị sẵn được" in x]                # lý do phải có trong log, mỗi lý do một lần
+    if "why" in kw:
+        assert len(said) == 1 and fd.PAUSED_WHY in said[0], logs
+    assert len(said) == len(set(said))
 
 
 def test_prepared_sessions_stop_for_the_day_after_two_signed_opens_that_failed(monkeypatch):
