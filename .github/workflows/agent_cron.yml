@@ -618,7 +618,8 @@ jobs:
           # 31/12 (chủ ví): tắt mức chừa 4,5. Còn 0,02 để ví không xuống dưới số dư tối thiểu của chain (0,01) và bot vẫn dừng khi không đọc
           # được số dư. Phiên hỏng thì ví có thể không đủ phí lấy lại cọc (~1,5).
           # 31/12 22:10 tới 01/01 03:06 (giờ VN) tạm chừa 1,61 để trả phí hoàn cọc kênh 0x57fd2419; đã hoàn xong nên về lại 0.02.
-          FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '0.02' }}
+          # 02/01 (chủ ví): chừa lại phí lấy lại cọc khi phiên hỏng. Một lần hoàn tốn ~1,40 phí + tối đa 0,125 phí ưu tiên -> 1,61.
+          FLOP_DIRECT_FEE_RESERVE: ${{ github.event.inputs.test_fee_reserve || vars.FLOP_DIRECT_FEE_RESERVE || '1.61' }}
           # 27/12: phí mở kênh thật là 1,2665 FLOP (1,1665 phí mạng ở hệ số 100x + 0,1 phí ưu tiên); trước ghi 1 nên mở 5 phiên
           # thì ví hụt dưới mức chừa tới 1,35 FLOP.
           # 31/12: chỉ còn giữ đúng phí mở của phiên (bot tự cộng OPEN_PRIORITY_FLOP). Đọc biến tên mới vì biến cũ trong repo đang là 1, thấp hơn
