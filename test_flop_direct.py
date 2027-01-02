@@ -7618,6 +7618,7 @@ def test_miner_retries_setting_reaches_the_cli_and_the_child_agent(monkeypatch, 
     # Gửi lại muộn nhất vẫn trong 600 s kênh còn lại khi SDK bắt đầu lượt; agent con chờ thêm cả lúc chờ block chốt (mở kênh
     # / nạp thêm nằm trong lượt), và phiên chừa đủ cho một lượt cuối như vậy + đóng kênh.
     # Agent con không bao giờ được bỏ lượt trước SDK: chờ hơn cả lượt đầu xấu nhất (mở kênh, xin vào kênh 8 phút, gửi lại, im lặng 10 phút).
+    assert env["FLOP_CAP_WAIT_MS"] == "25000"
     assert (env["FLOP_MINER_BUSY_WINDOW_MS"], env["FLOP_TURN_SILENT_MS"], env["FLOP_ADMIT_WAIT_MS"]) == ("540000", "600000", "480000")
     assert cfg["turn_ms"] >= 90000 + fd.OFFER_WAIT_MS + 480000 + 90000 + fd.TURN_RETRY_MAX_MS + 600000
     assert f"Math.min({2700000}," in open(fd.MT_AGENT_JS, encoding="utf-8").read() and cfg["turn_ms"] <= 2700000
@@ -7878,6 +7879,40 @@ const l = new L(); let r; try { r = await l.buy(1, 2, 3); } catch { r = "ERR"; }
         p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
                            env={"PATH": os.environ["PATH"], "FLOP_MINER_RETRIES": on, "FLOP_TURN_TIMEOUT_MS": "300000"})
         assert p.returncode == 0 and json.loads(p.stdout) == want, p.stderr
+
+
+def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
+    """02/01 11:50Z, 12:49Z: 5EoCfs2L mất chỗ trước khi ký, SDK ngồi chờ 504 s và 703 s."""
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text("""export class L {
+    cfg = { miner: "m", turnTimeoutSeconds: 40 };
+    constructor(at) { this.n = 0; this.rt = { capacity: async () => ({ fits: this.n >= at, reason: "fully_reserved" }), pause: async () => { this.n++; await new Promise((r) => setTimeout(r, 50)); } }; }
+    async waitCapacity() {
+        for (let attempt = 0;; attempt++) {
+            const capacity = await this.rt.capacity(this.cfg.miner);
+            if (!capacity || capacity.fits)
+                return capacity;
+            if (capacity.reason === "no_cap")
+                throw new Error("miner has no live calibrated capacity");
+            if (attempt >= this.cfg.turnTimeoutSeconds)
+                throw new Error(`miner capacity still ${capacity.reason} at finality`);
+            await this.rt.pause();
+        }
+    }
+}
+""")
+    (tmp_path / "main.js").write_text("""import { L } from "./long-session.js"; const out = [];
+for (const at of [2, 99]) { const l = new L(at); try { out.push((await l.waitCapacity()).fits); } catch (e) { out.push(e.message); } out.push(l.n < 30); }
+console.log(JSON.stringify(out));""")
+    gone = "miner capacity still fully_reserved at finality"
+    for wait, want in (("400", [True, True, gone, True]), ("0", [True, True, gone, False])):
+        p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                           env={"PATH": os.environ["PATH"], "FLOP_CAP_WAIT_MS": wait, "FLOP_TURN_TIMEOUT_MS": "300000"})
+        assert p.returncode == 0 and json.loads(p.stdout) == want, (p.stdout, p.stderr)
+    assert any(x in gone for x in fd.CHAIN_FULL_ERRORS) and 16_000 < fd.CAP_WAIT_MS <= 30_000
 
 
 def _node():

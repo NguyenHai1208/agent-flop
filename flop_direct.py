@@ -2496,6 +2496,9 @@ const HL = /const eraBirth = checkpoint\\?\\.height \\?\\? finalized;/;
 const HJ = /!\\["32", "64"\\]\\.includes\\(entry\\.eraPeriod\\)/;
 const HK = /!\\[32n, 64n\\]\\.includes\\(period\\)/;
 const HM = /export async function readMinerCapacity\\(/;
+// Trước khi ký, SDK chờ miner có chỗ ở block chốt, mỗi giây đọc một lần tới turnTimeoutSeconds lần, không báo gì.
+const CW = Number(String(process.env.FLOP_CAP_WAIT_MS || "").replace(/[^0-9]/g, "")) || 0;
+const HQ = /(async waitCapacity\\(\\) \\{\\s*)(for \\(let attempt = 0;; attempt\\+\\+\\) \\{[\\s\\S]{0,500}?if \\()(attempt >= this\\.cfg\\.turnTimeoutSeconds)(?=\\))/;
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
 // Không offer nào vừa (vd. hạn mức miner x thời hạn offer < một lượt đề dài) thì LongSession tự mở kênh KHÔNG cần offer:
@@ -2526,7 +2529,7 @@ const RE = /(DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW\\s*=\\s*)50n(\\s*\\*\\s*FEE_MULT
 const RT = /((?:DEFAULT_TURN_TIMEOUT_MS\\s*=|new HttpSessionTransport\\(\\s*endpoint\\s*,)\\s*)60_?000\\b/g;
 export async function load(url, context, nextLoad) {
   const r = await nextLoad(url, context);
-  if ((!X && !T && !R && !FH && !SU && !OO && !OA && !OW && !OP) || r.source == null) return r;
+  if ((!X && !T && !R && !FH && !SU && !OO && !OA && !OW && !OP && !CW) || r.source == null) return r;
   let src = typeof r.source === "string" ? r.source : Buffer.from(r.source).toString("utf8");
   const where = url.split("/").slice(-2).join("/");
   let hit = false;
@@ -2567,6 +2570,11 @@ export async function load(url, context, nextLoad) {
   if (FH && HM.test(src)) {
     src += "\\n;globalThis[Symbol.for('flop.minerCapacity')] = readMinerCapacity;\\n";
     process.stderr.write("[fresh-head] kiểm chỗ trống bật trong " + where + "\\n");
+    hit = true;
+  }
+  if (CW && HQ.test(src)) {
+    src = src.replace(HQ, "$1const capUntil = Date.now() + " + CW + ";\\n        $2$3 || Date.now() >= capUntil");
+    process.stderr.write("[fresh-head] chờ miner có chỗ tối đa " + CW / 1000 + " s bật trong " + where + "\\n");
     hit = true;
   }
   if (SU && HS.test(src)) {
@@ -2708,6 +2716,8 @@ OFFER_WAIT_MS = 90_000             # offer cũ hết hạn lúc mở kênh: xin 
 MINER_BUSY_FIRST_MS = 150_000      # lượt ĐẦU mà miner báo GPU bận: chờ thêm chừng này (chưa có lượt nào để quyết toán, bỏ là mất cọc + phí)
 MINER_BUSY_WINDOW_MS = 540_000     # miner báo GPU bận: hỏi lại tối đa 20 lần trong chừng này (31/12)
 TURN_SILENT_MS = 600_000           # miner im lặng hoàn toàn: chờ chừng này rồi bỏ (hook thu lại khi phiên / kênh sắp hết giờ)
+CAP_WAIT_MS = 25_000               # chưa ký mà chỗ vừa thấy đã mất: chờ chừng này (block chốt trễ tới ~16 s) rồi thôi. 02/01 11:50Z
+                                   # và 12:49Z: SDK ngồi chờ 5EoCfs2L 504 s và 703 s, bot không canh miner nào khác
 ADMIT_WAIT_MS = 480_000            # đã mở kênh mà miner chưa cho vào: xin lại mỗi 15 giây tối đa chừng này
 TURN_RETRY_MAX_MS = 900_000        # một lượt không gửi lại nữa sau chừng này, dù gặp nhiều loại lỗi nối nhau (TURN_MAX của hook)
 MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
@@ -4872,7 +4882,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
     return {"FLOP_MT_GUARD": "1", "FLOP_MINER_RETRIES": str(miner_retries()),
             "FLOP_FRESH_HEAD_WAIT_MS": str(rpc_lag_wait_sec() * 1000), "FLOP_OFFER_WAIT_MS": str(OFFER_WAIT_MS),
             "FLOP_MINER_RETRY_WINDOW_MS": str(MINER_RETRY_WINDOW_MS), "FLOP_MINER_BUSY_WINDOW_MS": str(MINER_BUSY_WINDOW_MS),
-            "FLOP_TURN_SILENT_MS": str(TURN_SILENT_MS), "FLOP_ADMIT_WAIT_MS": str(ADMIT_WAIT_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
+            "FLOP_TURN_SILENT_MS": str(TURN_SILENT_MS), "FLOP_ADMIT_WAIT_MS": str(ADMIT_WAIT_MS), "FLOP_CAP_WAIT_MS": str(CAP_WAIT_MS), "MT_NODE_IMPORT": f"--import={cli_dir.rstrip('/')}/{FEE_HOOK_FILE}",
             "HOME": f"{cli_dir}/home/{name}",
             "PATH": f"{cli_dir}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "FLOP_MT_TURNS": str(turns or mt_turns()), "FLOP_MT_MAX_TOKENS": str(tokens),
