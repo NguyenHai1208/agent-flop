@@ -7486,7 +7486,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 price_miss.pop(k)
                 free.append(k)
                 log(f"[direct] miner {x['miner'][:8]}… có giá trở lại sau {watch['spent']} giây — xét lại")
-        for x in packed if not free else []:
+        # Nhiều miner chờ sẵn thì luân phiên, lâu chưa chờ đi trước (nhớ qua các lượt: một lượt chỉ đủ ~3 đợt).
+        for x in sorted(packed, key=lambda x: int(mstate(x).get("standby_at") or 0)) if not free else []:
             k, s, row = _mkey(x["miner"]), mstate(x), chain_row(x)
             if row is None or no_price(x) or not standby_room(x, need_sec()):
                 continue
@@ -7498,6 +7499,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             s.pop("wait_why", None)
             free.append(k)
             watch["standby"] = k
+            s["standby_at"] = int(clock())
             log(f"[direct] miner {x['miner'][:8]}… kín chỗ — chuẩn bị sẵn phiên, có chỗ là ký ngay")
             break
         watch["ready"] = free

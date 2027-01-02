@@ -508,7 +508,8 @@ jobs:
           FLOP_DIRECT_BOOST_MINERS: ${{ vars.FLOP_DIRECT_BOOST_MINERS || '5EFFcuBp 5HTLihec 5EyqNiBM 5CD96FHF 5G6A3jc7 5CoAeNYJ 5CwoGzQs 5HK1uwwn 5H9i6TCF 5H9RRm2d 5HVRysNb 5EoCfs2L' }}
           # 02/01 (chủ ví): chuẩn bị sẵn phiên ở gazille trong lúc còn kín, chain báo có chỗ là ký. Chỉ nhường lệnh đang chờ trả tip từ mức của mình
           # trở lên. Ký mà không mở được 2 lần trong ngày UTC thì tự thôi. '-' = tắt.
-          FLOP_DIRECT_STANDBY_MINERS: ${{ vars.FLOP_DIRECT_STANDBY_MINERS || '5G6A3jc7' }}
+          # 02/01 (chủ ví): thêm 5H9RRm2d, hai máy luân phiên, chung giới hạn 2 lần. Kênh từ 10 FLOP lúc 14:35Z: 36 trả / 1 hoàn, giữa 8 phút.
+          FLOP_DIRECT_STANDBY_MINERS: ${{ vars.FLOP_DIRECT_STANDBY_MINERS || '5G6A3jc7 5H9RRm2d' }}
           FLOP_DIRECT_LONG_ONLY: ${{ vars.FLOP_DIRECT_LONG_ONLY || 'on' }}
           # 27/12 (chủ ví): riêng nhóm nhiều lượt nhận miner PAID >= 70% (miner khác vẫn 80%); luật timeout và PAID gần đây giữ nguyên. 80 = như cũ.
           FLOP_DIRECT_LONG_MIN_PAID: ${{ vars.FLOP_DIRECT_LONG_MIN_PAID || '70' }}

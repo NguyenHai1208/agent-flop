@@ -8054,8 +8054,33 @@ def test_prepared_sessions_stop_for_the_day_after_two_signed_opens_that_failed(m
     assert len(_standby(monkeypatch, ["ok"], st=st)[0]) == 1
 
 
+def test_two_standby_miners_take_turns_also_across_runs(monkeypatch, three_miners):
+    """02/01 (chủ ví): thêm 5H9RRm2d. Không luân phiên thì miner đứng đầu chiếm hết các đợt chờ."""
+    _boost(monkeypatch, group=f"{MINER} {M2}")
+    for k, v in {"STANDBY_MINERS": f"{MINER[:8]} {M2[:8]}", "LONG_ONLY": "on", "LONG_FIRST_SEC": "3600", "SLOT_WATCH_SEC": "700"}.items():
+        monkeypatch.setenv(f"FLOP_DIRECT_{k}", v)
+    clk, seen = [float(NOW)], []
+    monkeypatch.setattr(fd, "_sleep", lambda s: clk.__setitem__(0, clk[0] + s))
+
+    def ask(ep):
+        fd.OFFER_STATUS[ep.rstrip("/")] = "HTTP 503 no free capacity for another offer"
+        return []
+    st = _share(MINER, M2, M3, cap=100000.0, ekey=[KEY1, MH])
+    st[fd.KEY]["image"] = fd.DEFAULT_IMAGE
+    for _ in range(2):
+        for m in (MINER, M2):
+            for k in ("wait_until", "wait_why"):
+                st[fd.KEY]["miners"][fd._mkey(m)].pop(k, None)
+        cli = StandbyCLI([], clk)
+        step(st, cli, offers_fn=_gone, prompts=["Q?"], clock=lambda: clk[0], request_offer_fn=ask, watch_offer_fn=ask,
+             chain_reserved_fn=lambda m: 80001, balance_fn=lambda a: Decimal("54.06"))
+        seen += [next(n for n, m in enumerate((MINER, M2, M3)) if m in s["cmd"]) for s in cli.sessions()]
+    assert len(seen) >= 4 and set(seen) == {0, 1} and all(a != b for a, b in zip(seen, seen[1:])), seen
+
+
 def test_the_workflow_prepares_sessions_only_at_the_approved_miner():
-    assert _wf("FLOP_DIRECT_STANDBY_MINERS") == "5G6A3jc7" and "5G6A3jc7" in _wf("FLOP_DIRECT_BOOST_MINERS").split()
+    names = _wf("FLOP_DIRECT_STANDBY_MINERS").split()
+    assert names == ["5G6A3jc7", "5H9RRm2d"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
 
 
 def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
