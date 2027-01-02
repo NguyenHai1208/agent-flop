@@ -373,6 +373,15 @@ def deposits_from(rows, flop) -> list:
     return out
 
 
+HISTORY_MATURE = 60                # đủ kênh đã mở quá 1 giờ để chấm nấc trên 50 kênh đã quyết định
+
+
+def history_enough(rows, now: float, low=0) -> bool:
+    """Đã đọc đủ lịch sử của một miner chưa. `low`: chỉ đếm kênh cọc từ mức này, đúng cỡ sẽ dùng để chấm. 02/01 13:56Z: đếm mọi cỡ thì dừng ở
+    trang 1, 5G6A3jc7 còn 18 kênh từ 10 FLOP nên bị loại "ít mẫu"; đọc thêm một trang là 41/50 được trả."""
+    return sum(1 for x in (deposits_from(rows, low) if low else rows) if now - (_ts_sec(x.get("openedAt")) or now) >= 3600) >= HISTORY_MATURE
+
+
 def boost_on() -> bool:
     """FLOP_DIRECT_BOOST (mặc định tắt): xem BOOST_ENV."""
     return _env("FLOP_DIRECT_BOOST").lower() in ("on", "1", "true", "yes")
@@ -5987,8 +5996,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def _stab_read(m):
         """Đọc lại kênh của miner từ explorer -> lưu số liệu mạng. True nếu đọc được."""
         import miner_stability
-        rows = miner_history_fn(m["miner"])
         low = _rate_min(m)
+        rows = miner_history_fn(m["miner"], low) if low else miner_history_fn(m["miner"])
         mstate(m)["stab"] = {"at": int(now), "net": miner_stability.net_stats(deposits_from(rows, low) if low else rows, now),
                              "read": int(time.time()), **({"min": low} if low else {})}
         _stab_cache.pop(_mkey(m["miner"]), None)

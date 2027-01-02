@@ -10412,12 +10412,21 @@ def test_boost_rates_miners_by_large_deposits_only(monkeypatch, three_miners):
     # Số liệu lưu từ trước (chấm theo mọi kênh) nói MINER tốt, M2 chưa có.
     st = _share(MINER, M2, M3)
     st[fd.KEY]["miners"][fd._mkey(MINER)]["stab"] = {"at": NOW - 60, "net": ms_net(hist[MINER][:60]), "read": NOW - 60}
-    logs, cli = [], LaunchCLI(channels=(CH,), turns=1)
-    step(st, cli, log=logs.append, prompts=["Q?"], balance_fn=lambda a: Decimal("25"), miner_history_fn=lambda a: hist[a],
+    logs, asked, cli = [], [], LaunchCLI(channels=(CH,), turns=1)
+    step(st, cli, log=logs.append, prompts=["Q?"], balance_fn=lambda a: Decimal("25"), miner_history_fn=lambda a, low=0: asked.append(low) or hist[a],
          offers_fn=lambda a, mh: [offer(miner=a, min_escrow=3 * 10 ** 18, model_hash=mh or MH)])
     s, = cli.sessions()
     assert M2 in s["cmd"] and MINER not in s["cmd"], logs
     assert st[fd.KEY]["miners"][fd._mkey(M2)]["stab"]["min"] == fd.BOOST_RATE_MIN_FLOP
+    assert fd.BOOST_RATE_MIN_FLOP in asked                    # lịch sử phải đọc đủ kênh cỡ này
+
+
+def test_history_is_read_until_it_has_enough_channels_of_the_rated_size():
+    """02/01 13:56Z: 5G6A3jc7 đủ 60 kênh mọi cỡ ở trang 1 nhưng chỉ 18 kênh từ 10 FLOP -> "ít mẫu", mất phiên chuẩn bị sẵn."""
+    rows = _sized(70, 1) + _sized(59, 20, start=100)
+    assert fd.history_enough(rows, NOW) and not fd.history_enough(rows, NOW, 10)
+    assert fd.history_enough(rows + _sized(1, 20, start=300), NOW, 10)
+    assert not fd.history_enough(rows + _sized(5, 20, start=300, age=600), NOW, 10)          # kênh mới mở chưa tính
 
 
 def ms_net(rows):
@@ -10431,7 +10440,7 @@ def test_boost_does_not_open_on_ratings_made_from_small_deposits(monkeypatch, th
     st = _share(MINER)
     st[fd.KEY]["miners"][fd._mkey(MINER)]["stab"] = {"at": NOW - 60, "net": ms_net(_sized(60, 1)), "read": NOW - 60}
 
-    def down(a):
+    def down(a, low=0):
         raise OSError("explorer")
     cli = LaunchCLI(channels=(CH,), turns=1)
     step(st, cli, prompts=["Q?"], balance_fn=lambda a: Decimal("25"), miner_history_fn=down, offers=[offer(min_escrow=3 * 10 ** 18)])
