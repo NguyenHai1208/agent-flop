@@ -867,6 +867,7 @@ SLOT_WATCH_UNREADY_EVERY = 30       # miner nhóm nhiều lượt báo chưa rea
 # 31/12: miner chỉ cần rớt mạng / trả lời lạ MỘT lần lúc canh là bị nghỉ 15 phút; cả nhóm rụng dần, canh dừng ở 171-304/480 giây.
 # Giờ phải hỏng chừng này lần LIỀN NHAU (cách nhau SLOT_WATCH_MISS_EVERY giây) mới thôi canh. 404 và từ chối rõ ràng: như cũ.
 SLOT_WATCH_MISSES = 3
+SLOT_WATCH_DEAD_EVERY = 60          # nhóm tăng tốc: miner không trả lời thì chừng này giây mới hỏi lại, trong lúc đó xem chỗ trên chain
 SLOT_WATCH_MISS_EVERY = 15
 UNREAD_WHY = "không đọc được session-offers"
 SLOT_WATCH_N = 12
@@ -6399,6 +6400,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return None
         return chain_offer(x, mstate(x), now, cfg["max_flop"])
 
+    said = {}                             # miner nhóm tăng tốc vừa báo hết chỗ (0) / không trả lời (giờ được hỏi lại)
+
     def in_boost(x) -> bool:
         return boost_on() and prefer_tier(x["miner"], [long_miners()]) == 0
 
@@ -6418,18 +6421,44 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 return ask(ep)
             k = _mkey(x["miner"])
             if k not in no_route:
-                rows = ask(ep)
-                why = str(OFFER_STATUS.get(e) or "")
+                boost = in_boost(x)
+
+                def peek():
+                    try:
+                        return chain_room(x)
+                    except Exception:
+                        return None                    # đọc chain lỗi: giữ câu trả lời của miner, vòng sau xem lại
+                # Miner vừa báo hết chỗ / không trả lời thì xem chain TRƯỚC: chỗ trống chỉ còn vài giây (02/01 09:58Z).
+                if boost and k in said and peek():
+                    OFFER_STATUS.pop(e, None)
+                    return [row]
+                if boost and clock() < said.get(k, 0):
+                    OFFER_STATUS[e] = "no free capacity (on-chain)"
+                    return []
+                try:
+                    rows = ask(ep)
+                    why = str(OFFER_STATUS.get(e) or "")
+                except Exception as err:
+                    if not boost:
+                        raise
+                    rows, why = [], f"lỗi kết nối {type(err).__name__}"
+                    OFFER_STATUS[e] = why
+                first = k not in said
+                said.pop(k, None)
                 if rows:
                     return rows
-                if in_boost(x) and offer_refusal_wait(why)[1] == BUSY_WHY:
-                    try:                               # đọc chain lỗi: giữ câu trả lời của miner, vòng sau xem lại
-                        room = chain_room(x)
-                    except Exception:
-                        room = False
+                dead = why.startswith("lỗi kết nối")
+                if boost and (dead or offer_refusal_wait(why)[1] == BUSY_WHY):
+                    # 02/01 10:27Z: 5G6A3jc7 trả lời chậm 3 lần nên bị thôi canh, trong khi 13 kênh mở ở đó 17 phút sau. Không trả lời thì
+                    # canh bằng chain, hỏi lại sau SLOT_WATCH_DEAD_EVERY giây. Trước khi mở vẫn phải qua info-proof (ready_fn, rồi SDK).
+                    said[k] = clock() + SLOT_WATCH_DEAD_EVERY if dead else 0
+                    room = peek() if first or dead else False
                     if room:
                         OFFER_STATUS.pop(e, None)
-                    return [row] if room else rows
+                        return [row]
+                    if dead and room is False:
+                        OFFER_STATUS[e] = "no free capacity (on-chain)"
+                    return []
                 if not why.startswith("HTTP 404"):
                     return rows
                 no_route.add(k)

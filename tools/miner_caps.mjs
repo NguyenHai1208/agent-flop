@@ -13,6 +13,7 @@ const pick = (o, ...ks) => { for (const k of ks) if (o && o[k] !== undefined) re
 const miners = [...new Set((env.CAPS_MINERS || "").split(/[\s,;]+/).map((s) => s.trim())
   .filter((s) => /^5[1-9A-HJ-NP-Za-km-z]{47}$/.test(s)))];
 const wantKey = new Set((env.CAPS_KEYS || "").split(/[\s,;]+/).filter(Boolean));
+miners.sort((a, b) => wantKey.has(b) - wantKey.has(a));      // nhóm đang dùng đọc trước: phần cuối danh sách hay bị thiếu
 const rpcs = (env.CAPS_RPCS || env.CAPS_RPC || "wss://flop-testnet-rpc.publicnode.com").split(",").map((s) => s.trim())
   .filter((s) => s.startsWith("wss://"));
 let api = null, used = -1;
@@ -77,4 +78,6 @@ try {
     for (const r of await Promise.all(miners.slice(i, i + 16).map(one))) console.log("[cap] " + JSON.stringify(r));
   }
 } finally { await api.disconnect().catch(() => {}); }
+// Chờ ghi hết ra ống rồi mới thoát. 02/01: 71-96/504 miner cuối danh sách mất kết quả mỗi lượt.
+await new Promise((r) => process.stdout.write("", r));
 process.exit(0);

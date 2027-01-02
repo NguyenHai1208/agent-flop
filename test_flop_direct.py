@@ -10113,16 +10113,31 @@ def test_boost_opens_from_chain_room_when_the_miner_says_it_is_full(monkeypatch)
     assert s["cmd"][s["cmd"].index("--enclave-key") + 1] == KEY1 and "FLOP_OFFER_ONLY" not in s["env"], logs
     assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "14.66" and all(r == [] for r in seen)
     cli, logs, asks, *_ = _boost_group(monkeypatch, lambda i: 80001 if i < 5 else 80000, why=full, watch="60")
-    assert len(cli.sessions()) == 1 and len(asks) >= 5, logs                     # vẫn hỏi miner trước ở mỗi vòng
+    assert len(cli.sessions()) == 1 and len(asks) == 4, logs                     # mỗi vòng xem chain trước, chưa có chỗ thì hỏi miner
 
 
-@pytest.mark.parametrize("why,used", [('HTTP 503 {"error":"miner_temporarily_paused"}', 0), ("lỗi kết nối URLError", 0),
+@pytest.mark.parametrize("why,used", [('HTTP 503 {"error":"miner_temporarily_paused"}', 0),
                                       ("HTTP 503 no free capacity", 80001), ("HTTP 503 no free capacity", OSError("rpc"))])
-def test_boost_never_opens_bare_at_a_paused_unreachable_or_full_miner(monkeypatch, why, used):
+def test_boost_never_opens_bare_at_a_paused_or_full_miner(monkeypatch, why, used):
     cli, logs, asks, st, _ = _boost_group(monkeypatch, lambda i: used, why=why, watch="30")
     assert cli.sessions() == [], logs
     if "capacity" in why:
         assert st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_why"] == fd.BUSY_WHY
+
+
+@pytest.mark.parametrize("ready", ["", "info-proof không trả lời (URLError)"])
+def test_boost_watches_a_slow_miner_on_chain_and_opens_it_only_when_it_proves_ready(monkeypatch, ready):
+    """02/01 10:27Z: 5G6A3jc7 trả lời chậm 3 lần thì bị thôi canh, trong khi 13 kênh mở ở đó trong 17 phút sau."""
+    cli, logs, asks, st, _ = _boost_group(monkeypatch, lambda i: 80001 if i < 12 else 80000, why="lỗi kết nối ReadTimeout", watch="90",
+                                          ready_fn=lambda m: ready)
+    assert len(cli.sessions()) == (0 if ready else 1), logs
+    assert not any("thôi canh" in x for x in logs) and len(asks) <= 3            # không trả lời: hỏi thưa, chủ yếu xem chain
+
+
+def test_capacity_reader_reads_the_group_first_and_flushes_before_exit():
+    """02/01: 5HK1uwwn, 5HTLihec, 5HVRysNb ở cuối danh sách nên lượt nào cũng thiếu công suất, không mở thẳng được."""
+    src = open(fd.CHAIN_CAPS_JS, encoding="utf-8").read()
+    assert src.index("miners.sort(") < src.index("const one = async") and src.index('process.stdout.write("", r)') < src.rindex("process.exit(0)")
 
 
 @pytest.mark.parametrize("group,share,bare", [(True, 20000, True), (False, 20000, False), (True, 0, False)])
