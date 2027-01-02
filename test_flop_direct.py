@@ -6211,7 +6211,7 @@ def test_only_the_approved_channels_are_refunded_while_recovery_is_off(monkeypat
     assert go()[1] == (CH, True, None) and g["pending"][1]["rec_tx"] and not g["pending"][0].get("rec_tx")
     assert fd.recover_only(g["pending"]) == set()                                   # đã gửi: không gửi lại
     ids = _wf("FLOP_DIRECT_RECOVER_ONLY").split()
-    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03", "0x5c696269", "0x57fd2419"]          # chỉ các kênh chủ ví đã duyệt
+    assert [x[:10] for x in ids] == ["0xa25213a5", "0x44205b1b", "0x04e93a03", "0x5c696269", "0x57fd2419", "0xaeec5145"]          # chỉ các kênh chủ ví đã duyệt
     assert all(fd._CHANNEL_RE.match(x) for x in ids) and _wf("FLOP_DIRECT_RECOVER") == "0"
 
 
@@ -8082,16 +8082,18 @@ def test_two_standby_miners_take_turns_also_across_runs(monkeypatch, three_miner
     assert len(seen) >= 4 and set(seen) == {0, 1} and all(a != b for a, b in zip(seen, seen[1:])), seen
 
 
-def test_the_workflow_blocks_the_miner_that_refused_a_paid_deposit():
-    """03/01 (chủ ví): 5GKJR2qA nhận cọc 48,148 FLOP rồi mới từ chối phiên."""
+def test_the_workflow_blocks_the_two_miners_that_refuse_our_deposit_size():
+    """03/01 (chủ ví): 5GKJR2qA nhận cọc 48,148 FLOP rồi mới từ chối phiên; 5GpTgUTb cùng chủ."""
     bad = _wf("FLOP_DIRECT_DENY_MINERS")
-    assert bad == "5GKJR2qAWXmDYn9qWaBFjtFoTWx95ATUCyXLizP7s5XHFigU"
-    assert not any("5GKJR2qA" in _wf(f"FLOP_DIRECT_{k}") for k in ("MINERS", "MINERS_MORE", "BOOST_MINERS", "STANDBY_MINERS"))
+    assert bad.split(",") == ["5GKJR2qAWXmDYn9qWaBFjtFoTWx95ATUCyXLizP7s5XHFigU", "5GpTgUTbTHmvRY47SaPDrHx68vfj1YFExTe1n8gagisdehyd"]
+    assert all(fd.fg.account_pubkey(x) is not None for x in bad.split(","))            # địa chỉ sai thì bot lặng lẽ bỏ qua
+    assert not any(x[:8] in _wf(f"FLOP_DIRECT_{k}") for x in bad.split(",")
+                   for k in ("MINERS", "MINERS_MORE", "BOOST_MINERS", "STANDBY_MINERS"))
 
 
 def test_the_workflow_prepares_sessions_only_at_the_approved_miner():
     names = _wf("FLOP_DIRECT_STANDBY_MINERS").split()
-    assert names == ["5G6A3jc7", "5H9RRm2d", "5GpTgUTb"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
+    assert names == ["5G6A3jc7", "5H9RRm2d"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
 
 
 def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
