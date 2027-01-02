@@ -8082,9 +8082,16 @@ def test_two_standby_miners_take_turns_also_across_runs(monkeypatch, three_miner
     assert len(seen) >= 4 and set(seen) == {0, 1} and all(a != b for a, b in zip(seen, seen[1:])), seen
 
 
+def test_the_workflow_blocks_the_miner_that_refused_a_paid_deposit():
+    """03/01 (chủ ví): 5GKJR2qA nhận cọc 48,148 FLOP rồi mới từ chối phiên."""
+    bad = _wf("FLOP_DIRECT_DENY_MINERS")
+    assert bad == "5GKJR2qAWXmDYn9qWaBFjtFoTWx95ATUCyXLizP7s5XHFigU"
+    assert not any("5GKJR2qA" in _wf(f"FLOP_DIRECT_{k}") for k in ("MINERS", "MINERS_MORE", "BOOST_MINERS", "STANDBY_MINERS"))
+
+
 def test_the_workflow_prepares_sessions_only_at_the_approved_miner():
     names = _wf("FLOP_DIRECT_STANDBY_MINERS").split()
-    assert names == ["5G6A3jc7", "5H9RRm2d", "5GpTgUTb", "5GKJR2qA"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
+    assert names == ["5G6A3jc7", "5H9RRm2d", "5GpTgUTb"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
 
 
 def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
