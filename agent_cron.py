@@ -6432,6 +6432,16 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
         def rpc_quick(method, params):
             return rpc_call(method, params, timeout=5)         # canh chỗ hỏi mỗi vài giây: không chờ RPC chậm
 
+        _head = {}
+
+        def rpc_watch(method, params):
+            # Cả nhóm cùng đọc chỗ trống mỗi vòng canh: số block dùng chung trong 2 giây, đỡ một nửa số lần gọi RPC.
+            if method != "chain_getHeader":
+                return rpc_quick(method, params)
+            if time.time() - _head.get("at", 0) > 2:
+                _head.update(v=rpc_quick(method, params), at=time.time())
+            return _head["v"]
+
         def rpc_call(method, params, timeout=20):
             r = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                               headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=timeout)
@@ -6534,7 +6544,7 @@ def _direct_session_step(state: dict, private_key, now: int) -> str:
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, rpc_pick_fn=rpc_repick if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
             miner_history_fn=miner_history,
-            chain_reserved_fn=(lambda m: flop_direct.chain_reserved(rpc_quick, m)) if rpc_url else None,
+            chain_reserved_fn=(lambda m: flop_direct.chain_reserved(rpc_watch, m)) if rpc_url else None,
             miner_info_fn=miner_info, request_offer_fn=flop_direct.request_offer, watch_offer_fn=flop_direct.watch_offer,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),

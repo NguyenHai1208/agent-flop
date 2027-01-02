@@ -10032,9 +10032,9 @@ def test_chain_reserved_reads_the_capacity_held_right_now():
 KEY1 = "0x" + "cd" * 32
 
 
-def _no_route(monkeypatch, used, st=None, watch="0", why="HTTP 404", bal="16.78", **kw):
+def _no_route(monkeypatch, used, st=None, watch="0", why="HTTP 404", bal="16.78", boost=False, **kw):
     """Một miner trả `why` khi xin offer; `used(i)` = công suất đang giữ ở lần đọc chain thứ i. -> (CLI, log, số lần xin, state, offer đưa SDK)"""
-    _bare_env(monkeypatch)
+    _boost(monkeypatch, group=MINER[:8]) if boost else _bare_env(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", watch)
     clk, logs, asks, reads, seen = [float(NOW)], [], [], [], []
     monkeypatch.setattr(fd, "_sleep", lambda s: clk.__setitem__(0, clk[0] + s))
@@ -10098,6 +10098,43 @@ def test_old_404_rest_is_lifted_only_when_the_chain_can_be_used(monkeypatch):
 def test_a_miner_with_an_offer_route_never_uses_chain_rows(monkeypatch):
     cli, logs, asks, st, _ = _no_route(monkeypatch, lambda i: 0, why="no free capacity")
     assert cli.sessions() == [] and st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_why"] == fd.BUSY_WHY
+
+
+def _boost_group(monkeypatch, used, **kw):
+    """Như _no_route nhưng miner thuộc nhóm tăng tốc và CÓ đường xin offer."""
+    return _no_route(monkeypatch, used, boost=True, **kw)
+
+
+def test_boost_opens_from_chain_room_when_the_miner_says_it_is_full(monkeypatch):
+    """02/01: 72/90 phiên từ 10 FLOP của nhóm mở thẳng; bot chờ miner ký nên cả giờ không có chỗ."""
+    full = "HTTP 503 no free capacity for another offer"
+    cli, logs, asks, st, seen = _boost_group(monkeypatch, lambda i: 80000, why=full)
+    s, = cli.sessions()
+    assert s["cmd"][s["cmd"].index("--enclave-key") + 1] == KEY1 and "FLOP_OFFER_ONLY" not in s["env"], logs
+    assert s["cmd"][s["cmd"].index("--max-channel-flop") + 1] == "14.66" and all(r == [] for r in seen)
+    cli, logs, asks, *_ = _boost_group(monkeypatch, lambda i: 80001 if i < 5 else 80000, why=full, watch="60")
+    assert len(cli.sessions()) == 1 and len(asks) >= 5, logs                     # vẫn hỏi miner trước ở mỗi vòng
+
+
+@pytest.mark.parametrize("why,used", [('HTTP 503 {"error":"miner_temporarily_paused"}', 0), ("lỗi kết nối URLError", 0),
+                                      ("HTTP 503 no free capacity", 80001), ("HTTP 503 no free capacity", OSError("rpc"))])
+def test_boost_never_opens_bare_at_a_paused_unreachable_or_full_miner(monkeypatch, why, used):
+    cli, logs, asks, st, _ = _boost_group(monkeypatch, lambda i: used, why=why, watch="30")
+    assert cli.sessions() == [], logs
+    if "capacity" in why:
+        assert st[fd.KEY]["miners"][fd._mkey(MINER)]["wait_why"] == fd.BUSY_WHY
+
+
+@pytest.mark.parametrize("group,share,bare", [(True, 20000, True), (False, 20000, False), (True, 0, False)])
+def test_boost_falls_back_to_a_bare_open_when_the_signed_offer_expires(monkeypatch, group, share, bare):
+    """02/01 08:33Z: 5EoCfs2L ký offer, offer hết hạn lúc mở, miner không ký lại -> mất chỗ dù chain còn chỗ."""
+    _boost(monkeypatch, group=MINER[:8]) if group else _bare_env(monkeypatch, MAX_FLOP="20")
+    row, cli = offer(min_escrow=3 * 10 ** 18, max_turns=1024), LaunchCLI(channels=(CH,), turns=10)
+    row["offer"].update(maxDuration="3600", enclaveKey=KEY1)
+    step(_share(MINER, share=share), cli, offers=[row], prompts=["Q?"], balance_fn=lambda a: Decimal("16.78"))
+    s, = cli.sessions()
+    assert ("--enclave-key" in s["cmd"]) is bare and ("FLOP_OFFER_ONLY" not in s["env"]) is bare
+    assert ("FLOP_OFFER_WAIT_MS" not in s["env"]) is bare
 
 
 def test_an_unaffordable_chain_miner_is_not_opened(monkeypatch):

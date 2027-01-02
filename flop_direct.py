@@ -6399,9 +6399,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             return None
         return chain_offer(x, mstate(x), now, cfg["max_flop"])
 
+    def in_boost(x) -> bool:
+        return boost_on() and prefer_tier(x["miner"], [long_miners()]) == 0
+
+    def chain_room(x) -> bool:
+        return chain_reserved_fn(x["miner"]) + channel_share(mstate(x), now) <= int(mstate(x).get("cap") or 0)
+
     def or_chain(ask):
         """`ask(endpoint)`, riêng miner không có đường xin offer thì trả lời bằng chỗ trống đọc trên chain. 01/01: 5EyqNiBM trả 404 nên
-        bị nghỉ 6 giờ, trong khi ví khác mở thẳng ở đó 77 kênh mỗi giờ."""
+        bị nghỉ 6 giờ, trong khi ví khác mở thẳng ở đó 77 kênh mỗi giờ.
+        Nhóm tăng tốc: miner báo HẾT CHỖ cũng xem chain (02/01, chủ ví duyệt: 72/90 phiên từ 10 FLOP của nhóm mở thẳng, 70 được trả). Miner báo tạm
+        dừng thì không: 125/127 kênh mở ở ba miner đó trong 75 phút vẫn còn khoá."""
         def f(ep):
             e = str(ep).rstrip("/")
             x = by_ep.get(e)
@@ -6411,16 +6419,27 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             k = _mkey(x["miner"])
             if k not in no_route:
                 rows = ask(ep)
-                if rows or not str(OFFER_STATUS.get(e) or "").startswith("HTTP 404"):
+                why = str(OFFER_STATUS.get(e) or "")
+                if rows:
+                    return rows
+                if in_boost(x) and offer_refusal_wait(why)[1] == BUSY_WHY:
+                    try:                               # đọc chain lỗi: giữ câu trả lời của miner, vòng sau xem lại
+                        room = chain_room(x)
+                    except Exception:
+                        room = False
+                    if room:
+                        OFFER_STATUS.pop(e, None)
+                    return [row] if room else rows
+                if not why.startswith("HTTP 404"):
                     return rows
                 no_route.add(k)
                 log(f"[direct] miner {x['miner'][:8]}… không có đường xin offer — canh chỗ trống thẳng trên chain")
             try:
-                used = chain_reserved_fn(x["miner"])
+                room = chain_room(x)
             except Exception as err:
                 OFFER_STATUS[e] = f"không đọc được chỗ trống trên chain ({type(err).__name__})"
                 return []
-            if used + channel_share(mstate(x), now) <= int(mstate(x).get("cap") or 0):
+            if room:
                 OFFER_STATUS.pop(e, None)
                 return [row]
             OFFER_STATUS[e] = "no free capacity (on-chain)"
@@ -6954,12 +6973,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if refused and not has_ch and any(x in low for x in CHAIN_FULL_ERRORS):
             # Coi miner là kín chỗ trên chain cho tới lần đọc công suất kế tiếp (chain_cap_block) để không thử lại ngay:
             # miner vẫn ký offer khi đã kín, offer không giữ chỗ.
-            c = st.get("ccap")
-            c = list(c) if isinstance(c, list) and len(c) >= 5 else [0, 1, 0, 0.0, 0, 0]
-            c[0], c[1], c[2], c[3] = int(now), 1, 0, 0.0
-            if _mkey(m["miner"]) not in no_route:              # xem chỗ trên chain thì không có cảnh ký mãi mà chain vẫn kín
+            cap = st.get("ccap")
+            cap = list(cap) if isinstance(cap, list) and len(cap) >= 5 else [0, 1, 0, 0.0, 0, 0]
+            cap[0], cap[1], cap[2], cap[3] = int(now), 1, 0, 0.0
+            if _mkey(m["miner"]) not in no_route and not c.get("bare"):    # xem chỗ trên chain thì không có cảnh ký mãi mà chain vẫn kín
                 long_hold["refused"].add(_mkey(m["miner"]))
-            st.update(ccap=c, wait_until=now + 180, wait_why=BUSY_WHY)
+            st.update(ccap=cap, wait_until=now + 180, wait_why=BUSY_WHY)
             watch["fit"].pop(_mkey(m["miner"]), None)
             if "minercapacityfullyreserved" in low:
                 paid = "giao dịch mở hỏng trên chain, mất phí"
@@ -7910,7 +7929,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             hook_env = fee_ceiling_env(work, cli_dir)    # trần phí: chỉ khi CLI từ chối vì phí > 50x
             env_run.update(turn_env)
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
-            mt_name = None
+            mt_name, bare_key = None, ""
             if multiturn_on():
                 # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, không có thì offer mailbox, rỗng thì SDK tự xin.
                 if rl is None:
@@ -7925,9 +7944,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                     mt_stop_sec(plan_rows or mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns)
                 # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
-                if cfg["via"] == "offer" and bare is None:
-                    mt_env["FLOP_OFFER_ONLY"] = "1"
                 bare_key = offer_enclave_key(mt_offers, m["miner"]) if bare is not None else ""
+                if bare is None and in_boost(m) and bare_left() > 0 and bare_deposit(st, now, Decimal(max_flop)) is not None:
+                    # Offer hết hạn giữa chừng mà miner không ký lại (02/01 08:33Z, lỡ chỗ ở 5EoCfs2L): SDK mở thẳng, cùng mức cọc.
+                    bare_key = offer_enclave_key(signed_offers(mt_offers), m["miner"])
+                if cfg["via"] == "offer" and bare is None and not bare_key:
+                    mt_env["FLOP_OFFER_ONLY"] = "1"
                 if bare_key:                               # đã có khoá: khỏi chờ miner ký offer mới (86 s, lỡ chỗ), SDK xin một lần rồi mở thẳng
                     mt_env.pop("FLOP_OFFER_WAIT_MS", None)
                 if catalog_store is not None and catalog_store.attach(work, {x["model"] for x in cfg["miners"]} | {m["model"]}):
@@ -7984,7 +8006,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session,
-                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}, "bare": bare is not None}
+                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}, "bare": bare is not None or bool(bare_key)}
             asked.pop(_mkey(m["miner"]), None)         # offer dùng MỘT lần: mở lại miner này trong cùng lượt thì xin offer mới
             base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
                 lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,
