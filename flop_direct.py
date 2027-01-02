@@ -783,6 +783,11 @@ BIG_ESCROW_MIN = Decimal("2")      # ngưỡng "cọc lớn" tối thiểu khi c
 HIGH_PAID_RATE = 0.75              # nhóm ưu tiên số 1: PAID >= 75% kênh cọc lớn (mọi agent)
 
 
+def standby_miners() -> tuple:
+    """FLOP_DIRECT_STANDBY_MINERS: miner nhóm tăng tốc được chuẩn bị sẵn phiên trong lúc còn kín chỗ (địa chỉ hoặc 8+ ký tự đầu). Trống = tắt."""
+    return tuple(x for x in re.split(r"[\s,;|]+", _env("FLOP_DIRECT_STANDBY_MINERS")) if len(x) >= 8)
+
+
 def long_miners() -> tuple:
     """FLOP_DIRECT_LONG_MINERS: nhóm riêng các miner chạy được nhiều lượt (địa chỉ hoặc 8+ ký tự đầu), đứng TRƯỚC mọi bậc của
     FLOP_DIRECT_PREFER_MINERS. Chỉ là thứ tự thử: miner không đạt nấc PAID / đang nghỉ vẫn bị bỏ qua. Trống = không có nhóm."""
@@ -2189,7 +2194,7 @@ if (FRESH > 0) {
   // Giao dịch mở kênh ĐANG CHỜ trong pool (chưa vào block nên hai phép kiểm trên không thấy). 25/12 08:05Z: ví khác dùng cùng
   // offer trước mình đúng 1 block, mất 1,27 FLOP phí. Đo 146 lần mở của mọi ví cùng ngày: có người chờ trước với cùng offer thì
   // 10/19 hỏng; số offer đang chờ >= số chỗ trống thì 17/26 hỏng; còn lại 10/98. -> [cùng offer?, số offer khác đang chờ].
-  const pendingOpens = async (api, tx) => {
+  const pendingOpens = async (api, tx, beat = null) => {        // beat: bỏ qua các lệnh trả phí ưu tiên thấp hơn mức này
     const bare = isBare(tx);
     const offer = bare ? { miner: tx.method.args[0] } : (tx?.method?.args ?? []).find((a) => a?.miner && a?.nonce && a?.expiry);
     if (!offer) return null;
@@ -2205,15 +2210,21 @@ if (FRESH > 0) {
       const heads = ["openChannel", "openChannelWithOffer", "openChannelWithProfiledOffer"].map((k) => api.tx.computeChannel[k])
         .filter(Boolean).map((c) => hex(c.callIndex) + miner);
       const nonces = new Set();
+      let lower = 0;
       for (const x of raw) {
         if (!heads.some((h) => x.includes(h))) continue;
-        const a = api.registry.createType("Extrinsic", x).method.args, o = a[0];
+        const other = api.registry.createType("Extrinsic", x), a = other.method.args, o = a[0];
+        if (beat !== null && (o.miner ? hex(o.miner.toU8a()) : hex(o.toU8a())) === miner && BigInt(String(other.tip ?? 0)) < beat) {
+          lower += 1;
+          continue;
+        }
         if (o.miner) {
           if (hex(o.miner.toU8a()) === miner) nonces.add(String(o.nonce));
         } else if (hex(o.toU8a()) === miner) nonces.add("bare " + a[9]);      // mở thẳng cũng chiếm một chỗ
       }
       const same = !bare && nonces.delete(String(offer.nonce));
-      say("hàng chờ: " + raw.length + " giao dịch, " + (nonces.size + (same ? 1 : 0)) + " lệnh mở kênh tới miner này đang chờ");
+      say("hàng chờ: " + raw.length + " giao dịch, " + (nonces.size + (same ? 1 : 0)) + " lệnh mở kênh tới miner này đang chờ"
+        + (lower ? ", bỏ qua " + lower + " lệnh trả phí ưu tiên thấp hơn mình" : ""));
       return { same, others: nonces.size };
     } catch (e) {
       say("không xem được hàng chờ (" + (e?.message ?? e) + ") — ký như cũ");
@@ -2231,8 +2242,46 @@ if (FRESH > 0) {
     say("miner còn " + slots + " chỗ mà " + pool.others + " ví đang chờ trước — không ký, không mất phí");
     throw new Error("miner capacity is taken by pending opens at the best block; not signing");
   };
+  // CHUẨN BỊ SẴN (02/01, chủ ví duyệt cho 5G6A3jc7): SDK làm xong mọi bước trong lúc miner còn kín rồi đợi ở đây, ngay trước khi ký. Mỗi
+  // block mới đọc chỗ trống một lần; có chỗ thì qua các phép kiểm như thường rồi ký. 01-02/01: thấy chỗ rồi mới khởi động CLI mất 11-45 s,
+  // chỗ trống chỉ còn 2-20 s.
+  const STANDBY = Math.min(900000, Number(String(process.env.FLOP_STANDBY_MS || "0").replace(/[^0-9]/g, "")) || 0);
+  const OWN_TIP = BigInt(String(process.env.FLOP_OPEN_PRIORITY_ATOMS || "").replace(/[^0-9]/g, "") || "0");
+  const holdForRoom = async (api, tx, until) => {
+    const miner = String(tx.method.args[0].toJSON?.() ?? tx.method.args[0]), read = globalThis[Symbol.for("flop.minerCapacity")];
+    if (!read) throw new Error("miner capacity is unreadable at the best block; not signing");
+    const soon = (p) => {
+      let timer;
+      return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error("quá " + ROOM + " ms")), ROOM); })])
+        .finally(() => clearTimeout(timer));
+    };
+    let wake = () => {}, head = null, stop = null;
+    try { stop = await soon(api.rpc.chain.subscribeNewHeads((h) => { head = h?.hash ?? null; wake(); })); } catch { /* vẫn đọc mỗi 2 s */ }
+    try {
+      for (;;) {
+        const next = new Promise((r) => { wake = r; });
+        let cap = null;
+        try { cap = await soon((async () => read(api, miner, head ?? await api.rpc.chain.getBlockHash()))()); } catch { head = null; }
+        if (cap?.fits) return;
+        if (Date.now() >= until) {
+          say("chờ sẵn hết giờ, miner vẫn kín chỗ — không ký, không mất phí");
+          throw new Error("standby is over, miner capacity is still full at the best block; not signing");
+        }
+        let timer;
+        await Promise.race([next, new Promise((r) => { timer = setTimeout(r, 2000); })]);
+        clearTimeout(timer);
+      }
+    } finally { try { stop?.(); } catch { /* đã đóng kết nối */ } }
+  };
   globalThis[Symbol.for("flop.freshHead")] = async (api, check, tx) => {
-    const t0 = Date.now();
+    const standby = STANDBY > 0 && isBare(tx), holdUntil = Date.now() + STANDBY;
+    if (standby) {
+      say("đã chuẩn bị xong, chờ miner có chỗ tối đa " + Math.round(STANDBY / 1000) + " s");
+      const from = Date.now();
+      await holdForRoom(api, tx, holdUntil);
+      say("miner có chỗ sau " + Math.round((Date.now() - from) / 1000) + " s chờ sẵn");
+    }
+    let t0 = Date.now();
     let stale = new Error("the miner offer is about to expire; not signing");
     let lagged = false, turned = false;
     for (let waited = false; ; waited = true) {
@@ -2245,7 +2294,7 @@ if (FRESH > 0) {
       let fresh = false;
       try {
         await check(head);
-        if (!turned && (turned = await signTurn())) continue;    // đã chờ tới lượt ký: đọc lại block chốt (một lần)
+        if (!standby && !turned && (turned = await signTurn())) continue;    // đã chờ tới lượt ký: đọc lại block chốt (một lần)
         if (lagged) process.stderr.write("[fresh-head] block chốt đủ mới sau " + took() + " chờ — ký tiếp\\n");
         fresh = true;
       } catch (e) {
@@ -2260,9 +2309,20 @@ if (FRESH > 0) {
         turned = false;
       }
       if (fresh) {
-        const [, cap, pool] = await Promise.all([assertUnused(api, tx), assertRoom(api, tx), pendingOpens(api, tx)]);
-        assertPool(pool, cap);
-        return head;
+        try {
+          const tipped = standby && globalThis[Symbol.for("flop.openTipOk")] ? OWN_TIP : null;
+          const [, cap, pool] = await Promise.all([assertUnused(api, tx), assertRoom(api, tx), pendingOpens(api, tx, tipped)]);
+          if (standby && !pool) throw new Error("pending opens are unreadable at the best block; not signing");
+          assertPool(pool, cap);
+          return head;
+        } catch (e) {
+          // Chờ sẵn: chỗ vừa mất thì đợi chỗ kế tiếp, khỏi chuẩn bị lại từ đầu (11-45 s).
+          if (!standby || !/not signing/.test(String(e?.message)) || Date.now() >= holdUntil) throw e;
+          await new Promise((r) => setTimeout(r, 700));
+          await holdForRoom(api, tx, holdUntil);
+          t0 = Date.now();
+          continue;
+        }
       }
       await new Promise((r) => setTimeout(r, 3000));
     }
@@ -2499,6 +2559,7 @@ const HM = /export async function readMinerCapacity\\(/;
 // Trước khi ký, SDK chờ miner có chỗ ở block chốt, mỗi giây đọc một lần tới turnTimeoutSeconds lần, không báo gì.
 const CW = Number(String(process.env.FLOP_CAP_WAIT_MS || "").replace(/[^0-9]/g, "")) || 0;
 const HQ = /(async waitCapacity\\(\\) \\{\\s*)(for \\(let attempt = 0;; attempt\\+\\+\\) \\{[\\s\\S]{0,500}?if \\()(attempt >= this\\.cfg\\.turnTimeoutSeconds)(?=\\))/;
+const SB = Number(String(process.env.FLOP_STANDBY_MS || "").replace(/[^0-9]/g, "")) > 0;      // chờ chỗ ở bước ký (flop.freshHead)
 const SU = Number(process.env.FLOP_SETTLE_UNTIL_MS) > 0;
 const HS = /(async settleAllowed\\(live\\) \\{[\\s\\S]{0,160}?attempt <= )(this\\.cfg\\.turnTimeoutSeconds)(;[\\s\\S]{0,900}?)(if \\(gn <= cap \\* min\\(elapsed, channel\\.maxDuration\\)\\))/;
 // Không offer nào vừa (vd. hạn mức miner x thời hạn offer < một lượt đề dài) thì LongSession tự mở kênh KHÔNG cần offer:
@@ -2573,7 +2634,9 @@ export async function load(url, context, nextLoad) {
     hit = true;
   }
   if (CW && HQ.test(src)) {
-    src = src.replace(HQ, "$1const capUntil = Date.now() + " + CW + ";\\n        $2$3 || Date.now() >= capUntil");
+    src = src.replace(HQ, "$1" + (SB ? "const full = await this.rt.capacity(this.cfg.miner);\\n"
+      + '        if (full && !full.fits && full.reason !== "no_cap" && full.rate > 0n && full.cap > 0n) return { ...full, fits: true };\\n        ' : "")
+      + "const capUntil = Date.now() + " + CW + ";\\n        $2$3 || Date.now() >= capUntil");
     process.stderr.write("[fresh-head] chờ miner có chỗ tối đa " + CW / 1000 + " s bật trong " + where + "\\n");
     hit = true;
   }
@@ -2718,6 +2781,9 @@ MINER_BUSY_WINDOW_MS = 540_000     # miner báo GPU bận: hỏi lại tối đa
 TURN_SILENT_MS = 600_000           # miner im lặng hoàn toàn: chờ chừng này rồi bỏ (hook thu lại khi phiên / kênh sắp hết giờ)
 CAP_WAIT_MS = 25_000               # chưa ký mà chỗ vừa thấy đã mất: chờ chừng này (block chốt trễ tới ~16 s) rồi thôi. 02/01 11:50Z
                                    # và 12:49Z: SDK ngồi chờ 5EoCfs2L 504 s và 703 s, bot không canh miner nào khác
+STANDBY_SEC = 300                  # chuẩn bị sẵn phiên: mỗi đợt chờ tối đa chừng này rồi kiểm lại miner (info-proof) và hỏi các miner khác
+STANDBY_MIN_SEC = 60
+STANDBY_MAX_LOSS = 2               # chủ ví chốt 02/01: ký mà không mở được (có thể mất phí) từng này lần trong ngày UTC thì thôi chuẩn bị sẵn
 ADMIT_WAIT_MS = 480_000            # đã mở kênh mà miner chưa cho vào: xin lại mỗi 15 giây tối đa chừng này
 TURN_RETRY_MAX_MS = 900_000        # một lượt không gửi lại nữa sau chừng này, dù gặp nhiều loại lỗi nối nhau (TURN_MAX của hook)
 MINER_RETRY_WINDOW_MS = 240_000    # không gửi lại một lượt đã bắt đầu quá chừng này (SDK chỉ bắt đầu lượt khi kênh còn >= 600 s)
@@ -4833,7 +4899,8 @@ def mt_prompts(plist: list, start: int, turns: int = 0) -> list:
     return [rows[0], *more] if more else rows
 
 
-def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0, turns: int = 0) -> dict:
+def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, stop_sec: int = 0, turns: int = 0,
+               standby_sec: int = 0) -> dict:
     """Đặt agent giả (bin/claude) + đề bài vào thư mục tạm; -> biến môi trường cho container CLI."""
     os.makedirs(os.path.join(work, "bin"), exist_ok=True)
     # HOME RIÊNG mỗi phiên: SDK giữ khoá "một tiến trình chi tiêu cho mỗi ví" trong $HOME/.flop/payers — các phiên chạy
@@ -4858,7 +4925,7 @@ def mt_prepare(work: str, cli_dir: str, name: str, prompts: list, tokens: int, s
               # Agent giả chờ proxy lâu hơn SDK chờ miner một chút: lượt quá hạn thì lỗi đến từ SDK (rõ lý do).
               # Có kết nối lại: lần gửi lại cuối có thể bắt đầu MINER_RETRY_WINDOW_MS sau đầu lượt.
               # Mở kênh / nạp thêm nằm TRONG lượt hỏi nên cộng cả thời gian chờ block chốt.
-              "turn_ms": mt_wait_ms()}
+              "turn_ms": mt_wait_ms() + standby_sec * 1000}
     with open(os.path.join(work, "home", name, "mt.json"), "w") as f:
         json.dump(mt_cfg, f)
     for root, dirs, files in os.walk(work):           # container CLI có thể chạy bằng user khác root
@@ -5069,9 +5136,9 @@ def _settle_orphans(settle, chans: list, log) -> dict:
 _HOOK_LINES = ("[miner-retry]", "[fresh-head]", "[catalog]", "[settle-wait]", "[offer-only]", "[tip]", "[fresh-offer]", "[priority]", "[open-era]")     # dòng hook SDK in ra stderr
 
 
-def _multiturn_runner(runner, work: str, name: str, log, settle=None):
+def _multiturn_runner(runner, work: str, name: str, log, settle=None, note=None):
     """Chạy `launch`; catalog gateway chập chờn (thiếu model/giá miner) mà chưa mở kênh -> thử lại tối đa 3 lần.
-    `settle(channels)`: chốt phần lượt đã xong của kênh bị bỏ dở (xem settle_verified)."""
+    `settle(channels)`: chốt phần lượt đã xong của kênh bị bỏ dở (xem settle_verified). `note["signed"]` = CLI đã ký lệnh mở kênh."""
     def run(cmd, env, timeout):
         t0 = time.monotonic()
         for i in range(4):
@@ -5091,7 +5158,10 @@ def _multiturn_runner(runner, work: str, name: str, log, settle=None):
             if (x.startswith("{") and '"mt"' in x) or x.startswith("FLOP session closed") or x.startswith("FLOP testnet:"):
                 log(f"[direct] kênh nhiều lượt: {x[:800]}")
         retry = [x.strip() for x in (se or "").splitlines() if x.strip().startswith(_HOOK_LINES)]
-        for x in [x for x in retry if " bật trong " not in x][:16]:
+        if note is not None:
+            note["signed"] = any(x.startswith(("[priority] ký mở kênh", "[open-era] giao dịch mở kênh")) for x in retry)
+        shown = [x for x in retry if " bật trong " not in x]
+        for x in shown if len(shown) <= 16 else shown[:6] + shown[-10:]:
             log(f"[direct] {x[:300]}")
         if env.get("FLOP_MINER_RETRIES", "0") != "0" and chans and not any(
                 x.startswith("[miner-retry] bật trong ") for x in retry):
@@ -6415,6 +6485,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def in_boost(x) -> bool:
         return boost_on() and prefer_tier(x["miner"], [long_miners()]) == 0
 
+    def standby_losses() -> int:
+        sl = g.get("standby_loss")
+        return int(sl[1]) if isinstance(sl, list) and len(sl) == 2 and sl[0] == day else 0
+
+    def standby_room(x, need: int) -> int:
+        """Số giây được chờ sẵn ở miner này (0 = không chuẩn bị sẵn): còn đủ giờ canh, và đủ `need` giây cho phiên sau khi có chỗ."""
+        if not in_boost(x) or prefer_tier(x["miner"], [standby_miners()]) != 0 or not multiturn_on() or flights or bare_left() <= 0 \
+                or standby_losses() >= STANDBY_MAX_LOSS:
+            return 0
+        left = min(STANDBY_SEC, slot_watch_sec() - watch["spent"])
+        if deadline is not None:
+            left = min(left, deadline - clock() - need)
+        return int(left) if left >= STANDBY_MIN_SEC else 0
+
     def chain_room(x) -> bool:
         return chain_reserved_fn(x["miner"]) + channel_share(mstate(x), now) <= int(mstate(x).get("cap") or 0)
 
@@ -6707,6 +6791,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         cmd, per_session = c["cmd"], c["per_session"]
         rc, so, se = c["res"]
         dirty = True
+        if c.get("standby") and c["signed"].get("signed"):
+            r0 = (last_json(so) or {}) if rc == 0 else {}
+            if not r0.get("channel") or (not r0.get("turns") and (r0.get("states") or [""])[0] == "opening"):
+                g["standby_loss"] = [day, standby_losses() + 1]
+                log(f"[direct] chuẩn bị sẵn: đã ký mà không mở được phiên (có thể mất phí), lần {standby_losses()}/{STANDBY_MAX_LOSS} hôm nay"
+                    + (" — thôi chuẩn bị sẵn tới hết ngày UTC" if standby_losses() >= STANDBY_MAX_LOSS else ""))
         # Đề đã gửi tới miner (kể cả khi kết quả không rõ / kênh lỗi): xoay sang đề khác. Trước đây chỉ xoay khi
         # thành công -> phiên sau gửi LẠI cùng đề, prompt_hash trùng trên chain (tín hiệu lặp việc).
         if not c.get("prompt_done"):
@@ -7017,14 +7107,24 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             cap[0], cap[1], cap[2], cap[3] = int(now), 1, 0, 0.0
             if _mkey(m["miner"]) not in no_route and not c.get("bare"):    # xem chỗ trên chain thì không có cảnh ký mãi mà chain vẫn kín
                 long_hold["refused"].add(_mkey(m["miner"]))
-            st.update(ccap=cap, wait_until=now + 180, wait_why=BUSY_WHY)
+            if c.get("bare") and in_boost(m) and long_only():
+                # 02/01 12:16Z, 12:40Z: 5G6A3jc7 hụt chỗ một lần là bị nghỉ 180 s, mà `now` đứng yên cả lượt nên hết lượt không được canh nữa.
+                # Chỉ ghi "kín chỗ trên chain": full_long() canh tiếp ngay.
+                st["ccap"] = cap
+                st.pop("wait_until", None)
+                st.pop("wait_why", None)
+            else:
+                st.update(ccap=cap, wait_until=now + 180, wait_why=BUSY_WHY)
             watch["fit"].pop(_mkey(m["miner"]), None)
             if "minercapacityfullyreserved" in low:
                 paid = "giao dịch mở hỏng trên chain, mất phí"
             else:
                 paid = "chưa ký, không mất phí"
                 release_fee()
-            log(f"[direct] bỏ qua miner {m['miner'][:8]}… — vừa kín chỗ trên chain ({paid}); thử miner kế tiếp")
+            if "standby is over" in low:
+                log(f"[direct] miner {m['miner'][:8]}… không có chỗ sau {c['standby']} giây chờ sẵn ({paid}) — hỏi lại các miner khác")
+            else:
+                log(f"[direct] bỏ qua miner {m['miner'][:8]}… — vừa kín chỗ trên chain ({paid}); thử miner kế tiếp")
             last = ("error", msg)
             return "continue"
         soft = next((x for x in PRE_OPEN_SOFT if x[0] in low), None) if (refused and not has_ch) else None
@@ -7331,11 +7431,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                           lambda ep: bare_left() > 0 and bare_deposit(mstate(eps[ep]), now, limit) is not None) if eps else {}
         watch["spent"] += max(SLOT_WATCH_EVERY, int(clock() - t0))
         mailbox = clock() >= float(mail_down.get("until") or 0)       # mailbox còn sống: miner hết offer vẫn xét ở đó
-        free = []
+        free, packed = [], []                                         # packed: miner vừa trả lời / vừa đọc trên chain là hết chỗ
         for ep, rows in got.items():
             x, k, why = eps[ep], _mkey(eps[ep]["miner"]), OFFER_STATUS.get(ep) or ""
             s = mstate(x)
             wait_s, wait_why = offer_refusal_wait(why)
+            if not rows and wait_why == BUSY_WHY:
+                packed.append(x)
             if not rows and wait_why == PAUSED_WHY and not long_only():
                 watch["next"][k] = watch["spent"] + SLOT_WATCH_PAUSED_EVERY
             low = offer_rows_min(rows)
@@ -7375,6 +7477,20 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 price_miss.pop(k)
                 free.append(k)
                 log(f"[direct] miner {x['miner'][:8]}… có giá trở lại sau {watch['spent']} giây — xét lại")
+        for x in packed if not free else []:
+            k, s, row = _mkey(x["miner"]), mstate(x), chain_row(x)
+            if row is None or no_price(x) or not standby_room(x, need_sec()):
+                continue
+            if isinstance(s.get("ccap"), list) and len(s["ccap"]) > 2:
+                s["ccap"][2] = 1
+            asked[k] = [row]
+            offer_cache.pop(k, None)
+            s.pop("wait_until", None)
+            s.pop("wait_why", None)
+            free.append(k)
+            watch["standby"] = k
+            log(f"[direct] miner {x['miner'][:8]}… kín chỗ — chuẩn bị sẵn phiên, có chỗ là ký ngay")
+            break
         watch["ready"] = free
         watch["keys"] = free or [_mkey(x["miner"]) for x in busy]
         # Miner vừa thả ra luôn còn lượt thử, kể cả khi vòng chọn trước đã đếm quá giới hạn.
@@ -7582,7 +7698,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     if asked[k]:
                         kind, rows = "ok", asked[k]
                         o0 = asked[k][0].get("offer") or {}
-                        if k in watch["keys"]:
+                        if k in watch["keys"] and watch.get("standby") == k:
+                            watch["keys"] = watch["ready"] = [x for x in watch["ready"] if x != k]
+                        elif k in watch["keys"]:
                             ns = str(mstate(m).pop("busy_slots", "") or "")
                             log(f"[direct] miner {m['miner'][:8]}… vừa có chỗ" + (f" (trước đó {ns})" if ns else "")
                                 + f" sau {watch['spent']} giây canh — mở ngay")
@@ -7634,7 +7752,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         last = ("no_offer", "đủ số phiên mở thẳng của lượt này")
                         continue
                     if bare is not None:
-                        log(f"[direct] miner {m['miner'][:8]}… " + ("còn chỗ trên chain" if by_chain else
+                        log(f"[direct] miner {m['miner'][:8]}… " + ("chờ chỗ trên chain" if watch.get("standby") == k else "còn chỗ trên chain" if by_chain else
                             f"đòi cọc {_flop_str(info['min_escrow'])} FLOP trong offer") + " — mở thẳng với cọc "
                             f"{_flop_str(bare)} FLOP ({channel_share(st, now)} Gn/block x {BARE_BLOCKS} block)")
                         plan_rows = bare_rows(_mt_offers(m), bare)
@@ -7969,8 +8087,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             hook_env = fee_ceiling_env(work, cli_dir)    # trần phí: chỉ khi CLI từ chối vì phí > 50x
             env_run.update(turn_env)
             env_run.update(hook_env)                # tên biến vẫn có trong lệnh docker; lần chạy thường không đặt giá trị
-            mt_name, bare_key = None, ""
+            mt_name, bare_key, hold_sec, signed = None, "", 0, {}
+            watch.pop("standby", None)
             if multiturn_on():
+                if bare is not None:
+                    hold_sec = standby_room(m, sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30)
+                    sess_timeout += hold_sec
                 # Indexer = OfferRelay cục bộ (loopback; docker mạng host): offer miner vừa ký, không có thì offer mailbox, rỗng thì SDK tự xin.
                 if rl is None:
                     rl = relay = OfferRelay()
@@ -7981,7 +8103,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 mt_name = f"mt-{int(now)}-{secrets.token_hex(3)}"
                 pi0 = int(g.get("prompt_idx") or 0)
                 mt_env = mt_prepare(work, cli_dir, mt_name, mt_prompts(plist, pi0, long_turns), tokens,
-                                    mt_stop_sec(plan_rows or mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns)
+                                    mt_stop_sec(plan_rows or mt_offers, long_stop_sec(sess_timeout) if long_turns else 0), long_turns, hold_sec)
+                if hold_sec:
+                    mt_env["FLOP_STANDBY_MS"] = str(hold_sec * 1000)
                 # Chờ hạn mức quyết toán tới khi chỉ còn vừa đủ giờ đóng kênh trong thời hạn phiên.
                 mt_env["FLOP_SETTLE_UNTIL_MS"] = str(int((time.time() + sess_timeout - MT_CLOSE_MARGIN_SEC) * 1000))
                 bare_key = offer_enclave_key(mt_offers, m["miner"]) if bare is not None else ""
@@ -8046,11 +8170,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             "span": orphan_kw["span"]}
             ctx = {"m": m, "st": st, "pre_nonce": pre_nonce, "max_flop": max_flop, "orphan_kw": orphan_kw,
                    "sess_timeout": sess_timeout, "plan": plan, "tokens": tokens, "cmd": cmd, "per_session": per_session,
-                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}, "bare": bare is not None or bool(bare_key)}
+                   "offer_nonces": {_offer_nonce(x) for x in _mt_offers(m)}, "bare": bare is not None or bool(bare_key),
+                   "standby": hold_sec, "signed": signed}
             asked.pop(_mkey(m["miner"]), None)         # offer dùng MỘT lần: mở lại miner này trong cùng lượt thì xin offer mới
             base_runner = (_multiturn_runner(runner, work, mt_name, log, settle=(
                 lambda chs, _w=work, _n=mt_name: settle_verified(_w, _n, chs, wkey=wkey, addr=addr, network=network,
-                                                                 runner=runner, log=log)))
+                                                                 runner=runner, log=log)), note=signed)
                 if mt_name else runner)
             if fee_patch_always():   # mọi phiên chạy SDK đã vá (trần phí + chờ lượt) ngay từ lần đầu
                 sess_runner = _turn_check_runner(base_runner, turn_env, log)
@@ -8077,7 +8202,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     break
                 continue
             save()
+            began = clock()
             ctx["res"] = sess_runner(cmd, env_run, sess_timeout)
+            if hold_sec:
+                watch["spent"] += max(1, int(clock() - began))
             g.pop("attempt", None)
             if handle(ctx) == "break":
                 break

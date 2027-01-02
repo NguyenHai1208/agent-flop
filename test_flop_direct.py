@@ -7881,6 +7881,183 @@ const l = new L(); let r; try { r = await l.buy(1, 2, 3); } catch { r = "ERR"; }
         assert p.returncode == 0 and json.loads(p.stdout) == want, p.stderr
 
 
+_STANDBY_MAIN = """import { signMortal } from "./flop-submitter.js";
+await import("./capacity-reservation.js"); await import("./wallet-accounting.js");
+const u8 = (s) => ({ toU8a: () => Buffer.from(s), toString: () => s, toJSON: () => s }), out = {};
+const call = (k) => Object.assign(() => {}, { callIndex: Buffer.from(k) });
+// pool: [miner, tip] của các lệnh mở thẳng đang chờ; rooms: số chỗ trống ở mỗi lần đọc
+const go = async (name, rooms, pools, method = "openChannel") => {
+  let reads = 0, polls = 0, beat;
+  const one = (l, i) => l[Math.min(i, l.length - 1)];
+  const api = { room: async () => { const n = one(rooms, reads++); if (n === null) throw new Error("ws"); return { fits: n > 0, reason: "fully_reserved", block: 9n, free: BigInt(n), rate: 1n }; },
+    tx: { computeChannel: { openChannel: call("OC"), openChannelWithOffer: call("OO"), openChannelWithProfiledOffer: call("OP") } },
+    registry: { createType: (_, x) => { const [m, tip] = JSON.parse(Buffer.from(x, "hex").toString().slice(2 + 6)); return { tip, method: { args: [u8(m), ...Array(8).fill(0), tip + m] } }; } },
+    rpc: { author: { pendingExtrinsics: { raw: async () => one(pools, polls++).map(([m, tip]) => Buffer.from("OC" + m + JSON.stringify([m, tip])).toString("hex")) } },
+      chain: { getFinalizedHead: async () => 5, getHeader: async () => ({ number: 1 }), getBlockHash: async () => "best",
+        subscribeNewHeads: async (f) => { beat = setInterval(() => f({ hash: "h" }), 5); return () => clearInterval(beat); } } } };
+  const tx = { method: { method, args: [u8("5Miner"), ...Array(8).fill({ toJSON: () => 1 }), { toJSON: () => 7 }] } };
+  let r;
+  try { r = await signMortal(api, tx, 64n); } catch (e) { r = e.message; }
+  clearInterval(beat);
+  out[name] = [r, reads];
+};
+const M = "5Miner", T = 15;
+await go("waits", [0, 0, 0, 1], [[]]);
+await go("rpc_blip", [null, 0, 1], [[]]);
+await go("lower_tip", [1], [[[M, 14]]]);
+await go("same_tip", [1], [[[M, T]], [[M, T]], []]);
+await go("other_miner", [1], [[["5Other", 99]]]);
+await go("lost_then_again", [1, 0, 0, 1], [[]]);
+await go("never", [0], [[]]);
+await go("outbid", [1], [[[M, 99]]]);
+console.log(JSON.stringify(out));
+"""
+
+
+def test_a_prepared_session_signs_as_soon_as_the_chain_shows_room(tmp_path):
+    """02/01 (chủ ví duyệt): 5G6A3jc7 còn 1 chỗ lúc 12:16Z và 12:40Z, bot tới nơi sau hơn 20 giây thì đã có ví khác chờ trước."""
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "flop-submitter.js").write_text(_FAKE_SUBMITTER, encoding="utf-8")
+    (tmp_path / "capacity-reservation.js").write_text("export async function readMinerCapacity(api, miner, blockHash) { return api.room(); }\n", encoding="utf-8")
+    (tmp_path / "wallet-accounting.js").write_text("export const f = (atoms, tx, tip) => atoms(tx.tip) !== 0n || atoms(tip) !== 0n;\n", encoding="utf-8")
+    (tmp_path / "main.js").write_text(_STANDBY_MAIN, encoding="utf-8")
+    env = {"PATH": os.environ["PATH"], "FLOP_FRESH_HEAD_WAIT_MS": "90000", "FLOP_OPEN_PRIORITY_ATOMS": "15", "FLOP_SIGN_SLOT_MS": "10"}
+
+    def go(**more):
+        p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, env={**env, **more})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout), p.stderr
+    out, err = go(FLOP_STANDBY_MS="2500")
+    assert {k: v[0] for k, v in out.items() if k not in ("never", "outbid")} == dict.fromkeys(
+        ("waits", "rpc_blip", "lower_tip", "same_tip", "other_miner", "lost_then_again"), 5), (out, err)
+    assert out["waits"][1] == 5 and "bỏ qua 1 lệnh trả phí ưu tiên thấp hơn mình" in err          # 4 lần chờ + 1 lần ngay trước khi ký
+    assert "standby is over" in out["never"][0] and "taken by pending opens" in out["outbid"][0]
+    assert all(any(x in out[k][0] for x in fd.CHAIN_FULL_ERRORS) for k in ("never", "outbid"))
+    out, err = go()                                                                                # không chờ sẵn: như trước
+    assert out["waits"] == ["miner capacity is fully_reserved at the best block; not signing", 1]
+    assert "taken by pending opens" in out["lower_tip"][0] and "chờ sẵn" not in err
+
+
+def test_the_hook_prepares_a_session_while_the_miner_is_full(tmp_path):
+    import subprocess
+    n = _node()
+    assert fd._write_sdk_hook(str(tmp_path))
+    (tmp_path / "package.json").write_text('{"type":"module"}')
+    (tmp_path / "long-session.js").write_text(_WAIT_CAPACITY, encoding="utf-8")
+    (tmp_path / "main.js").write_text("""import { L } from "./long-session.js"; const out = [];
+for (const cap of [{ fits: false, reason: "fully_reserved", rate: 1n, cap: 8n }, { fits: false, reason: "no_cap", rate: 0n, cap: 0n }, { fits: true }]) {
+  const l = new L(99); l.rt.capacity = async () => cap; try { out.push((await l.waitCapacity()).fits); } catch (e) { out.push(e.message); } out.push(l.n); }
+console.log(JSON.stringify(out));""")
+    p = subprocess.run([n, f"--import={tmp_path / fd.FEE_HOOK_FILE}", "main.js"], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "FLOP_CAP_WAIT_MS": "400", "FLOP_STANDBY_MS": "60000"})
+    assert p.returncode == 0 and json.loads(p.stdout) == [True, 0, "miner has no live calibrated capacity", 0, True, 0], (p.stdout, p.stderr)
+
+
+_WAIT_CAPACITY = """export class L {
+    cfg = { miner: "m", turnTimeoutSeconds: 40 };
+    constructor(at) { this.n = 0; this.rt = { capacity: async () => ({ fits: this.n >= at, reason: "fully_reserved" }), pause: async () => { this.n++; await new Promise((r) => setTimeout(r, 50)); } }; }
+    async waitCapacity() {
+        for (let attempt = 0;; attempt++) {
+            const capacity = await this.rt.capacity(this.cfg.miner);
+            if (!capacity || capacity.fits)
+                return capacity;
+            if (capacity.reason === "no_cap")
+                throw new Error("miner has no live calibrated capacity");
+            if (attempt >= this.cfg.turnTimeoutSeconds)
+                throw new Error(`miner capacity still ${capacity.reason} at finality`);
+            await this.rt.pause();
+        }
+    }
+}
+"""
+
+
+class StandbyCLI(LaunchCLI):
+    """CLI giả cho phiên chuẩn bị sẵn: `script` = kết cục từng lần: "full" hết giờ chờ, "lost" ký rồi hỏng, "ok" mở được."""
+
+    def __init__(self, script, clk):
+        super().__init__(channels=(CH,), turns=1)
+        self.script, self.clk = list(script), clk
+
+    def __call__(self, cmd, env, timeout):
+        if "launch" not in cmd:
+            return super().__call__(cmd, env, timeout)
+        how = self.script.pop(0) if self.script else "full"
+        signed = "[priority] ký mở kênh với phí ưu tiên 1.5 FLOP"
+        self.err, self.error, self.turns, self.channels, self.rc = signed, None, 1, [CH], 0
+        if how != "ok":
+            self.turns, self.channels, self.rc = 0, [], 1
+            self.err = "" if how == "full" else signed
+            self.error = ("turn 1: HTTP 422 FLOP turn failed: " + ("standby is over, miner capacity is still full at the best block; not signing" if how == "full"
+                          else "computeChannel.MinerCapacityFullyReserved"))
+        self.clk[0] += int(env.get("FLOP_STANDBY_MS", "0")) / 1000 if how == "full" else 20
+        return super().__call__(cmd, env, timeout)
+
+
+def _standby(monkeypatch, script, miners=MINER[:8], watch="900", st=None, boost=True, used=80001, **kw):
+    monkeypatch.setenv("FLOP_DIRECT_STANDBY_MINERS", miners)
+    monkeypatch.setenv("FLOP_DIRECT_LONG_ONLY", "on")
+    monkeypatch.setenv("FLOP_DIRECT_LONG_FIRST_SEC", "3600")
+    _boost(monkeypatch, group=MINER[:8]) if boost else _bare_env(monkeypatch)
+    if not boost:
+        monkeypatch.setenv("FLOP_DIRECT_LONG_MINERS", MINER[:8])
+    monkeypatch.setenv("FLOP_DIRECT_SLOT_WATCH_SEC", watch)
+    clk, logs = [float(NOW)], []
+    monkeypatch.setattr(fd, "_sleep", lambda s: clk.__setitem__(0, clk[0] + s))
+
+    def ask(ep):
+        fd.OFFER_STATUS[ep.rstrip("/")] = kw.get("why") or "HTTP 503 no free capacity for another offer"
+        return []
+    st = st or _share(MINER, cap=100000.0, ekey=[KEY1, MH])
+    st[fd.KEY]["image"] = fd.DEFAULT_IMAGE
+    cli = StandbyCLI(script, clk)
+    step(st, cli, offers_fn=_gone, prompts=["Q?"], log=logs.append, clock=lambda: clk[0], request_offer_fn=ask, watch_offer_fn=ask,
+         chain_reserved_fn=lambda m: used, balance_fn=lambda a: Decimal("54.06"), deadline=kw.get("deadline"))
+    return cli.sessions(), logs, st
+
+
+def test_a_full_standby_miner_gets_a_prepared_session(monkeypatch):
+    s, logs, st = _standby(monkeypatch, ["full", "ok"])
+    assert len(s) == 2 and all(x["env"]["FLOP_STANDBY_MS"] == "300000" for x in s), logs
+    assert s[0]["cmd"][s[0]["cmd"].index("--enclave-key") + 1] == KEY1 and s[0]["env"]["FLOP_MT_TURNS"] == "1"
+    assert s[0]["timeout"] >= fd.mt_session_timeout(60) + 295                       # giờ chờ sẵn không ăn vào giờ của phiên
+    assert any("không có chỗ sau 300 giây chờ sẵn (chưa ký, không mất phí)" in x for x in logs)
+    assert "standby_loss" not in st[fd.KEY] and [p["channel"] for p in st[fd.KEY]["pending"]] == [CH]
+    s, logs, st = _standby(monkeypatch, [])                                          # hết 900 giây canh thì thôi
+    assert [x["env"]["FLOP_STANDBY_MS"] for x in s][:2] == ["300000"] * 2 and 2 <= len(s) <= 3, logs
+    assert st[fd.KEY]["pending"] == [] and st[fd.KEY]["day"]["escrow"] == 0
+
+
+@pytest.mark.parametrize("kw", [{"miners": ""}, {"miners": "-"}, {"miners": "5Another"}, {"boost": False}, {"why": 'HTTP 503 {"error":"miner_temporarily_paused"}'},
+                                {"watch": "50"}, {"deadline": NOW + 3080}])
+def test_no_session_is_prepared_when_it_is_not_allowed(monkeypatch, kw):
+    s, logs, _ = _standby(monkeypatch, ["ok"], **kw)
+    assert s == [], logs
+
+
+def test_prepared_sessions_stop_for_the_day_after_two_signed_opens_that_failed(monkeypatch):
+    """Chủ ví chốt 02/01: dừng sau 2 lần mất phí mỗi ngày."""
+    s, logs, st = _standby(monkeypatch, ["lost", "lost", "ok"])
+    assert len(s) == 2 and st[fd.KEY]["standby_loss"][1] == 2 == fd.STANDBY_MAX_LOSS, logs
+    assert any("thôi chuẩn bị sẵn tới hết ngày UTC" in x for x in logs)
+    for k in ("wait_until", "wait_why"):
+        mst(st).pop(k, None)
+    mst(st)["ccap"] = [NOW, 1, 1, 0.5, 3, 20000]
+    assert _standby(monkeypatch, ["ok"], st=st)[0] == []
+    st[fd.KEY]["standby_loss"][0] = "2000-01-01"                                     # ngày mới: lại được
+    mst(st)["ccap"] = [NOW, 1, 1, 0.5, 3, 20000]
+    for k in ("wait_until", "wait_why"):
+        mst(st).pop(k, None)
+    assert len(_standby(monkeypatch, ["ok"], st=st)[0]) == 1
+
+
+def test_the_workflow_prepares_sessions_only_at_the_approved_miner():
+    assert _wf("FLOP_DIRECT_STANDBY_MINERS") == "5G6A3jc7" and "5G6A3jc7" in _wf("FLOP_DIRECT_BOOST_MINERS").split()
+
+
 def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
     """02/01 11:50Z, 12:49Z: 5EoCfs2L mất chỗ trước khi ký, SDK ngồi chờ 504 s và 703 s."""
     import subprocess
