@@ -10134,6 +10134,15 @@ def test_boost_watches_a_slow_miner_on_chain_and_opens_it_only_when_it_proves_re
     assert not any("thôi canh" in x for x in logs) and len(asks) <= 3            # không trả lời: hỏi thưa, chủ yếu xem chain
 
 
+@pytest.mark.parametrize("boost,opened", [("on", True), ("off", False)])
+def test_boost_asks_a_slow_miner_again_in_the_same_run(monkeypatch, three_miners, boost, opened):
+    """02/01 11:10Z: 5G6A3jc7 trả lời info-proof sau 7,1 s nên bị nghỉ 30 phút, lỡ cả lượt."""
+    monkeypatch.setenv("FLOP_DIRECT_BOOST", boost)
+    n, slow = [], "info-proof trả lời chậm 7.1s > 5s (miner đang bận)"
+    got, asked, logs, _ = _long_first(monkeypatch, {}, free=("m2",), ready_fn=lambda m: slow if m["miner"] == M2 and not n.append(1) and len(n) < 3 else "")
+    assert (M2 in got) is opened, logs
+
+
 def test_capacity_reader_reads_the_group_first_and_flushes_before_exit():
     """02/01: 5HK1uwwn, 5HTLihec, 5HVRysNb ở cuối danh sách nên lượt nào cũng thiếu công suất, không mở thẳng được."""
     src = open(fd.CHAIN_CAPS_JS, encoding="utf-8").read()

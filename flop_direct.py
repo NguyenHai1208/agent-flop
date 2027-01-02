@@ -7507,7 +7507,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 if nr:
                     st.update(wait_until=now + NOT_READY_BACKOFF_SEC, wait_why="not ready")
                     k = _mkey(m["miner"])
-                    if nr == NOT_READY_NOW and in_long(m) and long_only():
+                    # Tăng tốc: trả lời chậm cũng chỉ là tạm bận (02/01 11:10Z: 5G6A3jc7 chậm 7,1 s, bị nghỉ 30 phút, lỡ cả lượt).
+                    if (nr == NOT_READY_NOW or (in_boost(m) and "trả lời chậm" in nr)) and in_long(m) and long_only():
                         # Đang chờ nhóm nhiều lượt: miner của nhóm chỉ tạm chưa sẵn sàng thì hỏi lại ngay trong lượt.
                         again_in = f"{SLOT_WATCH_UNREADY_EVERY} giây"
                         long_hold["unready"].add(k)
