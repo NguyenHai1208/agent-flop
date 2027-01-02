@@ -993,7 +993,7 @@ def tip_flop() -> Decimal:
     return min(v, TIP_MAX_FLOP) if v.is_finite() and v > 0 else Decimal(0)
 
 
-PRIORITY_MAX_FLOP = Decimal("1")     # trần cứng phí ưu tiên MỘT giao dịch mở kênh, kể cả khi cấu hình sai
+PRIORITY_MAX_FLOP = Decimal("1.5")   # trần cứng phí ưu tiên MỘT giao dịch mở kênh, kể cả khi cấu hình sai
 
 
 def open_priority_flop() -> Decimal:

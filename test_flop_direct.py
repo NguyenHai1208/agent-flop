@@ -6873,7 +6873,7 @@ const s = new LongSession(); console.log(JSON.stringify([s.plan(1n, 500n), s.pla
     assert json.loads(p.stdout) == want and ("[tip] bật trong" in p.stderr) == bool(atoms)
 
 
-@pytest.mark.parametrize("v,want", [("", "0"), ("0", "0"), ("-1", "0"), ("abc", "0"), ("nan", "0"), ("0.1", "0.1"), ("50", "1")])
+@pytest.mark.parametrize("v,want", [("", "0"), ("0", "0"), ("-1", "0"), ("abc", "0"), ("nan", "0"), ("0.1", "0.1"), ("1.5", "1.5"), ("50", "1.5")])
 def test_open_priority_setting(monkeypatch, v, want):
     monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", v)
     assert fd.open_priority_flop() == fd.Decimal(want)
@@ -9917,7 +9917,7 @@ console.log(JSON.stringify(out));
 
 def test_workflow_follows_the_busiest_wallets():
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    for k, v in {"OPEN_PRIORITY_FLOP": "0.9", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
+    for k, v in {"OPEN_PRIORITY_FLOP": "1.5", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
         assert re.search(rf" FLOP_DIRECT_{k}: .*vars\.FLOP_DIRECT_{k} \|\| '{re.escape(v)}' }}}}", yml), k
 
 
