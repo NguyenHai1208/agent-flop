@@ -6873,7 +6873,7 @@ const s = new LongSession(); console.log(JSON.stringify([s.plan(1n, 500n), s.pla
     assert json.loads(p.stdout) == want and ("[tip] bật trong" in p.stderr) == bool(atoms)
 
 
-@pytest.mark.parametrize("v,want", [("", "0"), ("0", "0"), ("-1", "0"), ("abc", "0"), ("nan", "0"), ("0.1", "0.1"), ("1.5", "1.5"), ("50", "1.5")])
+@pytest.mark.parametrize("v,want", [("", "0"), ("0", "0"), ("-1", "0"), ("abc", "0"), ("nan", "0"), ("0.1", "0.1"), ("3.1", "3.1"), ("50", "3.1")])
 def test_open_priority_setting(monkeypatch, v, want):
     monkeypatch.setenv("FLOP_DIRECT_OPEN_PRIORITY_FLOP", v)
     assert fd.open_priority_flop() == fd.Decimal(want)
@@ -8084,7 +8084,7 @@ def test_two_standby_miners_take_turns_also_across_runs(monkeypatch, three_miner
 
 def test_the_workflow_prepares_sessions_only_at_the_approved_miner():
     names = _wf("FLOP_DIRECT_STANDBY_MINERS").split()
-    assert names == ["5G6A3jc7", "5H9RRm2d"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
+    assert names == ["5G6A3jc7", "5H9RRm2d", "5GpTgUTb", "5GKJR2qA"] and set(names) <= set(_wf("FLOP_DIRECT_BOOST_MINERS").split())
 
 
 def test_the_hook_gives_up_quickly_when_the_slot_is_gone_before_signing(tmp_path):
@@ -10123,7 +10123,7 @@ console.log(JSON.stringify(out));
 
 def test_workflow_follows_the_busiest_wallets():
     yml = open(".github/workflows/agent_cron.yml", encoding="utf-8").read()
-    for k, v in {"OPEN_PRIORITY_FLOP": "1.5", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
+    for k, v in {"OPEN_PRIORITY_FLOP": "3.1", "BARE_OPEN": "1", "MAX_FLOP": "5"}.items():
         assert re.search(rf" FLOP_DIRECT_{k}: .*vars\.FLOP_DIRECT_{k} \|\| '{re.escape(v)}' }}}}", yml), k
 
 
